@@ -91,20 +91,22 @@ final class FeedPerfUITests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0)).withOffset(CGVector(dx: 70, dy: 20)).tap()
     }
 
-    /// Нажатие на часы прокручивает ленту к началу: последний вопрос уходит с экрана.
+    /// Нажатие на часы прокручивает ленту к началу построенной части: самый ранний построенный вопрос — на экране.
+    /// (Ответы длиннее экрана, поэтому у конца сессии ни одного «Вопрос N» не видно.)
     func testStatusBarScrollsToTop() {
         let app = launch()
         let last = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Вопрос 24:'")).firstMatch
         XCTAssertTrue(last.waitForExistence(timeout: 10))
         sleep(2)
+        let first = earliestBuilt(app) ?? 0
         let before = visibleQuestions(app)
-        XCTAssertTrue(before.contains(24), "лента открылась у последнего вопроса: \(before)")
+        XCTAssertFalse(before.contains(first), "лента открылась у конца сессии: вопрос \(first) не на экране, \(before)")
         tapClock(app)
         sleep(2)
         let after = visibleQuestions(app)
-        save("before=\(before) after=\(after)", as: "perf-status-bar")
+        save("first=\(first) before=\(before) after=\(after)", as: "perf-status-bar")
         snap("ui-p3-status-bar")
-        XCTAssertFalse(after.contains(24), "после нажатия на часы лента ушла к началу: \(after)")
+        XCTAssertTrue(after.contains(first), "после нажатия на часы на экране начало построенной части: \(after)")
     }
 
     /// Ранние сообщения достраиваются сами, когда лента подходит к верху, и то, что на экране, не прыгает:
