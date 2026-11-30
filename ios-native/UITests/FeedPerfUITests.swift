@@ -8,9 +8,9 @@ final class FeedPerfUITests: XCTestCase {
         continueAfterFailure = false
     }
 
-    private func launch() -> XCUIApplication {
+    private func launch(_ extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--preview=longThread", "--measure-hitches"]
+        app.launchArguments = ["--preview=longThread", "--measure-hitches"] + extra
         app.launch()
         return app
     }
@@ -91,45 +91,87 @@ final class FeedPerfUITests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0)).withOffset(CGVector(dx: 70, dy: 20)).tap()
     }
 
+    private func question(_ app: XCUIApplication, _ number: Int) -> XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Вопрос \(number):")).firstMatch
+    }
+
+    /// Протяжка ленты пальцем вниз (к началу) на `distance` pt с остановкой в конце: без инерции после отрыва.
+    private func drag(_ app: XCUIApplication, by distance: CGFloat) {
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: distance)),
+                    withVelocity: .slow, thenHoldForDuration: 0.4)
+    }
+
     /// Нажатие на часы прокручивает ленту к началу построенной части: самый ранний построенный вопрос — на экране.
-    /// (Ответы длиннее экрана, поэтому у конца сессии ни одного «Вопрос N» не видно.)
+    /// (Ответы длиннее экрана, поэтому у конца сессии ни одного «Вопрос N» не видно.) Рядом — какие прокрутки на
+    /// экране отвечают на часы (`--dump-scrolls`): iOS прокручивает, только если такая прокрутка одна.
     func testStatusBarScrollsToTop() {
-        let app = launch()
-        let last = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Вопрос 24:'")).firstMatch
+        let app = launch(["--dump-scrolls"])
+        let last = question(app, 24)
         XCTAssertTrue(last.waitForExistence(timeout: 10))
         sleep(2)
         let first = earliestBuilt(app) ?? 0
         let before = visibleQuestions(app)
+        save(element(app, "perf.scrolls").label, as: "perf-scrolls")
         XCTAssertFalse(before.contains(first), "лента открылась у конца сессии: вопрос \(first) не на экране, \(before)")
         tapClock(app)
         sleep(2)
-        let after = visibleQuestions(app)
-        save("first=\(first) before=\(before) after=\(after)", as: "perf-status-bar")
+        var after = visibleQuestions(app)
+        var how = "coordinate"
+        if !after.contains(first) {
+            // Запасной путь: строка состояния через SpringBoard, если тест её видит.
+            let bar = XCUIApplication(bundleIdentifier: "com.apple.springboard").statusBars.firstMatch
+            if bar.exists {
+                bar.tap()
+                sleep(2)
+                after = visibleQuestions(app)
+                how = "springboard"
+            } else {
+                how = "coordinate, springboard bar not found"
+            }
+        }
+        save("first=\(first) before=\(before) after=\(after) tap=\(how)", as: "perf-status-bar")
         snap("ui-p3-status-bar")
-        XCTAssertTrue(after.contains(first), "после нажатия на часы на экране начало построенной части: \(after)")
+        XCTAssertTrue(after.contains(first), "после нажатия на часы на экране начало построенной части: \(after) (\(how))")
     }
 
-    /// Ранние сообщения достраиваются сами, когда лента подходит к верху, и то, что на экране, не прыгает:
-    /// после нажатия на часы у верха стоит самый ранний построенный вопрос, а достроенные над ним — за краем экрана.
-    /// Дальше смахиваниями вниз — до первого вопроса сессии; замер кадров каждой порции — в `perf-earlier`.
+    /// Ранние сообщения достраиваются сами, когда лента подходит к верху, и то, что на экране, не прыгает. Ленту ведут
+    /// пальцем к началу протяжками одной длины; та, во время которой встала порция, сдвигает самый ранний построенный
+    /// вопрос на столько же, на сколько обычные: порция легла над ним, а лента сдвинулась на её высоту в том же кадре.
+    /// Дальше смахиваниями — до первого вопроса сессии; замер кадров каждой порции — в `perf-earlier`.
     func testEarlierMessagesLoadInPlace() {
         let app = launch()
-        let last = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Вопрос 24:'")).firstMatch
+        let last = question(app, 24)
         XCTAssertTrue(last.waitForExistence(timeout: 10))
         sleep(2)
         let opened = earliestBuilt(app) ?? 0
         XCTAssertGreaterThan(opened, 12, "при входе построен только конец длинной сессии: с вопроса \(opened)")
-        tapClock(app)
-        sleep(3)
-        let top = visibleQuestions(app)
-        let loaded = earliestBuilt(app) ?? 0
-        snap("ui-p4-earlier-at-top")
-        save("opened=\(opened) loaded=\(loaded) visible=\(top)", as: "perf-earlier-top")
-        XCTAssertLessThan(loaded, opened, "у верха ленты достроились ранние сообщения")
-        XCTAssertTrue(top.contains(opened), "на экране остался вопрос, у которого остановилась прокрутка: \(top)")
-        XCTAssertFalse(top.contains(loaded), "достроенные сообщения — над экраном, лента не прыгнула: \(top)")
+        let anchor = question(app, opened)
+        var moves: [Int] = []
+        var landed: Int?
+        for _ in 0..<14 {
+            let built = earliestBuilt(app)
+            let before = anchor.frame.minY
+            drag(app, by: 320)
+            sleep(1)
+            let move = Int(anchor.frame.minY - before)
+            if earliestBuilt(app) != built {
+                landed = move
+                break
+            }
+            moves.append(move)
+        }
+        snap("ui-p4-earlier-landed")
+        save("opened=\(opened) moves=\(moves) landed=\(landed.map { "\($0)" } ?? "-") built=\(earliestBuilt(app) ?? 0)",
+             as: "perf-earlier-drag")
+        guard let landed else {
+            XCTFail("за 14 протяжек к началу ранние сообщения не достроились: \(moves)")
+            return
+        }
+        let usual = moves.last ?? 300
+        XCTAssertLessThan(abs(landed - usual), 120, "лента не прыгнула: протяжка с порцией сдвинула \(landed) pt, обычная — \(usual)")
 
-        let first = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Вопрос 1:'")).firstMatch
+        let first = question(app, 1)
         for _ in 0..<40 where !first.exists {
             app.swipeDown(velocity: .fast)
         }

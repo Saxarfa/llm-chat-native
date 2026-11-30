@@ -549,6 +549,9 @@ private struct PrependMark: ViewModifier {
 /// под чатом и тоже считается (аудит 27.11.2026, пункт 7). Вид кладётся внутрь прокрутки и находит её среди родителей.
 struct ScrollsToTop: UIViewRepresentable {
     let enabled: Bool
+    /// Прокрутки лент (`ScrollViewCatcher`). Проба вложенной прокрутки, которая ещё не попала в свою прокрутку и нашла
+    /// среди родителей ленту, ленту не трогает.
+    static let feeds = NSHashTable<UIScrollView>.weakObjects()
 
     func makeUIView(context: Context) -> Probe {
         let view = Probe()
@@ -565,15 +568,23 @@ struct ScrollsToTop: UIViewRepresentable {
     final class Probe: UIView {
         var enabled = false
 
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            apply()
+        }
+
         override func didMoveToWindow() {
             super.didMoveToWindow()
             apply()
+            // Прокрутку вокруг вида SwiftUI может достроить позже — ещё раз после текущего прохода раскладки.
+            DispatchQueue.main.async { [weak self] in self?.apply() }
         }
 
         func apply() {
             var parent = superview
             while let current = parent, !(current is UIScrollView) { parent = current.superview }
-            if let scroll = parent as? UIScrollView, scroll.scrollsToTop != enabled { scroll.scrollsToTop = enabled }
+            guard let scroll = parent as? UIScrollView, !ScrollsToTop.feeds.contains(scroll) else { return }
+            if scroll.scrollsToTop != enabled { scroll.scrollsToTop = enabled }
         }
     }
 }
@@ -624,6 +635,7 @@ struct ScrollViewCatcher: UIViewRepresentable {
                 if let scroll = view as? UIScrollView {
                     holder?.view = scroll
                     // Нажатие на часы — к началу ленты (вложенные прокрутки это не перехватывают, `ScrollsToTop`).
+                    ScrollsToTop.feeds.add(scroll)
                     if !scroll.scrollsToTop { scroll.scrollsToTop = true }
                     return
                 }
