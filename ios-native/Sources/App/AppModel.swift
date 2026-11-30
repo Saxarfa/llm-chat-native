@@ -25,6 +25,9 @@ final class AppModel {
     var activeChatID: String? {
         didSet {
             guard oldValue != activeChatID else { return }
+            #if DEBUG
+            HitchMeter.shared.mark("open:" + (activeChatID ?? "new"))
+            #endif
             // Ушли из сессии «Инкогнито» — она закрывается на сервере и больше не открывается (как на сайте).
             if let old = oldValue, chats.first(where: { $0.id == old })?.temporary == true {
                 closeTemporary(old)
@@ -414,7 +417,7 @@ final class AppModel {
         case .chat, .sidebar, .thread, .threadTop, .streaming, .models, .media, .parameters, .nano, .settings,
              .branches, .memory, .knowledge, .omni, .studio, .studioSettings, .studioHistory, .studioArt,
              .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .tools, .queue,
-             .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost:
+             .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost, .longThread:
             user = PreviewScene.user
             chats = PreviewScene.chats
             models = PreviewScene.modelOptions
@@ -455,6 +458,18 @@ final class AppModel {
                 threadState = .loaded
                 threadChatID = "7"
                 chatMeta["7"] = ChatMeta(overrides: ["searchMode": "auto"], branch: "main")
+            }
+            if scene == .longThread {
+                // Две длинные сессии: вторая уже в кэше, как недавно открытая. Строчная разметка разобрана заранее —
+                // как у сессий с сервера (`InlineMarkdown.warm` в `apply`).
+                let wal = PreviewScene.longFeed("wal"), cover = PreviewScene.longFeed("cover")
+                InlineMarkdown.warm(wal[...])
+                InlineMarkdown.warm(cover[...])
+                activeChatID = "7"
+                thread = wal
+                threadState = .loaded
+                threadChatID = "7"
+                threadCache["3"] = cover
             }
             if scene == .streaming || scene == .queue {
                 lives["7"] = PreviewScene.live

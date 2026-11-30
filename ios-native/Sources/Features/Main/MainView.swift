@@ -92,6 +92,12 @@ struct MainView: View {
                     .accessibilityHidden(isOpen)
             }
             .simultaneousGesture(drag(width: width))
+            #if DEBUG
+            // Итог замера рывков для UI-теста (`--measure-hitches`).
+            .overlay(alignment: .topLeading) {
+                if HitchMeter.enabled { HitchReport() }
+            }
+            #endif
             .onAppear {
                 toggle.run = { setOpen(!isOpen) }
                 close.run = { setOpen(false) }

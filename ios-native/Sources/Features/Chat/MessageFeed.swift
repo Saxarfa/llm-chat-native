@@ -306,7 +306,8 @@ struct MessageFeed: View {
                                 // или «Недавних» лента создаётся заново, но сообщения стоят сразу.
                                 let fresh = FeedEntry.lastChat != model.activeChatID
                                 FeedEntry.lastChat = model.activeChatID
-                                enterAnimated = fresh && live == nil && model.preview == nil
+                                // Снимки — без въезда; сцена замера (`longThread`) — как в жизни.
+                                enterAnimated = fresh && live == nil && (model.preview == nil || model.preview == .longThread)
                                 entered = true
                                 if model.preview == .threadTop { following = false }
                             }

@@ -164,6 +164,8 @@ extension AppModel {
         }
         rememberOpened(id)
         if preview != nil {
+            // Снимки без сети: у сессии со своей лентой в кэше (`longThread`) показывается она.
+            if let cached = threadCache[id] { thread = cached }
             threadChatID = id
             threadState = .loaded
             return
