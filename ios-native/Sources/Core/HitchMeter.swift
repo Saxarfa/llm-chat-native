@@ -83,17 +83,56 @@ final class HitchMeter {
     }
 }
 
-/// Невидимая строка с итогом замера — её читает UI-тест.
+/// Прокрутки во всех окнах приложения и какие из них отвечают на нажатие на часы (`scrollsToTop`) — для UI-теста
+/// прокрутки к началу (`--dump-scrolls`). iOS прокручивает, только если такая прокрутка на экране одна.
+enum ScrollsDump {
+    nonisolated static let enabled = ProcessInfo.processInfo.arguments.contains("--dump-scrolls")
+
+    @MainActor
+    static func text() -> String {
+        var lines: [String] = []
+        var total = 0
+        func visit(_ view: UIView, in window: UIWindow) {
+            if let scroll = view as? UIScrollView {
+                total += 1
+                if scroll.scrollsToTop {
+                    let frame = scroll.convert(scroll.bounds, to: window)
+                    lines.append("\(type(of: scroll)) \(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))x\(Int(frame.height)) "
+                        + "hidden=\(scroll.isHidden) alpha=\(scroll.alpha) content=\(Int(scroll.contentSize.width))x\(Int(scroll.contentSize.height)) "
+                        + "window=\(type(of: window))")
+                }
+            }
+            for sub in view.subviews { visit(sub, in: window) }
+        }
+        for scene in UIApplication.shared.connectedScenes {
+            for window in (scene as? UIWindowScene)?.windows ?? [] { visit(window, in: window) }
+        }
+        return "all=\(total) top=\(lines.count)\n" + lines.joined(separator: "\n")
+    }
+}
+
+/// Невидимые строки с итогом замера — их читает UI-тест.
 struct HitchReport: View {
     var body: some View {
         let report = HitchMeter.shared.report
-        Text(report.isEmpty ? "-" : report)
+        VStack(spacing: 0) {
+            hidden(report.isEmpty ? "-" : report, id: "perf.report")
+            if ScrollsDump.enabled {
+                TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                    hidden(ScrollsDump.text(), id: "perf.scrolls")
+                }
+            }
+        }
+    }
+
+    private func hidden(_ text: String, id: String) -> some View {
+        Text(text)
             .font(.system(size: 2))
             .foregroundStyle(.clear)
             .frame(width: 2, height: 2)
             .clipped()
             .allowsHitTesting(false)
-            .accessibilityIdentifier("perf.report")
+            .accessibilityIdentifier(id)
     }
 }
 #endif
