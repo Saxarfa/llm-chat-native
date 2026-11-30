@@ -443,6 +443,7 @@ struct DraftAttachmentStrip: View {
             }
             .padding(.horizontal, 2)
             .padding(.top, 6)
+            .noScrollToTop()
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }

@@ -27,8 +27,11 @@ struct MessageFeed: View {
     @State private var bottomEdge: CGFloat = 0
     /// Пустое место под ответом: без него короткий ответ не дал бы вопросу встать к верху.
     @State private var room: CGFloat = 0
-    /// Сколько последних сообщений построено.
-    @State private var shown = MessageFeed.page
+    /// Сколько первых сообщений сессии не построено. При входе строится конец переписки высотой около трёх экранов
+    /// (`FeedBudget`), а ранние сообщения лента достраивает сама, когда до верха остаётся полтора экрана
+    /// (`loadEarlier`). nil — до первого показа: число считается по бюджету.
+    @State private var hidden: Int?
+    @State private var earlier = EarlierLoad()
     @State private var touch = TouchClock()
     @State private var scroll = ScrollHolder()
     /// Вход в готовый чат («Проявление ленты», `FeedEntrance`). `entered` — вход начат, `enterAnimated` — с
@@ -38,7 +41,8 @@ struct MessageFeed: View {
 
     private static let bottomID = "feed-bottom"
     private static let space = "feed-space"
-    private static let page = 30
+    /// Свой столбец ленты: место сообщения в нём не зависит от прокрутки (`PrependMark`).
+    private static let column = "feed-column"
     /// Отступы столбца ленты: между сообщениями (`FeedMetrics`), сверху (под шапкой) и снизу.
     private static let spacing = FeedMetrics.messageGap
     static let topPad: CGFloat = 20 + Theme.headerOverhang
@@ -113,6 +117,7 @@ struct MessageFeed: View {
         }
         refreshBottom(box: box)
         layoutPin()
+        loadEarlier()
         guard let view = scroll.view else { return }
         let gap = edge + Self.bottomPad - visibleBottom(view)
         if userScrolling(view) {
@@ -126,6 +131,53 @@ struct MessageFeed: View {
         // Во время перехода по «вниз» лента и так едет к концу — не перебиваем его анимацию.
         guard following, !pinPending, Date() >= touch.jumpUntil, gap > 0.5 else { return }
         view.setContentOffset(CGPoint(x: view.contentOffset.x, y: view.contentOffset.y + gap), animated: false)
+    }
+
+    /// Сколько первых сообщений не строить: запомненное число, но не больше, чем по бюджету для нынешней переписки
+    /// (после смены ветки она могла стать короче).
+    private static func skip(_ hidden: Int?, items: [FeedMessage]) -> Int {
+        min(hidden ?? .max, FeedBudget.openingSkip(items))
+    }
+
+    /// Лента подошла к верху построенной части — достраивает порцию ранних сообщений (прежде — кнопка «Показать
+    /// более ранние»). Пока ленту ведёт палец или она катится, порция встаёт сразу, а лента в том же кадре сдвигается
+    /// на её высоту (`PrependMark`): на экране ничего не прыгает. Прокрутку к началу по часам UIKit ведёт своей
+    /// анимацией, и сдвиг посреди неё затёрся бы — тогда порция ждёт, пока лента встанет. `settled` — повторная
+    /// проверка после паузы.
+    private func loadEarlier(settled: Bool = false) {
+        guard let view = scroll.view else { return }
+        if earlier.anchor != nil {
+            // Сдвиг прежней порции не пришёл — дольше полсекунды его не ждём.
+            guard Date.now.timeIntervalSince(earlier.started) > 0.5 else { return }
+            earlier.anchor = nil
+        }
+        let items = current.items
+        let skip = Self.skip(hidden, items: items)
+        guard skip > 0, skip < items.count else { return }
+        let fromTop = view.contentOffset.y + view.adjustedContentInset.top
+        guard fromTop < max(view.bounds.height * 1.5, 900) else { return }
+        let wait = earlier.notBefore.timeIntervalSinceNow
+        let still = settled && wait <= 0 && view.contentOffset.y == earlier.offset
+        guard (wait <= 0 && (view.isTracking || view.isDecelerating)) || still else {
+            guard !earlier.checking else { return }
+            earlier.checking = true
+            earlier.offset = view.contentOffset.y
+            let load = earlier
+            let delay = max(wait, 0.15)
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(delay))
+                load.checking = false
+                loadEarlier(settled: true)
+            }
+            return
+        }
+        let count = FeedBudget.count(items, before: skip, budget: FeedBudget.portion, least: 2, most: 20)
+        earlier.anchor = items[skip].id
+        earlier.started = .now
+        #if DEBUG
+        HitchMeter.shared.mark("earlier:\(count)")
+        #endif
+        hidden = skip - count
     }
 
     /// Конец переписки на экране — кнопка «вниз» не нужна. Низ считается видимый — над полем ввода и
@@ -218,30 +270,20 @@ struct MessageFeed: View {
             if items.isEmpty && shownLive == nil {
                 FeedNotice(text: "В этой сессии пока нет сообщений.", actionTitle: nil, action: {})
             } else {
-                let visible = items.suffix(shown)
-                let earlier = items.count - visible.count
+                let skip = Self.skip(hidden, items: items)
+                let visible = items[skip...]
                 GeometryReader { box in
                     ScrollViewReader { proxy in
                         ScrollView {
                             // Обычный (не ленивый) столбец: у ленивого высота содержимого
                             // оценивается приблизительно, из-за чего низ ленты обрезался.
-                            // Чтобы длинный чат не строился целиком, показываем последние
-                            // сообщения, а более ранние — по кнопке.
+                            // Чтобы длинная сессия не строилась целиком, построен только её конец,
+                            // а ранние сообщения достраиваются у верха (`loadEarlier`).
                             VStack(alignment: .leading, spacing: Self.spacing) {
-                                if earlier > 0 {
-                                    Button("Показать более ранние (\(earlier))") {
-                                        let anchor = visible.first?.id
-                                        shown += Self.page
-                                        DispatchQueue.main.async {
-                                            if let anchor { proxy.scrollTo(anchor, anchor: .top) }
-                                        }
-                                    }
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(Theme.muted)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .buttonStyle(PressScaleStyle())
-                                }
                                 ForEach(visible) { message in
+                                    // Первое сообщение до подгрузки ранних: по его новому месту лента сдвигается.
+                                    let mark = PrependMark(id: message.id, load: message.id == earlier.anchor ? earlier : nil,
+                                                           scroll: scroll, space: Self.column)
                                     if message.isUser {
                                         UserMessageView(message: message, canEdit: live == nil)
                                             .id(message.id)
@@ -250,12 +292,14 @@ struct MessageFeed: View {
                                                 insertion: .opacity.combined(with: .offset(y: 220)),
                                                 removal: .identity))
                                             .modifier(PinMark(active: message.id == pinBaseID, space: Self.space))
+                                            .modifier(mark)
                                     } else if message.rawID != shownLive?.replacingID {
                                         // Перегенерируемый ответ на время заменяет живая строка.
                                         AssistantMessageView(message: message, canRegenerate: live == nil)
                                             .id(message.id)
                                             .transition(.identity)
                                             .modifier(PinMark(active: message.id == pinBaseID, space: Self.space))
+                                            .modifier(mark)
                                     }
                                 }
                                 if let shownLive {
@@ -290,6 +334,7 @@ struct MessageFeed: View {
                                     })
                                     .id(Self.bottomID)
                             }
+                            .coordinateSpace(name: Self.column)
                             .modifier(FeedEntrance(entered: entered, animated: enterAnimated))
                             .padding(.horizontal, 15)
                             .padding(.top, Self.topPad)
@@ -302,11 +347,16 @@ struct MessageFeed: View {
                             .animation(Theme.spring, value: questions)
                             .onAppear {
                                 guard !entered else { return }
+                                // Построенная часть запоминается: новые сообщения в конце не сдвигают её начало.
+                                if hidden == nil { hidden = skip }
+                                // Ранние сообщения — не раньше, чем доиграет вход в сессию.
+                                earlier.notBefore = .now.addingTimeInterval(0.4)
                                 // Въезд — только при входе в чат: при возврате в тот же чат из студии
                                 // или «Недавних» лента создаётся заново, но сообщения стоят сразу.
                                 let fresh = FeedEntry.lastChat != model.activeChatID
                                 FeedEntry.lastChat = model.activeChatID
-                                enterAnimated = fresh && live == nil && model.preview == nil
+                                // Снимки — без въезда; сцена замера (`longThread`) — как в жизни.
+                                enterAnimated = fresh && live == nil && (model.preview == nil || model.preview == .longThread)
                                 entered = true
                                 if model.preview == .threadTop { following = false }
                             }
@@ -417,6 +467,124 @@ enum FeedMotion {
     static var settled: Bool { Date.now.timeIntervalSince(last) > 0.25 }
 }
 
+/// Сколько сообщений строить. Лента — обычный `VStack`, каждое построенное сообщение раскладывается целиком, и вход
+/// в длинную сессию с 30 сообщениями держал главный поток на время анимаций входа (замечание пользователя 01.12.2026:
+/// «тормоза, когда чат открываешь»). Высота сообщения оценивается по длине текста, без раскладки.
+enum FeedBudget {
+    /// Вход в сессию: конец переписки высотой около трёх экранов.
+    static let opening: CGFloat = 2600
+    /// Порция ранних сообщений у верха ленты — около двух экранов.
+    static let portion: CGFloat = 1700
+
+    /// Примерная высота сообщения: байты UTF-8 (кириллица — два на букву) по ширине строки ленты, плюс шапка,
+    /// ряд значков и картинки.
+    static func height(_ message: FeedMessage) -> CGFloat {
+        let text = CGFloat(message.text.utf8.count)
+        let media = CGFloat(message.attachments.count + message.arts.count) * 240
+        return message.isUser ? 60 + text * 0.25 + media : 100 + text * 0.33 + media
+    }
+
+    /// Сколько сообщений перед `end` набирают по высоте `budget` (не меньше `least` и не больше `most`).
+    static func count(_ items: [FeedMessage], before end: Int, budget: CGFloat, least: Int, most: Int) -> Int {
+        var total: CGFloat = 0
+        var taken = 0
+        var index = end - 1
+        while index >= 0, taken < most {
+            total += height(items[index])
+            taken += 1
+            index -= 1
+            if taken >= least, total >= budget { break }
+        }
+        return taken
+    }
+
+    /// Сколько первых сообщений не строить при входе: конец высотой `opening`, от 4 до 30 сообщений.
+    static func openingSkip(_ items: [FeedMessage]) -> Int {
+        items.count - count(items, before: items.count, budget: opening, least: 4, most: 30)
+    }
+}
+
+/// Подгрузка ранних сообщений (`MessageFeed.loadEarlier`). Класс, а не состояние: отметки не перерисовывают ленту.
+@MainActor
+private final class EarlierLoad {
+    /// Первое сообщение ленты до порции. Пока порции нет, оно стоит у верха столбца (0); новое место — высота порции.
+    var anchor: String?
+    var started = Date.distantPast
+    /// Раньше этого времени не достраиваем: доигрывает вход в сессию.
+    var notBefore = Date.distantPast
+    /// Проверка «лента у верха стоит» уже запланирована; `offset` — где лента была в момент планирования.
+    var checking = false
+    var offset: CGFloat = .nan
+
+    /// Порция встала над якорем `id`: лента сдвигается на её высоту в том же кадре — то, что было на экране, стоит
+    /// на месте. Отметка прежнего якоря, которая ещё не снята, ленту не двигает.
+    func landed(_ id: String, at top: CGFloat, scroll: ScrollHolder) {
+        guard anchor == id, top > 0.5 else { return }
+        anchor = nil
+        scroll.view?.contentOffset.y += top
+    }
+}
+
+/// Якорь подгрузки: сообщает новое место бывшего первого сообщения в столбце ленты. `load` — только у якоря.
+private struct PrependMark: ViewModifier {
+    let id: String
+    let load: EarlierLoad?
+    let scroll: ScrollHolder
+    let space: String
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let load {
+                Color.clear
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(space)).minY } action: { top in
+                        load.landed(id, at: top, scroll: scroll)
+                    }
+            }
+        }
+    }
+}
+
+/// Нажатие на часы прокручивает к началу, только если на экране одна прокрутка, которая это умеет. Лента —
+/// да; вложенные (код, таблица, вложения у поля ввода, само поле) — нет; шторка — только открытая: закрытая лежит
+/// под чатом и тоже считается (аудит 27.11.2026, пункт 7). Вид кладётся внутрь прокрутки и находит её среди родителей.
+struct ScrollsToTop: UIViewRepresentable {
+    let enabled: Bool
+
+    func makeUIView(context: Context) -> Probe {
+        let view = Probe()
+        view.isUserInteractionEnabled = false
+        view.enabled = enabled
+        return view
+    }
+
+    func updateUIView(_ view: Probe, context: Context) {
+        view.enabled = enabled
+        view.apply()
+    }
+
+    final class Probe: UIView {
+        var enabled = false
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+
+        func apply() {
+            var parent = superview
+            while let current = parent, !(current is UIScrollView) { parent = current.superview }
+            if let scroll = parent as? UIScrollView, scroll.scrollsToTop != enabled { scroll.scrollsToTop = enabled }
+        }
+    }
+}
+
+extension View {
+    /// Вложенная прокрутка не забирает у ленты прокрутку к началу по нажатию на часы (`ScrollsToTop`).
+    func noScrollToTop() -> some View {
+        background(ScrollsToTop(enabled: false))
+    }
+}
+
 /// UIScrollView ленты — для кнопки «вниз» — и подложка её содержимого (по ней считается низ переписки,
 /// `MessageFeed.contentEnd`). Слабые ссылки: лента живёт, пока открыт чат.
 final class ScrollHolder {
@@ -455,6 +623,8 @@ struct ScrollViewCatcher: UIViewRepresentable {
             while let view = parent {
                 if let scroll = view as? UIScrollView {
                     holder?.view = scroll
+                    // Нажатие на часы — к началу ленты (вложенные прокрутки это не перехватывают, `ScrollsToTop`).
+                    if !scroll.scrollsToTop { scroll.scrollsToTop = true }
                     return
                 }
                 parent = view.superview
@@ -582,7 +752,7 @@ private struct LiveAnswerView: View {
             }
             if !live.blocks.isEmpty {
                 // Пока слова выводятся, новые проступают мягким краем; при паузе и в дописанном ответе — обычный текст.
-                MarkdownView(blocks: live.blocks, streaming: !done && !live.stopping && live.content.flowing)
+                MarkdownView(blocks: live.blocks, streaming: !done && !live.stopping && live.content.flowing, live: true)
             }
             ForEach(live.arts) { art in
                 ArtView(art: art)

@@ -43,6 +43,7 @@ struct SidebarView: View {
             // Строки 50 pt: без запаса «Показать все» оставалось под фото профиля и «Новой сессией»
             // и не нажималось (UI-тест сборки 33).
             .padding(.bottom, 72)
+            .background(SidebarScrollsToTop())
         }
         .refreshable { await model.refreshChats() }
         // Штатное размытие прокрутки без тонированного Material поверх списка.
@@ -274,6 +275,17 @@ struct SidebarView: View {
         .padding(.leading, 24)
         .padding(.trailing, 24)
         .padding(.top, 6)
+    }
+}
+
+/// Список шторки прокручивается к началу по нажатию на часы, только пока шторка открыта: закрытая лежит под чатом,
+/// и вторая такая прокрутка на экране отняла бы это у ленты (`ScrollsToTop`). Отдельный вид: смена `motionPaused`
+/// пересчитывает только его, а не всю шторку.
+private struct SidebarScrollsToTop: View {
+    @Environment(\.motionPaused) private var closed
+
+    var body: some View {
+        ScrollsToTop(enabled: !closed)
     }
 }
 

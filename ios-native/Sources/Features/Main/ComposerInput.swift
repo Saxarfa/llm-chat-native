@@ -23,6 +23,8 @@ struct ComposerInput: UIViewRepresentable {
         view.contentInset = .zero
         view.contentInsetAdjustmentBehavior = .never
         view.showsVerticalScrollIndicator = false
+        // Поле — тоже UIScrollView: иначе нажатие на часы не прокручивало бы ленту к началу (`ScrollsToTop`).
+        view.scrollsToTop = false
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.accessibilityIdentifier = "chat.input"
         return view

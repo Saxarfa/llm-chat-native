@@ -144,6 +144,9 @@ struct MarkdownView: View {
     let blocks: [MarkdownBlock]
     /// Ответ ещё пишется: новые слова последнего абзаца проступают из прозрачности (`StreamTail`).
     var streaming = false
+    /// Живой ответ (`LiveAnswerView`): только у его абзацев есть проявление (`StreamTail`). У сохранённых его нет вовсе —
+    /// раньше каждый абзац ленты держал своё состояние и задачу, и вход в длинную сессию создавал их сотнями.
+    var live = false
     /// Шрифт ответов из настроек (по умолчанию — с засечками, как у Claude). Читается здесь, один раз на ответ;
     /// блоки получают готовый `AnswerStyle`.
     @AppStorage(AnswerFont.key) private var font = AnswerFont.serif
@@ -154,7 +157,7 @@ struct MarkdownView: View {
         let last = blocks.last?.id
         VStack(alignment: .leading, spacing: 14) {
             ForEach(blocks) { block in
-                MarkdownBlockView(block: block, style: style, tail: streaming && block.id == last)
+                MarkdownBlockView(block: block, style: style, live: live, tail: streaming && block.id == last)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -164,6 +167,8 @@ struct MarkdownView: View {
 private struct MarkdownBlockView: View {
     let block: MarkdownBlock
     let style: AnswerStyle
+    /// Блок живого ответа (`MarkdownView.live`).
+    let live: Bool
     /// Последний блок выводимого ответа: у его текста мягкий край.
     var tail = false
 
@@ -177,7 +182,7 @@ private struct MarkdownBlockView: View {
                 .padding(.top, level <= 2 ? 6 : 2)
                 .accessibilityAddTraits(.isHeader)
         case .paragraph(let text):
-            BodyText(text: text, style: style, tail: tail)
+            BodyText(text: text, style: style, live: live, tail: tail)
         case .code(let language, let text):
             CodeBlockView(language: language, code: text)
         case .list(let items):
@@ -188,13 +193,13 @@ private struct MarkdownBlockView: View {
                             .font(.system(size: style.textSize, design: style.design).monospacedDigit())
                             .foregroundStyle(Theme.muted)
                             .frame(minWidth: 16, alignment: .trailing)
-                        BodyText(text: item.text, style: style, tail: tail && item.id == items.last?.id)
+                        BodyText(text: item.text, style: style, live: live, tail: tail && item.id == items.last?.id)
                     }
                     .padding(.leading, CGFloat(item.indent) * 20)
                 }
             }
         case .quote(let text):
-            BodyText(text: text, style: style, color: Theme.muted, tail: tail)
+            BodyText(text: text, style: style, color: Theme.muted, live: live, tail: tail)
                 .padding(.leading, 14)
                 .overlay(alignment: .leading) {
                     Capsule().fill(Theme.fillActive).frame(width: 3)
@@ -211,6 +216,8 @@ private struct BodyText: View {
     let text: String
     let style: AnswerStyle
     var color: Color = Theme.ink
+    /// Абзац живого ответа: только у него есть проявление (`StreamTail`). Не меняется за жизнь вида.
+    var live = false
     /// Мягкий край выводимого ответа (`StreamTail`).
     var tail = false
 
@@ -218,14 +225,20 @@ private struct BodyText: View {
         // Текст ответа — шрифтом из настроек; по умолчанию с засечками, как в приложении Claude.
         let points = style.textSize
         let rendered = InlineMarkdown.render(text, size: points)
-        Text(rendered)
+        let paragraph = Text(rendered)
             .font(.system(size: points, design: style.design))
             .foregroundStyle(color)
             .lineSpacing(5)
-            // Длина считается только у выводимого абзаца.
-            .modifier(StreamTail(active: tail, length: tail ? rendered.characters.count : 0))
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        Group {
+            if live {
+                // Длина считается только у выводимого абзаца.
+                paragraph.modifier(StreamTail(active: tail, length: tail ? rendered.characters.count : 0))
+            } else {
+                paragraph
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -444,6 +457,7 @@ private struct CodeBlockView: View {
                     .fixedSize(horizontal: true, vertical: true)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 14)
+                    .noScrollToTop()
             }
             // Короткий код не «гуляет» вбок: прокрутка — только когда строки шире блока.
             .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
@@ -538,7 +552,7 @@ private struct TableBlockView: View {
                 grid(fitted)
             } else {
                 // Не влезает — столбцы самые узкие без разрыва слов: за краем прячется как можно меньше.
-                ScrollView(.horizontal, showsIndicators: false) { grid(fitted) }
+                ScrollView(.horizontal, showsIndicators: false) { grid(fitted).noScrollToTop() }
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
         }

@@ -164,6 +164,8 @@ extension AppModel {
         }
         rememberOpened(id)
         if preview != nil {
+            // Снимки без сети: у сессии со своей лентой в кэше (`longThread`) показывается она.
+            if let cached = threadCache[id] { thread = cached }
             threadChatID = id
             threadState = .loaded
             return
@@ -274,6 +276,12 @@ extension AppModel {
             InlineMarkdown.warm(items.suffix(30))
             return items
         }.value
+        // Ранние сообщения лента достраивает у верха (`MessageFeed.loadEarlier`): их строчная разметка — тоже заранее,
+        // уже после показа и с низким приоритетом.
+        let older = items.dropLast(30).suffix(90)
+        if !older.isEmpty {
+            Task.detached(priority: .utility) { InlineMarkdown.warm(older) }
+        }
         threadCache[id] = items
         guard activeChatID == id else {
             dropSettled(id)

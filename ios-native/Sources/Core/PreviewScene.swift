@@ -29,6 +29,8 @@ enum PreviewScene: String, CaseIterable {
     case incognito, sources
     /// 0.17: «Стоимость» сессии (меню «⋯»).
     case cost
+    /// 0.17.6: две длинные сессии (`longFeed`) — замер входа в сессию, прокрутка к началу и подгрузка ранних сообщений.
+    case longThread
 
     /// Тема снимка: светлая — у сцен `light…`, у остальных тёмная.
     var appearance: Appearance {
@@ -339,6 +341,55 @@ enum PreviewScene: String, CaseIterable {
     **Проверка**
     Перечитать: нет ли лишних подробностей про формат кадров и контрольные суммы. Для короткого объяснения они не нужны.
     """#
+
+    /// Длинная переписка сцены `longThread`: 24 вопроса «Вопрос N: …» и ответы на два-три экрана — заголовок,
+    /// абзацы, списки, код, таблицы, цитата. `topic` — «wal» или «cover»: у двух сессий разный текст.
+    static func longFeed(_ topic: String) -> [FeedMessage] {
+        let sentences = topic == "wal" ? [
+            "Журнал упреждающей записи держит изменения отдельно от основной базы до контрольной точки.",
+            "Читатели берут снимок на момент начала чтения и не мешают писателю дописывать новые кадры.",
+            "Контрольная точка переносит накопленные кадры в основной файл и освобождает место в журнале.",
+            "Если журнал растёт без остановки, какой-то читатель слишком долго держит старый снимок.",
+            "Копию открытой базы делают встроенным механизмом резервного копирования, а не копированием файла.",
+            "Синхронизация NORMAL в режиме WAL безопасна: после сбоя теряются только незавершённые транзакции.",
+            "На сетевых дисках WAL не работает: общей памяти индекса нужен один компьютер.",
+            "Размер страницы влияет на скорость больших чтений, но менять его стоит только на новой базе.",
+        ] : [
+            "Обложка должна читаться в маленьком квадрате ленты, поэтому крупная форма важнее мелких деталей.",
+            "Тёплый закатный свет хорошо держит настроение альбома и не спорит с названием.",
+            "Название лучше ставить в верхнюю треть: внизу его закрывают кнопки плеера.",
+            "Зернистость плёнки добавляет живости, но на тёмных участках её стоит приглушить.",
+            "Два-три цвета палитры проще повторить на афишах, футболках и в оформлении концертов.",
+            "Фотография с рук часто выглядит честнее постановочной, если в кадре есть движение.",
+            "Шрифт с засечками делает обложку спокойнее, гротеск — резче и современнее.",
+            "Перед печатью обложку проверяют в оттенках серого: так видно, держится ли композиция.",
+        ]
+        func paragraph(_ seed: Int, _ count: Int) -> String {
+            (0..<count).map { sentences[(seed + $0 * 3) % sentences.count] }.joined(separator: " ")
+        }
+        var raw: [ChatMessage] = []
+        for number in 1...24 {
+            raw.append(ChatMessage(id: "\(topic)-q\(number)", role: "user",
+                                   content: "Вопрос \(number): " + paragraph(number, 1 + number % 3)))
+            var parts = ["## Часть \(number)", paragraph(number, 5), paragraph(number + 1, 4)]
+            if number % 2 == 0 {
+                parts.append((1...5).map { "- " + sentences[($0 + number) % sentences.count] }.joined(separator: "\n"))
+            }
+            if number % 3 == 0 {
+                parts.append("```python\nimport sqlite3\n\nconn = sqlite3.connect(\"app.db\")\n"
+                    + "conn.execute(\"PRAGMA journal_mode=WAL\")\nfor row in conn.execute(\"SELECT name FROM sqlite_master\"):\n"
+                    + "    print(row)\n```")
+            }
+            if number % 4 == 0 {
+                parts.append("| Вариант | Плюс | Минус |\n|---|---|---|\n| Первый | проще | медленнее |\n| Второй | быстрее | сложнее |")
+            }
+            parts.append(paragraph(number + 2, 6))
+            parts.append("> " + sentences[number % sentences.count])
+            raw.append(ChatMessage(id: "\(topic)-a\(number)", role: "assistant", content: parts.joined(separator: "\n\n"),
+                                   model: "gemma-3-27b"))
+        }
+        return FeedMessage.build(from: raw)
+    }
 
     static let feed: [FeedMessage] = FeedMessage.build(from: [
         ChatMessage(id: "a", role: "user", content: "Объясни коротко, как устроен WAL в SQLite и когда его включать."),
