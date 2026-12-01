@@ -123,6 +123,21 @@ final class FeedPerfUITests: XCTestCase {
         }
         save("first=\(first) before=\(before) tries=\(tries)", as: "perf-status-bar")
         snap("ui-p3-status-bar")
+
+        // Что лента делает дальше (0.17.7): кнопка `perf.top` запускает ту же анимированную прокрутку UIKit, что и
+        // нажатие на часы. Лента открыта у конца ответа и «идёт за текстом» — раньше она тут же возвращалась вниз;
+        // а доехав до верха построенной части, вставала, хотя переписка начинается выше.
+        XCTAssertGreaterThan(first, 1, "при входе построен только конец сессии")
+        let top = element(app, "perf.top")
+        XCTAssertTrue(top.waitForExistence(timeout: 5))
+        top.tap()
+        sleep(4)
+        let built = earliestBuilt(app) ?? 0
+        let seen = visibleQuestions(app)
+        snap("ui-p3-top")
+        save("built=\(built) seen=\(seen)\n" + element(app, "perf.report").label, as: "perf-top")
+        XCTAssertEqual(built, 1, "переписка достроена до начала")
+        XCTAssertTrue(seen.contains(1), "лента доехала до первого вопроса: на экране \(seen)")
     }
 
     /// Ранние сообщения достраиваются сами, когда лента подходит к верху, и то, что на экране, не прыгает. Ленту ведут

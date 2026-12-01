@@ -109,6 +109,14 @@ enum ScrollsDump {
         }
         return "all=\(total) top=\(lines.count)\n" + lines.joined(separator: "\n")
     }
+
+    /// Та же анимированная прокрутка к началу, какой UIKit отвечает на нажатие на часы: само нажатие UI-тест в
+    /// симуляторе не воспроизводит, а дальше лента должна вести себя так же (кнопка `perf.top`).
+    @MainActor
+    static func scrollFeedToTop() {
+        guard let feed = ScrollsToTop.feeds.allObjects.first(where: { $0.window != nil }) else { return }
+        feed.setContentOffset(CGPoint(x: feed.contentOffset.x, y: -feed.adjustedContentInset.top), animated: true)
+    }
 }
 
 /// Невидимые строки с итогом замера — их читает UI-тест.
@@ -121,6 +129,12 @@ struct HitchReport: View {
                 TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                     hidden(ScrollsDump.text(), id: "perf.scrolls")
                 }
+                Button("top", action: ScrollsDump.scrollFeedToTop)
+                    .font(.system(size: 8))
+                    .foregroundStyle(.clear)
+                    .frame(width: 44, height: 24)
+                    .contentShape(Rectangle())
+                    .accessibilityIdentifier("perf.top")
             }
         }
     }

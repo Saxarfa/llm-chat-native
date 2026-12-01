@@ -45,9 +45,9 @@ struct ChatScreen: View {
                     .onTapGesture { Keyboard.hide() }
                     // Свой экземпляр ленты на каждый чат: позиция прокрутки не переносится.
                     .id(model.activeChatID)
-                    // Переход между чатами: прежний тает, новый проявляется; сообщения нового
-                    // въезжают сбоку сами (`FeedEntrance` в `MessageFeed`), поэтому подъёма здесь нет.
-                    .transition(.opacity)
+                    // Переход между чатами: прежний уходит сразу, текст нового быстро проступает сам
+                    // (`FeedEntrance` в `MessageFeed`). Две ленты разом, одна сквозь другую, здесь не рисуются.
+                    .transition(.identity)
             }
         }
         .animation(.easeOut(duration: 0.18), value: model.activeChatID)

@@ -117,8 +117,9 @@ struct MessageFeed: View {
         }
         refreshBottom(box: box)
         layoutPin()
-        loadEarlier()
         guard let view = scroll.view else { return }
+        let rising = trackGlide(view)
+        loadEarlier()
         let gap = edge + Self.bottomPad - visibleBottom(view)
         if userScrolling(view) {
             // Решает только сам человек: у конца ответа — идём за текстом, выше или ниже — нет.
@@ -130,7 +131,75 @@ struct MessageFeed: View {
         }
         // Во время перехода по «вниз» лента и так едет к концу — не перебиваем его анимацию.
         guard following, !pinPending, Date() >= touch.jumpUntil, gap > 0.5 else { return }
+        if rising {
+            // Низ ушёл не оттого, что ответ вырос: ленту повели вверх без пальца — нажали на часы. Раньше она тут же
+            // возвращалась к концу ответа и обрывала прокрутку к началу (0.17.6: «двигает вверх и всё»). Дальше
+            // за текстом не идём — как если бы человек отлистал сам; сдвиг в пару точек этого ещё не значит.
+            if earlier.glide >= 12 { following = false }
+            return
+        }
         view.setContentOffset(CGPoint(x: view.contentOffset.x, y: view.contentOffset.y + gap), animated: false)
+    }
+
+    /// Лента на этом кадре сдвинулась вверх сама, без пальца, — так UIKit ведёт её к началу по нажатию на часы.
+    /// Пройденное так подряд копится в `earlier.glide`. Смена нижнего отступа (клавиатура) — не такое движение.
+    private func trackGlide(_ view: UIScrollView) -> Bool {
+        let offset = view.contentOffset.y
+        let inset = view.adjustedContentInset.bottom
+        let delta = offset - earlier.lastOffset - FeedMotion.ownShift
+        FeedMotion.ownShift = 0
+        let sameInset = inset == earlier.lastInset
+        let byHand = userScrolling(view)
+        earlier.lastOffset = offset
+        earlier.lastInset = inset
+        if byHand || !sameInset || delta > 0.5 || Date.now.timeIntervalSince(earlier.lastMove) > 0.2 { earlier.glide = 0 }
+        // Любой сдвиг вверх: первые кадры анимации UIKit короче полуточки, а при росте ответа
+        // смещение не меняется вовсе.
+        guard !byHand, sameInset, delta < -0.01 else { return false }
+        earlier.glide -= delta
+        earlier.lastMove = .now
+        return true
+    }
+
+    /// Переписка выше видимой части ленты: её есть куда прокручивать.
+    private func tallerThanScreen(_ view: UIScrollView) -> Bool {
+        guard let end = contentEnd(view) else { return false }
+        let inset = view.adjustedContentInset
+        return end > view.bounds.height - inset.top - inset.bottom + 1
+    }
+
+    /// Нажатие на часы: UIKit довёл ленту до верха построенной части, а переписка начинается выше. Она достраивается
+    /// вся — порциями до 40 сообщений, после каждой лента сдвигается на её высоту, и на экране ничего не меняется, —
+    /// и лента едет дальше, к настоящему началу. Касание или смена сессии прерывают.
+    private func goToStart() {
+        guard !earlier.toStart else { return }
+        earlier.toStart = true
+        earlier.glide = 0
+        let load = earlier
+        let chat = model.activeChatID
+        Task { @MainActor in
+            defer { load.toStart = false }
+            while let view = scroll.view, !view.isTracking, model.activeChatID == chat {
+                let items = current.items
+                let skip = Self.skip(hidden, items: items)
+                guard skip > 0, skip < items.count else {
+                    view.setContentOffset(CGPoint(x: view.contentOffset.x, y: -view.adjustedContentInset.top), animated: true)
+                    return
+                }
+                let count = min(skip, 40)
+                load.anchor = items[skip].id
+                load.started = .now
+                #if DEBUG
+                HitchMeter.shared.mark("start:\(count)")
+                #endif
+                hidden = skip - count
+                // Порция встаёт со следующим кадром (`EarlierLoad.landed` снимает якорь); дольше полсекунды не ждём.
+                while load.anchor != nil, Date.now.timeIntervalSince(load.started) < 0.5 {
+                    try? await Task.sleep(for: .milliseconds(8))
+                }
+                load.anchor = nil
+            }
+        }
     }
 
     /// Сколько первых сообщений не строить: запомненное число, но не больше, чем по бюджету для нынешней переписки
@@ -145,7 +214,7 @@ struct MessageFeed: View {
     /// анимацией, и сдвиг посреди неё затёрся бы — тогда порция ждёт, пока лента встанет. `settled` — повторная
     /// проверка после паузы.
     private func loadEarlier(settled: Bool = false) {
-        guard let view = scroll.view else { return }
+        guard let view = scroll.view, !earlier.toStart else { return }
         if earlier.anchor != nil {
             // Сдвиг прежней порции не пришёл — дольше полсекунды его не ждём.
             guard Date.now.timeIntervalSince(earlier.started) > 0.5 else { return }
@@ -157,6 +226,11 @@ struct MessageFeed: View {
         let fromTop = view.contentOffset.y + view.adjustedContentInset.top
         guard fromTop < max(view.bounds.height * 1.5, 900) else { return }
         let wait = earlier.notBefore.timeIntervalSinceNow
+        // Лента сама, без пальца, доехала до самого верха построенной части — это прокрутка к началу по часам.
+        if fromTop <= 0.5, earlier.glide >= 4, wait <= 0, !userScrolling(view), tallerThanScreen(view) {
+            goToStart()
+            return
+        }
         let still = settled && wait <= 0 && view.contentOffset.y == earlier.offset
         guard (wait <= 0 && (view.isTracking || view.isDecelerating)) || still else {
             guard !earlier.checking else { return }
@@ -415,21 +489,18 @@ enum FeedEntry {
     static var lastChat: String?
 }
 
-/// Вход в готовый чат — «Проявление ленты» (выбор пользователя 23.11.2026 из четырёх вариантов на макете):
-/// вся лента одним блоком проступает и поднимается на 6 pt за 0,22 с, без очереди по сообщениям. Прежний
-/// въезд «Навстречу» (вопросы справа, ответы слева, каждое со своей задержкой) не возвращать.
-/// До входа лента скрыта; без `animated` встаёт сразу.
+/// Вход в готовый чат — текст проступает за 0,1 с, без сдвига и без очереди по сообщениям (просьба пользователя
+/// 01.12.2026: «быстрое появление текста»). Прежнее «Проявление ленты» (0,22 с с подъёмом на 6 pt, под ним ещё
+/// 0,18 с таял прежний чат) шло, пока лента строилась, и на глаз рвалось; въезд «Навстречу» (вопросы справа,
+/// ответы слева) не возвращать. До входа лента скрыта; без `animated` встаёт сразу.
 private struct FeedEntrance: ViewModifier {
     let entered: Bool
     let animated: Bool
 
     func body(content: Content) -> some View {
-        let lift: CGFloat = entered ? 0 : 6
         content
             .opacity(entered ? 1 : 0)
-            // Сдвиг только при отрисовке: замеры низа ленты и места под вопросом (`PinMark`) не съезжают.
-            .visualEffect { view, _ in view.offset(y: lift) }
-            .animation(animated ? .smooth(duration: 0.22) : nil, value: entered)
+            .animation(animated ? .easeOut(duration: 0.1) : nil, value: entered)
     }
 }
 
@@ -465,6 +536,11 @@ enum FeedMotion {
 
     /// Лента стоит дольше четверти секунды.
     static var settled: Bool { Date.now.timeIntervalSince(last) > 0.25 }
+
+    /// На сколько лента сама сдвинула прокрутку в одном кадре с правкой содержимого (порция ранних сообщений, срез
+    /// текста размышлений): на экране при этом ничего не едет, и движением ленты такой сдвиг не считается
+    /// (`MessageFeed.trackGlide`).
+    static var ownShift: CGFloat = 0
 }
 
 /// Сколько сообщений строить. Лента — обычный `VStack`, каждое построенное сообщение раскладывается целиком, и вход
@@ -517,6 +593,14 @@ private final class EarlierLoad {
     /// Проверка «лента у верха стоит» уже запланирована; `offset` — где лента была в момент планирования.
     var checking = false
     var offset: CGFloat = .nan
+    /// Сколько лента подряд проехала вверх сама, без пальца (`MessageFeed.trackGlide`), смещение и нижний отступ
+    /// на прошлом кадре прокрутки и время последнего такого сдвига.
+    var glide: CGFloat = 0
+    var lastOffset: CGFloat = .nan
+    var lastInset: CGFloat = .nan
+    var lastMove = Date.distantPast
+    /// Переписка достраивается целиком для прокрутки к началу (`MessageFeed.goToStart`): обычных порций нет.
+    var toStart = false
 
     /// Порция встала над якорем `id`: лента сдвигается на её высоту в том же кадре — то, что было на экране, стоит
     /// на месте. Отметка прежнего якоря, которая ещё не снята, ленту не двигает.
@@ -524,6 +608,7 @@ private final class EarlierLoad {
         guard anchor == id, top > 0.5 else { return }
         anchor = nil
         scroll.view?.contentOffset.y += top
+        FeedMotion.ownShift += top
     }
 }
 
@@ -1577,6 +1662,7 @@ private struct ReasoningView: View {
         reveal.pendingCollapse = false
         if reveal.pendingShift > 0, let scroll = headProbe.scrollView {
             scroll.contentOffset.y -= reveal.pendingShift
+            FeedMotion.ownShift -= reveal.pendingShift
         }
         reveal.pendingShift = 0
         fold()
