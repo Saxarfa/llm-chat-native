@@ -193,9 +193,12 @@ struct MessageFeed: View {
                 HitchMeter.shared.mark("start:\(count)")
                 #endif
                 hidden = skip - count
-                // Порция встаёт со следующим кадром (`EarlierLoad.landed` снимает якорь); дольше полсекунды не ждём.
-                while load.anchor != nil, Date.now.timeIntervalSince(load.started) < 0.5 {
+                // Порция встаёт со следующим кадром (`EarlierLoad.landed` снимает якорь). Ждём по числу проверок, а не
+                // по часам: сам кадр с порцией может строиться дольше полусекунды.
+                var checks = 0
+                while load.anchor != nil, checks < 60 {
                     try? await Task.sleep(for: .milliseconds(8))
+                    checks += 1
                 }
                 load.anchor = nil
             }

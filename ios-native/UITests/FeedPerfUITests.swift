@@ -131,7 +131,7 @@ final class FeedPerfUITests: XCTestCase {
         let top = element(app, "perf.top")
         XCTAssertTrue(top.waitForExistence(timeout: 5))
         top.tap()
-        sleep(4)
+        sleep(6)
         let built = earliestBuilt(app) ?? 0
         let seen = visibleQuestions(app)
         snap("ui-p3-top")
