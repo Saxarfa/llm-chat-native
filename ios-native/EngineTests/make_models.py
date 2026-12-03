@@ -205,7 +205,8 @@ def hybrid():
             model.add(prefix + "attn_gate.weight", [embd, inner])
             model.add(prefix + "ssm_conv1d.weight", [kernel, key_dim * 2 + inner])
             model.add(prefix + "ssm_dt.bias", [v_heads])
-            model.add(prefix + "ssm_a", [v_heads], fill=0.5)
+            # Затухание памяти: в файле лежит −exp(A). Плюс вместо минуса — память растёт, и через сотню токенов все числа — NaN.
+            model.add(prefix + "ssm_a", [v_heads], fill=-0.5)
             model.add(prefix + "ssm_beta.weight", [embd, v_heads])
             model.add(prefix + "ssm_alpha.weight", [embd, v_heads])
             model.norm(prefix + "ssm_norm.weight", state)
