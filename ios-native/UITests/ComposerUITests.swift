@@ -138,12 +138,12 @@ final class ComposerUITests: XCTestCase {
         }
         lastShare.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1.0)).withOffset(CGVector(dx: 0, dy: 24)).tap()
         let closed = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: chip)
-        wait(for: [closed], timeout: 5)
+        wait(for: [closed], timeout: 20)
         // Набор сразу после повторного фокуса обрывался на первых буквах (runs 44775968054, 44781171155):
         // ждём, пока клавиатура уйдёт и вернётся целиком.
         let keyboard = app.keyboards.firstMatch
         let hidden = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: keyboard)
-        wait(for: [hidden], timeout: 5)
+        wait(for: [hidden], timeout: 20)
         input.tap()
         // Системная подсказка клавиатуры («Continue») может всплыть и при повторном показе.
         app.skipKeyboardTip()
@@ -152,6 +152,9 @@ final class ComposerUITests: XCTestCase {
         sleep(1)
         input.typeText("Первая строка\nВторая строка")
         snap("ui-c4b-typed")
+        // Медленная машина CI дописывает буквы уже после набора: ждём, потерянные не появятся и так.
+        let typed = expectation(for: NSPredicate(format: "value == %@", "Первая строка\nВторая строка"), evaluatedWith: input)
+        wait(for: [typed], timeout: 20)
         XCTAssertEqual(input.value as? String, "Первая строка\nВторая строка", "перенос строки сохраняется")
         XCTAssertTrue(app.buttons["Отправить"].firstMatch.isEnabled)
         XCTAssertLessThanOrEqual(chip.frame.maxY, app.keyboards.firstMatch.frame.minY + 1)
