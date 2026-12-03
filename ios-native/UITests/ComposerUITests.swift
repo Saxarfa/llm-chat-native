@@ -125,6 +125,11 @@ final class ComposerUITests: XCTestCase {
         snap("ui-c4a-focus")
         let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Модель:'")).firstMatch
         XCTAssertTrue(chip.waitForExistence(timeout: 5), "пустое поле с клавиатурой раскрывается в карточку")
+        // Клавиатура только что запущенного симулятора подвисает на первой букве и теряет остальные (run 47161369316):
+        // первая буква — здесь, проверка набора ниже остаётся строгой.
+        app.typeText("а")
+        sleep(2)
+        app.typeText(XCUIKeyboardKey.delete.rawValue)
         sleep(1)
         snap("ui-c4-card")
         // Пустая карточка сворачивается после ухода клавиатуры и раскрывается повторно.
