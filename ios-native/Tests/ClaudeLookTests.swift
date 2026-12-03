@@ -72,11 +72,15 @@ final class ClaudeLookTests: XCTestCase {
     }
 
     @MainActor
-    func testProfileModelsIncludeProfiles() async {
+    func testProfileModelsSkipDeletedModels() async {
         let app = AppModel(preview: .settings)
         await app.bootstrap()
         app.settings.modelProfiles["old-model"] = ["alias": "Старая"]
-        XCTAssertTrue(app.profileModels.contains("old-model"))
+        app.settings.modelProfiles["phone/deleted.gguf"] = ["alias": "Удалённая"]
+        app.settings.modelProfiles["aistudio/gemini-9-test"] = ["alias": "Облачная"]
+        XCTAssertFalse(app.profileModels.contains("old-model"), "файла на ПК уже нет")
+        XCTAssertFalse(app.profileModels.contains("phone/deleted.gguf"), "на телефоне не скачана")
+        XCTAssertTrue(app.profileModels.contains("aistudio/gemini-9-test"))
         XCTAssertEqual(app.profileModels.filter { $0 == "gemma-26b-qat" }.count, 1, "без повторов")
         await app.saveModelProfile("gemma-26b-qat", ["tagline": "Для кода"])
         XCTAssertEqual(ChatConfig.text(ChatConfig.dict(app.settings.modelProfiles["gemma-26b-qat"])["tagline"]), "Для кода")

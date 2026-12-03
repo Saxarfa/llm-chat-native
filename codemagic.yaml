@@ -17,8 +17,8 @@ workflows:
       - name: Fetch llama.cpp (iOS xcframework)
         script: |
           set -euo pipefail
-          tag=b11870
-          sum=5206da648efdb196350da7d6dad2edf34a4290cdbe93c27680ce025f273567e3
+          tag=b12931
+          sum=066e04c6f681bc3d153a0b481bdacb2db6c2ee54c2119c7cf9fab3e6c4ddbee4
           tmp="$(mktemp -d)"
           curl -sSfL -o "$tmp/llama.zip" "https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-xcframework.zip"
           echo "$sum  $tmp/llama.zip" | shasum -a 256 -c -

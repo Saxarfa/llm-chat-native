@@ -320,10 +320,20 @@ enum ChatConfig {
         case "qwen-3.6-35b-a3b-mtp":
             return ["temperature": 1, "top_p": 0.95, "min_p": 0, "top_k": 20, "repeat_penalty": 1,
                     "presence_penalty": 1.5, "frequency_penalty": 0, "max_tokens": -1, "thinking": true]
+        // Карточка Qwen 3.8: режим с рассуждениями (без них — `qwen38Instruct`), как `modelDefaults` в `domain.ts`.
+        case "qwen-3.8-27b-it":
+            return ["temperature": 1, "top_p": 0.95, "min_p": 0, "top_k": 20, "repeat_penalty": 1,
+                    "presence_penalty": 0, "frequency_penalty": 0]
         default:
             return [:]
         }
     }
+
+    /// Qwen 3.8 с выключенными рассуждениями: значения из карточки модели.
+    private static let qwen38Instruct: [String: Any] = [
+        "temperature": 0.7, "top_p": 0.8, "min_p": 0, "top_k": 20, "repeat_penalty": 1,
+        "presence_penalty": 1.5, "frequency_penalty": 0,
+    ]
 
     private static func reasoningStrength(_ model: String, saved: [String: Any]) -> String {
         let levels = studioLevels[model]
@@ -354,6 +364,20 @@ enum ChatConfig {
         return ChatParameters.claudeLevels.contains { $0.value == chosen } ? chosen : "medium"
     }
 
+    private static let levelOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+    /// Уровень Gemini API (`reasoningStrength` сайта): при выключенных рассуждениях — самый слабый, иначе выбранный
+    /// или ближайший ниже него (самый слабый, если ниже нет); без выбора — уровень модели по умолчанию.
+    private static func geminiStrength(_ gemini: (levels: [Choice], fallback: String), saved: [String: Any]) -> String {
+        let levels = gemini.levels.map(\.value)
+        if (saved["thinking"] as? Bool) == false { return levels.first ?? gemini.fallback }
+        var chosen = text(saved["reasoning_strength"]) ?? gemini.fallback
+        if !levelOrder.contains(chosen) { chosen = gemini.fallback }
+        if levels.contains(chosen) { return chosen }
+        let rank = levelOrder.firstIndex(of: chosen) ?? 0
+        return levels.last { (levelOrder.firstIndex(of: $0) ?? 0) < rank } ?? levels.first ?? gemini.fallback
+    }
+
     /// Итоговые параметры модели: общие умолчания ← умолчания модели ← профиль ← параметры чата.
     static func config(model: String, settings: ServerSettings, overrides: [String: Any]) -> [String: Any] {
         var config: [String: Any] = [
@@ -368,12 +392,17 @@ enum ChatConfig {
         // `null` на сервере — значение сброшено: действует профиль.
         let saved = dict(settings.modelConfigs[model]).merging(dict(overrides[model])) { _, new in new }
             .filter { !($0.value is NSNull) }
+        if model == "qwen-3.8-27b-it", (saved["thinking"] as? Bool) == false {
+            config.merge(qwen38Instruct) { _, new in new }
+        }
         config.merge(saved) { _, new in new }
 
         if studioLevels[model] != nil {
             config["reasoning_strength"] = reasoningStrength(model, saved: saved)
         } else if model.hasPrefix("claude/") {
             config["reasoning_strength"] = claudeStrength(saved: saved)
+        } else if let gemini = ChatParameters.geminiLevels[model] {
+            config["reasoning_strength"] = geminiStrength(gemini, saved: saved)
         }
         // Длина ответа не ограничивается, как на сайте (`configFor` всегда ставит −1): сохранённый предел
         // из прежних версий приложения больше не уходит серверу. Предел есть только у моделей телефона.
@@ -426,7 +455,7 @@ enum ChatConfig {
 
         let mode = text(over["searchMode"]) ?? text(shared["searchMode"]) ?? "auto"
         // Как `inferencePayload`: выключатель решает только у моделей с выключателем (`reasoningKind == 'toggle'`);
-        // у моделей с уровнями (AI Studio, Claude) рассуждения включены, глубину задаёт `reasoning_strength`.
+        // у моделей с уровнями (AI Studio, Claude, Gemini API) рассуждения включены, глубину задаёт `reasoning_strength`.
         var thinking = true
         if case .toggle? = ChatParameters.reasoning(model) {
             thinking = (values["thinking"] as? Bool) ?? (over["thinking"] as? Bool) ?? true

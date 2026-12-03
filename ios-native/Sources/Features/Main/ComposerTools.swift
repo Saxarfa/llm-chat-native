@@ -19,29 +19,33 @@ struct ComposerToolsSheet: View {
     var body: some View {
         let id = model.activeModelID
         let onPhone = PhoneModelID.isPhone(id)
-        // Модель телефона видит картинки, если рядом с ней скачан проектор зрения (mmproj).
-        let seesImages = onPhone && model.phone.visionFile(for: PhoneModelID.file(of: id)) != nil
         let nano = ChatParameters.isNano(id)
-        let detents: Set<PresentationDetent> = onPhone ? [.height(420)] : nano ? [.height(330)] : [.fraction(0.72), .large]
+        let detents: Set<PresentationDetent> = onPhone ? [.height(600), .large] : nano ? [.height(330)] : [.fraction(0.72), .large]
 
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    PhotoStrip(enabled: !onPhone || seesImages, chosen: $chosen,
+                    PhotoStrip(enabled: true, chosen: $chosen,
                                room: max(0, AttachmentPrep.limit - model.draftAttachments.count),
                                onLibrary: { pick(.photo) })
                     // Первая группа, как у Claude: «Камера» и «Добавить файлы» одной карточкой.
                     SettingsCard {
                         if UIImagePickerController.isSourceTypeAvailable(.camera) || model.preview != nil {
-                            ToolRow(title: "Камера", symbol: "camera", enabled: !onPhone || seesImages) { pick(.camera) }
+                            ToolRow(title: "Камера", symbol: "camera") { pick(.camera) }
                                 .accessibilityIdentifier("tools.camera")
                             CardDivider(inset: RowMetrics.textInset)
                         }
-                        ToolRow(title: "Добавить файлы", symbol: "doc.badge.plus", enabled: !onPhone) { pick(.file) }
+                        ToolRow(title: "Добавить файлы", symbol: "doc.badge.plus") { pick(.file) }
                             .accessibilityIdentifier("tools.file")
                     }
                     if onPhone {
+                        SettingsCard {
+                            searchRow(id)
+                            CardDivider(inset: RowMetrics.textInset)
+                            knowledgeRow
+                        }
                         PhoneReasoning(modelID: id)
+                        SettingsCard { memoryRow(id) }
                     } else if !nano {
                         SettingsCard {
                             searchRow(id)
@@ -53,10 +57,7 @@ struct ComposerToolsSheet: View {
                                 ReasoningRow(modelID: id, reasoning: reasoning)
                                 CardDivider(inset: RowMetrics.textInset)
                             }
-                            ToggleRow(title: "Память", symbol: "brain",
-                                      isOn: model.memoryEnabled(id)) { value in
-                                Task { await model.setModelValue("memoryEnabled", value, model: id) }
-                            }
+                            memoryRow(id)
                         }
                     }
                 }
@@ -82,14 +83,18 @@ struct ComposerToolsSheet: View {
         .settingsNotice()
     }
 
+    private func memoryRow(_ id: String) -> some View {
+        ToggleRow(title: "Память", symbol: "brain", isOn: model.memoryEnabled(id)) { value in
+            Task { await model.setModelValue("memoryEnabled", value, model: id) }
+        }
+    }
+
     private var header: some View {
         SheetBar(title: "Добавление в сессию", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
             Button("Фото") { pick(.photo) }
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(Theme.ink)
                 .frame(minWidth: 44, minHeight: 44)
-                .disabled(PhoneModelID.isPhone(model.activeModelID)
-                          && model.phone.visionFile(for: PhoneModelID.file(of: model.activeModelID)) == nil)
                 .accessibilityIdentifier("tools.photo")
         }
         .background(Theme.sheet)

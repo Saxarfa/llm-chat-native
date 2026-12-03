@@ -1,37 +1,53 @@
+import CryptoKit
 import Foundation
 import Observation
 import UIKit
-import os
 
-/// Модели на самом iPhone: список файлов, скачивание с Hugging Face, токен, загрузка в движок.
+/// Модели на самом iPhone: список файлов, скачивание с Hugging Face, токен, загрузка в движок и выгрузка.
 @MainActor
 @Observable
 final class PhoneModels {
     /// Идущая или прерванная загрузка файла.
     struct Download: Identifiable, Equatable {
         enum State: Equatable {
-            case preparing, running, failed(String)
+            case preparing, running
+            /// Скачано, сверяется контрольная сумма.
+            case checking
+            case failed(String)
         }
 
+        /// Имя файла модели (у модели из частей — первой) или `Vision/<модель>`.
         let file: String
         let repo: String
-        /// Путь в репозитории (для повтора, если докачать с места нельзя).
-        var path: String = ""
+        /// Что качается — для повтора; после перезапуска приложения неизвестно.
+        var source: HFFile?
         var received: Int64 = 0
         var total: Int64 = 0
         var state: State = .preparing
         var meter = TransferMeter()
+        /// Сколько получено у каждой части и какие части уже проверены.
+        var pieces: [String: Int64] = [:]
+        var checked: Set<String> = []
         var id: String { file }
         var progress: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
+        var isFailed: Bool {
+            if case .failed = state { return true }
+            return false
+        }
+    }
+
+    /// С каким контекстом и сжатием кэша загрузится модель.
+    struct Plan: Equatable {
+        var context: Int
+        var cache: PhoneCacheTypes
+        /// Контекст уменьшен: в прошлый раз приложение закрылось при работе с этой моделью.
+        var reduced = false
     }
 
     var installed: [PhoneModel] = []
     var downloads: [String: Download] = [:] {
         didSet {
-            let active = downloads.values.contains { item in
-                if case .failed = item.state { return false }
-                return true
-            }
+            let active = downloads.values.contains { !$0.isFailed }
             if active != hasActiveDownloads { hasActiveDownloads = active }
         }
     }
@@ -52,29 +68,80 @@ final class PhoneModels {
     var visionModels: Set<String> = []
 
     /// Модель в памяти движка и её контекст.
-    var loadedFile: String?
-    var contextSize = 0
-    var loading = false
-    var generating = false
+    private(set) var loadedFile: String?
+    private(set) var contextSize = 0
+    /// Чем сжат кэш загруженной модели.
+    private(set) var loadedCache: PhoneCacheTypes?
+    /// Модель, которая сейчас загружается, и сколько сделано (0…1).
+    private(set) var loadingFile: String?
+    private(set) var loadProgress = 0.0
+    var loading: Bool { loadingFile != nil }
+    /// Сколько ответов модели телефона готовится или пишется.
+    private var running = 0
+    var generating: Bool { running > 0 }
+    /// Какая модель отвечает: пока это не кончится, другую не загрузить.
+    @ObservationIgnored private var runningFile: String?
+    /// Загрузку отменили, но движок её ещё не начал.
+    @ObservationIgnored private var loadCancelled = false
     var notice: String?
     /// Сведения из заголовков файлов (шаблон, рассуждения, обучающий контекст).
     var infos: [String: GGUFInfo] = [:]
+    /// Замеры памяти и итоги проверки скорости — по моделям.
+    private(set) var measures: [String: PhoneMeasure] = [:]
+    private(set) var benches: [String: PhoneBench] = [:]
+    /// Модель, которую сейчас проверяют.
+    private(set) var checking: String?
+    /// «Загружать заранее» и «Держать в памяти».
+    var preloadEnabled = UserDefaults.standard.object(forKey: PhoneKeep.preloadKey) as? Bool ?? true {
+        didSet {
+            guard !isPreview else { return }
+            UserDefaults.standard.set(preloadEnabled, forKey: PhoneKeep.preloadKey)
+        }
+    }
+    var keep = PhoneKeep(rawValue: UserDefaults.standard.string(forKey: PhoneKeep.key) ?? "") ?? .auto {
+        didSet {
+            guard !isPreview else { return }
+            UserDefaults.standard.set(keep.rawValue, forKey: PhoneKeep.key)
+            rearm()
+        }
+    }
 
     @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored let runner = LlamaRunner()
     @ObservationIgnored private var resumeData: [String: Data] = [:]
+    /// Начатая загрузка: по ней после перезапуска видно, что докачать и что сверить.
+    private struct Pending: Codable {
+        var repo: String
+        var parts: [HFFile.Part]
+    }
+    @ObservationIgnored private var pending: [String: Pending] = [:]
+    /// Отменённые загрузки: их запоздавшие события не нужны.
+    @ObservationIgnored private var cancelled: Set<String> = []
     @ObservationIgnored private var started = false
-    /// С каким контекстом из настроек загружена модель (фактический может быть меньше обучающего).
-    @ObservationIgnored private var loadedWanted = 0
-    /// С проектором ли и с MTP ли загружена модель.
-    @ObservationIgnored private var loadedVision: String?
-    @ObservationIgnored private var loadedMTP = false
+    /// С какими настройками загружена модель: другие — загрузить заново.
+    @ObservationIgnored private var loadedKey = ""
+    @ObservationIgnored private var loadTask: Task<Void, Error>?
+    @ObservationIgnored private var keepTask: Task<Void, Never>?
+    @ObservationIgnored private var backgroundToken = UIBackgroundTaskIdentifier.invalid
+    /// Сколько приложение могло занять, когда модели в памяти не было.
+    @ObservationIgnored private var idleAvailable: Int64 = 0
+    @ObservationIgnored private var visionSizes: [String: Int64] = [:]
+    @ObservationIgnored private var lastWarning = Date.distantPast
+    @ObservationIgnored private var warnings = 0
+    /// Отметка защиты от вылета; в фоне она снята только на диске.
+    @ObservationIgnored private var guarded: [String: Any]?
 
     static let tokenKey = "hf_token"
-    static let context = 4096
-    /// Ключ размера контекста в параметрах модели (`model_configs` на ПК).
+    /// Ключ размера контекста в параметрах модели (`model_configs` на ПК). Нет значения — «Авто».
     static let contextKey = "phone_context"
-    static let contextChoices = [2048, 4096, 8192, 16384, 32768]
+    static let contextChoices = [2048, 4096, 8192, 16384, 32768, 65536]
+    /// Из чего выбирает «Авто».
+    private static let autoContexts = [4096, 8192, 16384, 32768, 65536]
+    private static let guardKey = "phone_guard"
+    private static let safeKey = "phone_safe"
+    private static let countedKey = "phone_weights_counted"
+    private static let measuresKey = "phone_measures"
+    private static let benchesKey = "phone_benches"
 
     private var isPreview: Bool { app?.preview != nil }
 
@@ -91,19 +158,29 @@ final class PhoneModels {
         guard !started, !isPreview else { return }
         started = true
         hasToken = !(Keychain.get(Self.tokenKey) ?? "").isEmpty
+        restoreRecords()
+        if let data = try? Data(contentsOf: Self.pendingURL) {
+            pending = (try? JSONDecoder().decode([String: Pending].self, from: data)) ?? [:]
+        }
         reloadInstalled()
+        checkGuard()
         DownloadCenter.shared.owner = self
         DownloadCenter.shared.reattach()
+        Task { await restoreDownloads() }
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !self.generating else { return }
-                await self.unload()
-            }
+            Task { @MainActor in self?.memoryWarning() }
         }
-        // В фоне iOS не даёт работать Metal — ответ останавливается, написанное сохраняется.
+        // Шторка уведомлений, переключение приложений — ответ ждёт и продолжается сам.
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.runner.cancel() }
+            MainActor.assumeIsolated { self?.runner.pause() }
+        }
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.becameActive() }
+        }
+        // В фоне iOS не даёт работать видеочипу: память разговора — в файл, ответ продолжится после возвращения.
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.enterBackground() }
         }
     }
 
@@ -121,6 +198,7 @@ final class PhoneModels {
     }
 
     nonisolated private static var indexURL: URL { folder.appendingPathComponent("models.json") }
+    nonisolated private static var pendingURL: URL { folder.appendingPathComponent("downloads.json") }
 
     nonisolated static func path(of file: String) -> URL { folder.appendingPathComponent(file) }
 
@@ -137,20 +215,36 @@ final class PhoneModels {
         visionModels.contains(model) ? Self.visionPath(for: model) : nil
     }
 
-    /// Список сверяется с папкой: файлы без записи добавляются, записи без файлов убираются.
+    nonisolated private static func fileSize(_ url: URL) -> Int64 {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+    }
+
+    /// Список сверяется с папкой: файлы без записи добавляются, записи без файлов убираются. Модель из частей —
+    /// одна запись по первой части, если на месте все.
     func reloadInstalled() {
         var list = (try? JSONDecoder().decode([PhoneModel].self, from: Data(contentsOf: Self.indexURL))) ?? []
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: Self.folder.path)) ?? []
-        let ggufs = Set(names.filter { $0.lowercased().hasSuffix(".gguf") })
-        list.removeAll { !ggufs.contains($0.file) }
-        for name in ggufs where !list.contains(where: { $0.file == name }) {
-            let size = (try? FileManager.default.attributesOfItem(atPath: Self.path(of: name).path)[.size] as? NSNumber)?.int64Value ?? 0
-            list.append(PhoneModel(file: name, repo: nil, size: size, added: Date().timeIntervalSince1970))
+        let names = Set((try? FileManager.default.contentsOfDirectory(atPath: Self.folder.path)) ?? [])
+        // Файлы начатых загрузок моделью ещё не считаются: их сперва надо докачать и сверить.
+        let unfinished = Set(pending.values.flatMap { $0.parts.map(\.file) })
+        let models = names.filter { name in
+            guard name.lowercased().hasSuffix(".gguf"), !unfinished.contains(name) else { return false }
+            guard let part = PhoneSplit.parse(name), part.count > 1 else { return true }
+            return part.index == 1 && PhoneSplit.names(name).allSatisfy { names.contains($0) }
+        }
+        list.removeAll { !models.contains($0.file) }
+        for name in models where !list.contains(where: { $0.file == name }) {
+            list.append(PhoneModel(file: name, repo: nil, size: Self.modelSize(name), added: Date().timeIntervalSince1970))
         }
         installed = list.sorted { $0.added > $1.added }
         let projectors = (try? FileManager.default.contentsOfDirectory(atPath: Self.path(of: "Vision").path)) ?? []
         visionModels = Set(projectors).intersection(installed.map(\.file))
+        visionSizes = [:]
+        for model in visionModels { visionSizes[model] = Self.fileSize(Self.visionPath(for: model)) }
         saveIndex()
+    }
+
+    nonisolated private static func modelSize(_ file: String) -> Int64 {
+        PhoneSplit.names(file).reduce(0) { $0 + fileSize(path(of: $1)) }
     }
 
     private func saveIndex() {
@@ -160,12 +254,13 @@ final class PhoneModels {
 
     // MARK: - Память
 
-    /// Сколько памяти может занять модель: свободное приложению плюс уже загруженная модель.
-    var availableMemory: Int64 {
-        if isPreview { return 5_200_000_000 }
-        var free = Int64(os_proc_available_memory())
-        if let loadedFile, let model = installed.first(where: { $0.file == loadedFile }) { free += model.size }
-        return free
+    /// Пределы телефона для модели: сколько свободно приложению без неё и сколько даёт видеочип.
+    var limits: PhoneMemory.Limits {
+        if isPreview { return PhoneMemory.Limits(app: 6_400_000_000, metal: 8_590_000_000) }
+        // Пока модель в памяти, свободного меньше — берём то, что было до её загрузки.
+        let free = loadedFile == nil && loadingFile == nil ? PhoneMemoryProbe.available() : idleAvailable
+        return PhoneMemory.Limits(app: free, metal: PhoneMemoryProbe.metalLimit,
+                                  weightsCounted: UserDefaults.standard.bool(forKey: Self.countedKey))
     }
 
     var diskFree: Int64 {
@@ -175,21 +270,24 @@ final class PhoneModels {
 
     var diskUsed: Int64 { installed.reduce(0) { $0 + $1.size } }
 
-    /// Хватит ли памяти. `file` — уже скачанная модель: тогда кэш контекста считается по её заголовку.
-    func fit(_ size: Int64, context: Int = PhoneModels.context, file: String? = nil) -> PhoneMemory.Fit {
-        PhoneMemory.fit(fileSize: size, available: availableMemory, context: context, kv: kv(file, context: context))
+    /// Сколько памяти нужно модели с таким контекстом. `file` — уже скачанная: тогда кэш считается по её заголовку.
+    func need(_ size: Int64, context: Int, cache: PhoneCacheTypes, file: String? = nil) -> PhoneMemory.Need {
+        let info = file.flatMap { infos[$0] }
+        return PhoneMemory.Need(weights: max(0, size - (info?.lazyBytes ?? 0)),
+                                cache: info?.kvBytes(context: context, cache: cache) ?? PhoneMemory.roughCache(context, cache),
+                                vision: file.flatMap { visionSizes[$0] } ?? 0)
     }
 
-    /// Сколько памяти нужно скачанной модели с таким контекстом.
-    func needed(_ size: Int64, context: Int, file: String?) -> Int64 {
-        PhoneMemory.needed(fileSize: size, context: context, kv: kv(file, context: context))
+    /// Хватит ли памяти на ещё не скачанный файл — с наименьшим контекстом «Авто».
+    func fit(_ size: Int64) -> PhoneMemory.Fit {
+        PhoneMemory.fit(need(size, context: Self.autoContexts[0], cache: .q8), limits)
     }
 
-    /// Кэш считается сжатым (q8_0), кроме уже загруженной модели, у которой сжатый кэш не создался.
-    private func kv(_ file: String?, context: Int) -> Int64? {
-        guard let file else { return nil }
-        let compact = loadedFile != file || runner.compactCache
-        return infos[file]?.kvBytes(context: context, compact: compact)
+    /// Сколько займёт скачанная модель с её настройками и хватит ли памяти.
+    func outlook(_ model: PhoneModel) -> (need: PhoneMemory.Need, fit: PhoneMemory.Fit) {
+        let chosen = plan(model.file)
+        let bytes = need(model.size, context: chosen.context, cache: chosen.cache, file: model.file)
+        return (bytes, PhoneMemory.fit(bytes, limits))
     }
 
     // MARK: - Сведения о модели
@@ -207,18 +305,150 @@ final class PhoneModels {
         }
     }
 
-    /// Варианты контекста не больше обучающего.
-    func contextChoices(_ file: String) -> [Int] {
-        let limit = infos[file]?.trainContext ?? Self.contextChoices.last!
-        let list = Self.contextChoices.filter { $0 <= limit }
-        return list.isEmpty ? [Self.contextChoices[0]] : list
+    private func saved(_ file: String) -> [String: Any] {
+        ChatConfig.dict(app?.settings.modelConfigs[PhoneModelID.make(file: file)])
     }
 
-    /// Размер контекста из настроек модели.
-    func wantedContext(_ file: String) -> Int {
-        let saved = app?.settings.modelConfigs[PhoneModelID.make(file: file)]
-        let value = ChatParameters.number(ChatConfig.dict(saved)[Self.contextKey]).map { Int($0) } ?? Self.context
-        return Self.contextChoices.contains(value) ? value : Self.context
+    /// Варианты контекста не больше обучающего.
+    func contextChoices(_ file: String) -> [Int] { Self.fitting(Self.contextChoices, infos[file]?.trainContext) }
+
+    private static func fitting(_ choices: [Int], _ trained: Int?) -> [Int] {
+        let list = choices.filter { $0 <= trained ?? choices.last! }
+        return list.isEmpty ? [choices[0]] : list
+    }
+
+    /// Размер контекста из настроек модели; `nil` — «Авто».
+    func contextSetting(_ file: String) -> Int? {
+        guard let value = ChatParameters.number(saved(file)[Self.contextKey]).map({ Int($0) }),
+              Self.contextChoices.contains(value) else { return nil }
+        return value
+    }
+
+    /// «KV-кэш» из настроек модели.
+    func kvSetting(_ file: String) -> PhoneKV {
+        PhoneKV(rawValue: ChatConfig.text(saved(file)[PhoneKV.key]) ?? "") ?? .auto
+    }
+
+    /// С каким контекстом и сжатием кэша загрузится модель.
+    func plan(_ file: String) -> Plan {
+        // Загруженная — с тем, с чем загружена: свободной памяти сейчас меньше, и «Авто» насчитало бы другое.
+        if loadedFile == file, loadedKey == key(file), contextSize > 0 {
+            return Plan(context: contextSize, cache: loadedCache ?? .q8)
+        }
+        let size = installed.first { $0.file == file }?.size ?? 0
+        let trained = infos[file]?.trainContext
+        let choices = contextSetting(file).map { Self.fitting([$0], nil) } ?? Self.fitting(Self.autoContexts, trained)
+        let best = PhoneMemory.plan(contexts: choices, order: kvSetting(file).order, limits: limits) { context, cache in
+            need(size, context: context, cache: cache, file: file)
+        }
+        var plan = Plan(context: best.context, cache: best.cache)
+        if let safe = safeContexts[file], safe < plan.context {
+            plan.context = safe
+            plan.reduced = true
+        }
+        return plan
+    }
+
+    /// Настройки, от которых зависит загрузка.
+    private func key(_ file: String) -> String {
+        let context = contextSetting(file).map(String.init) ?? "auto"
+        return [file, context, kvSetting(file).rawValue, mtpWanted(file) ? "mtp" : "", visionModels.contains(file) ? "eye" : "",
+                safeContexts[file].map(String.init) ?? ""].joined(separator: "|")
+    }
+
+    // MARK: - Защита от вылета
+
+    private var safeContexts: [String: Int] {
+        get { (UserDefaults.standard.dictionary(forKey: Self.safeKey) as? [String: Int]) ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: Self.safeKey) }
+    }
+
+    /// Контекст выбрали заново — прежнее уменьшение больше не действует.
+    func clearSafe(_ file: String) {
+        safeContexts[file] = nil
+    }
+
+    /// Отметка стоит с начала загрузки до первого ответа: осталась — приложение закрылось посреди работы.
+    private func setGuard(_ file: String, context: Int) {
+        guarded = ["file": file, "context": context]
+        UserDefaults.standard.set(guarded, forKey: Self.guardKey)
+    }
+
+    private func clearGuard() {
+        guarded = nil
+        UserDefaults.standard.removeObject(forKey: Self.guardKey)
+    }
+
+    private func checkGuard() {
+        guard let mark = UserDefaults.standard.dictionary(forKey: Self.guardKey) else { return }
+        clearGuard()
+        guard let file = mark["file"] as? String, let context = mark["context"] as? Int,
+              installed.contains(where: { $0.file == file }) else { return }
+        let half = max(2048, context / 2)
+        safeContexts[file] = half
+        notice = "В прошлый раз приложение закрылось, пока работала модель «\(PhoneModelNames.title(file))», — похоже, не хватило памяти. Контекст уменьшен до \(half / 1024)K."
+    }
+
+    // MARK: - Замеры
+
+    private func restoreRecords() {
+        func read<T: Decodable>(_ key: String, _ type: T.Type) -> T? {
+            UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
+        }
+        measures = read(Self.measuresKey, [String: PhoneMeasure].self) ?? [:]
+        benches = read(Self.benchesKey, [String: PhoneBench].self) ?? [:]
+    }
+
+    private func saveRecords() {
+        guard !isPreview else { return }
+        if let data = try? JSONEncoder().encode(measures) { UserDefaults.standard.set(data, forKey: Self.measuresKey) }
+        if let data = try? JSONEncoder().encode(benches) { UserDefaults.standard.set(data, forKey: Self.benchesKey) }
+    }
+
+    /// Первый ответ после загрузки: замер памяти закончен, приложение цело.
+    private func answered() {
+        clearGuard()
+        guard let file = loadedFile, var measure = measures[file], measure.answered == nil,
+              let model = installed.first(where: { $0.file == file }) else { return }
+        measure.answered = PhoneMemoryProbe.sample()
+        measures[file] = measure
+        let bytes = need(model.size, context: measure.context, cache: loadedCache ?? .q8, file: file)
+        if let counted = measure.weightsCounted(need: bytes) { UserDefaults.standard.set(counted, forKey: Self.countedKey) }
+        saveRecords()
+    }
+
+    /// «Проверить на этом iPhone»: загрузка с нуля, чтение 512 токенов и 64 токена ответа.
+    func check(_ file: String) async {
+        guard checking == nil, !generating, installed.contains(where: { $0.file == file }) else { return }
+        if isPreview { return }
+        checking = file
+        defer { checking = nil }
+        await unload()
+        let started = Date()
+        do {
+            try await ensureLoaded(file)
+            let seconds = Date().timeIntervalSince(started)
+            running += 1
+            runningFile = file
+            stayAwake()
+            defer {
+                running -= 1
+                if running == 0 { runningFile = nil }
+                stayAwake()
+            }
+            let speed = try await runner.bench()
+            benches[file] = PhoneBench(date: Date().timeIntervalSince1970, loadSeconds: seconds, readPerSecond: speed.readPerSecond,
+                                       answerPerSecond: speed.answerPerSecond, peak: speed.peak, left: speed.left,
+                                       metal: speed.metal, context: contextSize, cache: (loadedCache ?? .q8).title)
+            answered()
+            saveRecords()
+            Haptics.success()
+        } catch is PhoneLoadCancelled {
+        } catch {
+            notice = (error as? PhoneEngineError)?.message ?? error.localizedDescription
+            Haptics.error()
+        }
+        rearm()
     }
 
     // MARK: - Токен
@@ -289,7 +519,7 @@ final class PhoneModels {
             let list = HFFile.list(tree)
             projectors[repo] = HFFile.projectors(tree)
             files[repo] = list
-            filesError[repo] = list.isEmpty ? "В репозитории нет цельных файлов GGUF, которые можно скачать на телефон." : nil
+            filesError[repo] = list.isEmpty ? "В репозитории нет файлов GGUF, которые можно скачать на телефон." : nil
         } catch is CancellationError {
         } catch {
             filesError[repo] = (error as? PhoneEngineError)?.message ?? "Не удалось получить список файлов."
@@ -310,35 +540,102 @@ final class PhoneModels {
 
     // MARK: - Скачивание
 
+    private func busy(_ key: String) -> Bool { downloads[key].map { !$0.isFailed } ?? false }
+
+    /// Запоминает начатую загрузку (или забывает законченную) и на случай перезапуска.
+    private func note(_ key: String, _ item: Pending?) {
+        pending[key] = item
+        guard !isPreview, let data = try? JSONEncoder().encode(pending) else { return }
+        try? data.write(to: Self.pendingURL, options: .atomic)
+    }
+
+    /// Загрузки, начатые до перезапуска: идущие видны, скачанные сверяются, прерванные ждут «Повторить».
+    private func restoreDownloads() async {
+        for (key, item) in pending {
+            let file = HFFile(parts: item.parts)
+            let active = await DownloadCenter.shared.active(key: key)
+            if downloads[key] != nil {
+                downloads[key]?.source = file
+                continue
+            }
+            let vision = key.hasPrefix(Self.visionPrefix)
+            let targets = item.parts.map { vision ? key : $0.file }
+            var row = Download(file: key, repo: item.repo, source: file, total: file.size)
+            if !active.isEmpty {
+                row.state = .running
+                downloads[key] = row
+            } else if zip(item.parts, targets).allSatisfy({ present($0, at: $1) }) {
+                row.state = .checking
+                row.received = file.size
+                for (part, target) in zip(item.parts, targets) { row.pieces[target] = part.size }
+                downloads[key] = row
+                for (part, target) in zip(item.parts, targets) {
+                    await accept(DownloadCenter.Tag(file: target, repo: item.repo, path: part.path, group: key, total: file.size, sha: part.sha))
+                }
+            } else {
+                row.state = .failed("Загрузка прервалась.")
+                downloads[key] = row
+            }
+        }
+    }
+
+    /// Часть уже скачана раньше (загрузку прерывали).
+    private func present(_ part: HFFile.Part, at target: String) -> Bool {
+        part.size > 0 && Self.fileSize(Self.path(of: target)) == part.size
+    }
+
     func download(repo: String, file: HFFile) async {
         let name = file.file
-        guard downloads[name] == nil || downloads[name]?.state != .running else { return }
+        guard !busy(name) else { return }
         if installed.contains(where: { $0.file == name }) {
             notice = "Эта модель уже на телефоне."
             return
         }
-        if !isPreview, file.size > 0, diskFree > 0, file.size + 500_000_000 > diskFree {
-            notice = "Не хватает места: нужно \(PhoneMemory.gigabytes(file.size)), свободно \(PhoneMemory.gigabytes(diskFree))."
+        let left = file.parts.reduce(Int64(0)) { $0 + (present($1, at: $1.file) ? 0 : $1.size) }
+        if !isPreview, left > 0, diskFree > 0, left + 500_000_000 > diskFree {
+            notice = "Не хватает места: нужно \(PhoneMemory.gigabytes(left)), свободно \(PhoneMemory.gigabytes(diskFree))."
             return
         }
         Haptics.tap()
-        downloads[name] = Download(file: name, repo: repo, path: file.path, total: file.size)
+        downloads[name] = Download(file: name, repo: repo, source: file, total: file.size)
         if isPreview {
             downloads[name]?.state = .running
             downloads[name]?.received = file.size * 2 / 5
             return
         }
-        do {
-            let url = try await resolve(repo: repo, path: file.path)
-            DownloadCenter.shared.start(url: url, file: name, repo: repo, path: file.path, resume: resumeData.removeValue(forKey: name))
-            downloads[name]?.state = .running
-        } catch {
-            downloads[name]?.state = .failed((error as? PhoneEngineError)?.message ?? "Не удалось начать скачивание.")
-            return
-        }
+        cancelled.remove(name)
+        note(name, Pending(repo: repo, parts: file.parts))
+        guard await fetch(file, key: name, repo: repo, place: { $0.file }) else { return }
         // Модель умеет смотреть на картинки — проектор (mmproj) из того же репозитория качается следом.
         if let projector = HFFile.bestProjector(projectors[repo] ?? []) {
             await downloadVision(repo: repo, projector: projector, model: name)
+        }
+    }
+
+    /// Ставит в загрузку все части файла. `place` — под каким именем положить часть.
+    private func fetch(_ file: HFFile, key: String, repo: String, place: (HFFile.Part) -> String) async -> Bool {
+        do {
+            // При повторе другие части могли качаться дальше — второй раз они не нужны, как и уже скачанные.
+            let active = await DownloadCenter.shared.active(key: key)
+            for part in file.parts {
+                let target = place(part)
+                if active.contains(target) { continue }
+                if file.parts.count > 1, present(part, at: target) {
+                    downloads[key]?.pieces[target] = part.size
+                    downloads[key]?.checked.insert(target)
+                    continue
+                }
+                let url = try await resolve(repo: repo, path: part.path)
+                // Загрузку отменили, пока спрашивали адрес.
+                guard downloads[key] != nil else { return false }
+                let tag = DownloadCenter.Tag(file: target, repo: repo, path: part.path, group: key, total: file.size, sha: part.sha)
+                DownloadCenter.shared.start(url: url, tag: tag, resume: resumeData.removeValue(forKey: target))
+            }
+            if downloads[key]?.isFailed == false { downloads[key]?.state = .running }
+            return true
+        } catch {
+            downloads[key]?.state = .failed((error as? PhoneEngineError)?.message ?? "Не удалось начать скачивание.")
+            return false
         }
     }
 
@@ -358,20 +655,16 @@ final class PhoneModels {
 
     private func downloadVision(repo: String, projector: HFFile, model: String) async {
         let key = Self.visionKey(for: model)
-        guard downloads[key]?.state != .running, !visionModels.contains(model) else { return }
-        downloads[key] = Download(file: key, repo: repo, path: projector.path, total: projector.size)
+        guard !busy(key), !visionModels.contains(model) else { return }
+        downloads[key] = Download(file: key, repo: repo, source: projector, total: projector.size)
         if isPreview {
             downloads[key]?.state = .running
             return
         }
-        do {
-            let url = try await resolve(repo: repo, path: projector.path)
-            try? FileManager.default.createDirectory(at: Self.path(of: "Vision"), withIntermediateDirectories: true)
-            DownloadCenter.shared.start(url: url, file: key, repo: repo, path: projector.path, resume: resumeData.removeValue(forKey: key))
-            downloads[key]?.state = .running
-        } catch {
-            downloads[key]?.state = .failed((error as? PhoneEngineError)?.message ?? "Не удалось начать скачивание.")
-        }
+        cancelled.remove(key)
+        note(key, Pending(repo: repo, parts: projector.parts))
+        try? FileManager.default.createDirectory(at: Self.path(of: "Vision"), withIntermediateDirectories: true)
+        _ = await fetch(projector, key: key, repo: repo, place: { _ in key })
     }
 
     /// Адрес файла на CDN. Токен нужен только самому Hugging Face: подписанная ссылка CDN
@@ -393,52 +686,142 @@ final class PhoneModels {
         return url
     }
 
-    func cancelDownload(_ file: String) {
-        DownloadCenter.shared.cancel(file: file)
-        downloads[file] = nil
-        resumeData[file] = nil
+    func cancelDownload(_ key: String) {
+        DownloadCenter.shared.cancel(key: key)
+        cancelled.insert(key)
+        downloads[key] = nil
+        note(key, nil)
+        let names = PhoneSplit.names(key)
+        for name in names { resumeData[name] = nil }
+        // Скачанные части без остальных и файл, который ещё сверялся, не нужны.
+        let vision = key.hasPrefix(Self.visionPrefix)
+        let accepted = vision ? visionModels.contains(String(key.dropFirst(Self.visionPrefix.count)))
+                              : installed.contains { $0.file == key }
+        guard !isPreview, !accepted else { return }
+        for name in names { try? FileManager.default.removeItem(at: Self.path(of: name)) }
     }
 
     func retry(_ item: Download) async {
-        downloads[item.file] = nil
+        // Второе нажатие, пока спрашивается список файлов, начало бы загрузку дважды.
+        guard downloads[item.file]?.isFailed == true else { return }
+        downloads[item.file]?.state = .preparing
+        func stop() {
+            let text = filesError[item.repo] ?? "Не удалось найти этот файл на Hugging Face."
+            notice = text
+            downloads[item.file]?.state = .failed(text)
+        }
         if item.file.hasPrefix(Self.visionPrefix) {
-            await downloadVision(repo: item.repo, projector: HFFile(path: item.path, size: item.total),
-                                 model: String(item.file.dropFirst(Self.visionPrefix.count)))
+            let model = String(item.file.dropFirst(Self.visionPrefix.count))
+            if item.source == nil, projectors[item.repo] == nil { await loadFiles(item.repo) }
+            guard let projector = item.source ?? HFFile.bestProjector(projectors[item.repo] ?? []) else { return stop() }
+            downloads[item.file] = nil
+            await downloadVision(repo: item.repo, projector: projector, model: model)
             return
         }
-        await download(repo: item.repo, file: HFFile(path: item.path.isEmpty ? item.file : item.path, size: item.total))
+        // После перезапуска приложения состав файла неизвестен — спросить у Hugging Face.
+        if item.source == nil, files[item.repo] == nil { await loadFiles(item.repo) }
+        guard let file = item.source ?? files[item.repo]?.first(where: { $0.file == item.file }) else { return stop() }
+        downloads[item.file] = nil
+        await download(repo: item.repo, file: file)
     }
 
     // События фоновой загрузки (из `DownloadCenter`).
-    func progress(file: String, repo: String, path: String, received: Int64, total: Int64) {
-        var item = downloads[file] ?? Download(file: file, repo: repo, path: path)
-        item.received = received
-        if total > 0 { item.total = total }
-        item.state = .running
-        item.meter.add(bytes: received, at: Date().timeIntervalSince1970)
-        downloads[file] = item
+    func progress(_ tag: DownloadCenter.Tag, received: Int64, total: Int64) {
+        guard !cancelled.contains(tag.key) else { return }
+        var item = downloads[tag.key] ?? Download(file: tag.key, repo: tag.repo)
+        item.pieces[tag.file] = received
+        item.received = item.pieces.values.reduce(0, +)
+        if let whole = tag.total, whole > 0 { item.total = whole } else if total > 0 { item.total = total }
+        // Одна из частей не скачалась — загрузка ждёт «Повторить», даже если остальные ещё идут.
+        if !item.isFailed { item.state = .running }
+        item.meter.add(bytes: item.received, at: Date().timeIntervalSince1970)
+        downloads[tag.key] = item
     }
 
-    func finished(file: String, repo: String, size: Int64) {
-        downloads[file] = nil
-        if file.hasPrefix(Self.visionPrefix) {
-            let model = String(file.dropFirst(Self.visionPrefix.count))
+    func finished(_ tag: DownloadCenter.Tag, size: Int64) {
+        guard !cancelled.contains(tag.key) else {
+            try? FileManager.default.removeItem(at: Self.path(of: tag.file))
+            return
+        }
+        var item = downloads[tag.key] ?? Download(file: tag.key, repo: tag.repo, total: tag.total ?? size)
+        item.pieces[tag.file] = size
+        item.received = item.pieces.values.reduce(0, +)
+        downloads[tag.key] = item
+        Task { await accept(tag) }
+    }
+
+    /// Скачанное сверяется с контрольной суммой Hugging Face; когда на месте все части, модель готова.
+    private func accept(_ tag: DownloadCenter.Tag) async {
+        let key = tag.key
+        let url = Self.path(of: tag.file)
+        if let sha = tag.sha {
+            if let item = downloads[key], !item.isFailed, item.total > 0, item.received >= item.total { downloads[key]?.state = .checking }
+            let actual = await Task.detached(priority: .utility, operation: { PhoneModels.sha256(url) }).value
+            // Загрузку отменили, пока шла сверка.
+            guard downloads[key] != nil else { return }
+            guard actual == nil || actual == sha else {
+                try? FileManager.default.removeItem(at: url)
+                downloads[key]?.pieces[tag.file] = nil
+                downloads[key]?.state = .failed("Файл скачался с ошибкой. Скачайте его ещё раз.")
+                return
+            }
+        }
+        if key.hasPrefix(Self.visionPrefix) {
+            downloads[key] = nil
+            note(key, nil)
+            let model = String(key.dropFirst(Self.visionPrefix.count))
             visionModels.insert(model)
-            // Модель уже в памяти — при следующем ответе она перезагрузится вместе с проектором.
+            visionSizes[model] = Self.fileSize(url)
             Haptics.success()
             return
         }
-        installed.removeAll { $0.file == file }
-        installed.insert(PhoneModel(file: file, repo: repo, size: size, added: Date().timeIntervalSince1970), at: 0)
+        downloads[key]?.checked.insert(tag.file)
+        // Части, скачанные до перезапуска приложения, просто лежат на месте; остальные должны быть проверены.
+        let item = downloads[key]
+        let ready = PhoneSplit.names(key).allSatisfy { name in
+            guard FileManager.default.fileExists(atPath: Self.path(of: name).path) else { return false }
+            return item?.pieces[name] == nil || item?.checked.contains(name) == true
+        }
+        guard ready else { return }
+        note(key, nil)
+        guard !installed.contains(where: { $0.file == key }) else {
+            downloads[key] = nil
+            return
+        }
+        downloads[key] = nil
+        installed.insert(PhoneModel(file: key, repo: tag.repo, size: Self.modelSize(key), added: Date().timeIntervalSince1970), at: 0)
+        infos[key] = nil
         saveIndex()
         Haptics.success()
     }
 
-    func failed(file: String, repo: String, path: String, message: String, resume: Data?) {
-        if let resume { resumeData[file] = resume }
-        var item = downloads[file] ?? Download(file: file, repo: repo, path: path)
+    func failed(_ tag: DownloadCenter.Tag, message: String, resume: Data?) {
+        guard !cancelled.contains(tag.key) else { return }
+        if let resume { resumeData[tag.file] = resume }
+        var item = downloads[tag.key] ?? Download(file: tag.key, repo: tag.repo, total: tag.total ?? 0)
         item.state = .failed(message)
-        downloads[file] = item
+        downloads[tag.key] = item
+    }
+
+    /// Контрольная сумма файла; `nil` — прочитать не удалось.
+    nonisolated static func sha256(_ url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while true {
+            let ended = autoreleasepool { () -> Bool? in
+                do {
+                    guard let data = try handle.read(upToCount: 4 << 20), !data.isEmpty else { return true }
+                    hash.update(data: data)
+                    return false
+                } catch {
+                    return nil
+                }
+            }
+            guard let ended else { return nil }
+            if ended { break }
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Добавление и удаление
@@ -456,9 +839,17 @@ final class PhoneModels {
         do {
             if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
             try FileManager.default.copyItem(at: source, to: target)
-            let size = (try FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if let part = PhoneSplit.parse(name), part.count > 1 {
+                // Часть модели: запись появится, когда добавят все.
+                reloadInstalled()
+                let first = PhoneSplit.names(String(format: "%@-%05d-of-%05d.gguf", part.base, 1, part.count))
+                let ready = first.filter { FileManager.default.fileExists(atPath: Self.path(of: $0).path) }.count
+                if ready < part.count { notice = "Это часть \(part.index) из \(part.count). Добавьте остальные — сейчас есть \(ready)." }
+                return
+            }
             installed.removeAll { $0.file == name }
-            installed.insert(PhoneModel(file: name, repo: nil, size: size, added: Date().timeIntervalSince1970), at: 0)
+            infos[name] = nil
+            installed.insert(PhoneModel(file: name, repo: nil, size: Self.fileSize(target), added: Date().timeIntervalSince1970), at: 0)
             saveIndex()
             Haptics.success()
         } catch {
@@ -467,80 +858,316 @@ final class PhoneModels {
     }
 
     func delete(_ model: PhoneModel) async {
-        if loadedFile == model.file { await unload() }
+        if loadedFile == model.file || loadingFile == model.file { await unload() }
         if !isPreview {
-            try? FileManager.default.removeItem(at: Self.path(of: model.file))
+            for name in PhoneSplit.names(model.file) { try? FileManager.default.removeItem(at: Self.path(of: name)) }
             try? FileManager.default.removeItem(at: Self.visionPath(for: model.file))
         }
         visionModels.remove(model.file)
+        visionSizes[model.file] = nil
         installed.removeAll { $0.file == model.file }
         infos[model.file] = nil
+        measures[model.file] = nil
+        benches[model.file] = nil
+        safeContexts[model.file] = nil
+        saveRecords()
         saveIndex()
     }
 
-    // MARK: - Движок
+    // MARK: - Загрузка и выгрузка
 
     func unload() async {
-        guard loadedFile != nil else { return }
+        if isPreview {
+            loadedFile = nil
+            contextSize = 0
+            return
+        }
+        guard loadedFile != nil || loadTask != nil else { return }
+        keepTask?.cancel()
+        runner.cancelBackground()
+        cancelLoad()
+        if let task = loadTask { _ = try? await task.value }
         await runner.unload()
         loadedFile = nil
+        loadedKey = ""
+        loadedCache = nil
         contextSize = 0
+        clearGuard()
     }
 
-    /// Загружает модель в память, если в ней другая. Ошибка — уже текстом для пользователя.
+    /// Отменяет идущую загрузку: вопрос, который её ждал, вернётся в поле.
+    func cancelLoad() {
+        loadCancelled = true
+        runner.cancelLoad()
+    }
+
+    /// Загружает модель в память, если в ней другая или настройки поменялись. Ошибка — уже текстом для пользователя,
+    /// отмена — `PhoneLoadCancelled`.
     func ensureLoaded(_ file: String) async throws {
         if isPreview {
             loadedFile = file
-            contextSize = Self.context
+            contextSize = Self.autoContexts[1]
             return
         }
-        let wanted = wantedContext(file)
-        let vision = visionFile(for: file)?.path
-        if infos[file] == nil { await loadInfo(file) }
-        let mtp = mtpWanted(file)
-        if loadedFile == file, runner.loadedPath != nil, loadedWanted == wanted, loadedVision == vision,
-           loadedMTP == mtp { return }
+        rearm()
+        if let task = loadTask {
+            if loadingFile == file { return try await task.value }
+            // Загружалась другая модель — в памяти всегда одна.
+            cancelLoad()
+            _ = try? await task.value
+        }
+        await loadInfo(file)
+        let wanted = key(file)
+        if loadedFile == file, loadedKey == wanted { return }
+        if let task = loadTask, loadingFile == file { return try await task.value }
+        loadCancelled = false
+        let task = Task { try await self.performLoad(file, key: wanted) }
+        loadTask = task
+        loadingFile = file
+        loadProgress = 0
+        stayAwake()
+        defer {
+            if loadTask == task {
+                loadTask = nil
+                loadingFile = nil
+                stayAwake()
+            }
+        }
+        try await task.value
+    }
+
+    private func performLoad(_ file: String, key: String) async throws {
+        runner.cancelBackground()
         guard let model = installed.first(where: { $0.file == file }) else {
             throw PhoneEngineError(message: "Модели «\(PhoneModelNames.title(file))» нет на этом телефоне. Скачайте её в окне «Модели на телефоне».")
         }
-        await unload()
-        if infos[file] == nil { await loadInfo(file) }
+        // Другая модель сперва уходит из памяти: иначе замер «до загрузки» будет не пустым.
+        if loadedFile != nil, loadedFile != file {
+            await runner.unload()
+            loadedFile = nil
+            contextSize = 0
+        }
+        // Пока уходила прежняя, загрузку могли отменить.
+        if loadCancelled { throw PhoneLoadCancelled() }
+        let fresh = loadedFile == nil
+        let before = PhoneMemoryProbe.sample()
+        if fresh { idleAvailable = before.available }
+        loadedKey = ""
+        let chosen = plan(file)
+        let bytes = need(model.size, context: chosen.context, cache: chosen.cache, file: file)
         // Оценка памяти только предупреждает: модель грузится всегда (веса читаются с диска
         // по мере надобности, и оценка бывает с запасом). Не хватит — iOS закроет приложение.
-        let tooBig = fit(model.size, context: wanted, file: file) == .tooBig
-        loading = true
-        defer { loading = false }
+        let tooBig = PhoneMemory.fit(bytes, limits) == .tooBig
+        let config = PhoneEngineConfig(path: Self.path(of: file).path, vision: visionFile(for: file)?.path, mtp: mtpWanted(file),
+                                       context: chosen.context, cache: chosen.cache)
+        setGuard(file, context: chosen.context)
+        let steps = LoadSteps()
         do {
-            contextSize = try await runner.load(path: Self.path(of: file).path, vision: vision, mtp: mtp, context: wanted)
+            let result = try await runner.load(config) { [weak self] value in
+                guard let percent = steps.next(value) else { return }
+                Task { @MainActor in
+                    if self?.loadingFile == file { self?.loadProgress = percent }
+                }
+            }
+            if loadCancelled {
+                await runner.unload()
+                throw PhoneLoadCancelled()
+            }
+            loadedFile = file
+            loadedKey = key
+            loadedCache = result.cache
+            contextSize = result.context
+            if fresh {
+                measures[file] = PhoneMeasure(date: Date().timeIntervalSince1970, context: result.context, cache: result.cache.title,
+                                              before: before, loaded: PhoneMemoryProbe.sample())
+                saveRecords()
+            }
+            rearm()
         } catch {
-            guard tooBig else { throw error }
-            throw PhoneEngineError(message: "Модель не загрузилась — похоже, не хватило памяти: нужно около \(PhoneMemory.gigabytes(needed(model.size, context: wanted, file: file))), свободно \(PhoneMemory.gigabytes(availableMemory)). Уменьшите контекст в настройках модели или выберите квантование ниже.")
+            loadedFile = nil
+            loadedCache = nil
+            contextSize = 0
+            clearGuard()
+            guard tooBig, !(error is PhoneLoadCancelled) else { throw error }
+            throw PhoneEngineError(message: "Модель не загрузилась — похоже, не хватило памяти: нужно около \(PhoneMemory.gigabytes(bytes.total)). Уменьшите контекст в настройках модели или выберите квантование ниже.")
         }
-        loadedFile = file
-        loadedWanted = wanted
-        loadedVision = vision
-        loadedMTP = mtp
+    }
+
+    /// Загружает модель заранее: её выбрали или в её сессии поставили курсор. Ошибку покажет отправка.
+    func preload(_ model: String) {
+        guard preloadEnabled, PhoneModelID.isPhone(model), !isPreview else { return }
+        let file = PhoneModelID.file(of: model)
+        let device = ProcessInfo.processInfo
+        // На горячем телефоне и в экономии энергии — только при отправке.
+        guard !device.isLowPowerModeEnabled, device.thermalState == .nominal || device.thermalState == .fair,
+              loadTask == nil, !generating, checking == nil, let item = installed.first(where: { $0.file == file }),
+              loadedFile != file || loadedKey != key(file), UIApplication.shared.applicationState == .active else { return }
+        Task {
+            await loadInfo(file)
+            // Не помещается — сама не грузится: вылет из-за одного касания поля хуже ожидания.
+            guard outlook(item).fit != .tooBig else { return }
+            try? await ensureLoaded(file)
+        }
     }
 
     /// Включать ли голову MTP: она есть в файле и не выключена в настройках модели.
     func mtpWanted(_ file: String) -> Bool {
         guard infos[file]?.hasMTP == true else { return false }
-        let saved = ChatConfig.dict(app?.settings.modelConfigs[PhoneModelID.make(file: file)])
-        return (saved["mtp"] as? Bool) ?? true
+        return (saved(file)["mtp"] as? Bool) ?? true
     }
 
-    /// Работает ли сейчас ускорение MTP у загруженной модели.
-    var mtpActive: Bool { runner.hasMTP }
+    /// Отсчёт до выгрузки — заново: моделью воспользовались, сменили модель сессии или настройку.
+    func rearm() {
+        keepTask?.cancel()
+        keepTask = nil
+        guard !isPreview, loadedFile != nil, !generating,
+              let seconds = keep.seconds(phoneModel: PhoneModelID.isPhone(app?.activeModelID ?? "")) else { return }
+        keepTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard !Task.isCancelled, let self, !self.generating, self.checking == nil else { return }
+            await self.unload()
+        }
+    }
+
+    /// Экран не гаснет, пока модель грузится или отвечает: блокировка прервала бы ответ.
+    private func stayAwake() {
+        guard !isPreview else { return }
+        UIApplication.shared.isIdleTimerDisabled = generating || loading
+    }
+
+    private func becameActive() {
+        if let guarded { UserDefaults.standard.set(guarded, forKey: Self.guardKey) }
+        runner.resume()
+        rearm()
+    }
+
+    private func enterBackground() {
+        keepTask?.cancel()
+        // В фоне приложение может закрыть сама iOS — это не вылет: отметка вернётся вместе с приложением.
+        UserDefaults.standard.removeObject(forKey: Self.guardKey)
+        app?.savePartialAnswers()
+        guard loadedFile != nil || loadTask != nil, backgroundToken == .invalid else { return }
+        backgroundToken = UIApplication.shared.beginBackgroundTask(withName: "phone.state") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackground() }
+        }
+        Task {
+            await runner.suspend()
+            endBackground()
+        }
+    }
+
+    private func endBackground() {
+        guard backgroundToken != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundToken)
+        backgroundToken = .invalid
+    }
+
+    /// Не хватает памяти: сперва картинки и ленты, и только потом модель (пока она не отвечает).
+    private func memoryWarning() {
+        let now = Date()
+        warnings = now.timeIntervalSince(lastWarning) < 60 ? warnings + 1 : 1
+        lastWarning = now
+        ImageStore.dropImages()
+        app?.trimCaches()
+        let left = PhoneMemoryProbe.available()
+        guard !generating, !loading, warnings > 1 || (left > 0 && left < 400_000_000) else { return }
+        Task { await unload() }
+    }
+
+    // MARK: - Ответ
 
     /// Ответ модели кусками текста. В режиме снимков — заготовленный текст.
-    func stream(messages: [(role: String, content: String)], images: [Data] = [], sampling: PhoneSampling,
+    func stream(session: String, messages: [(role: String, content: String)], images: [Data] = [], sampling: PhoneSampling,
+                background: Bool = false,
                 stats: @escaping @Sendable (PhoneRunStats) -> Void) -> AsyncThrowingStream<String, Error> {
         if isPreview { return Self.previewStream() }
-        return runner.stream(messages: messages, images: images, sampling: sampling, stats: stats)
+        return runner.stream(session: session, messages: messages, images: images, sampling: sampling,
+                             background: background, stats: stats)
     }
 
-    func cancel() {
-        runner.cancel()
+    /// Служебный запрос целиком: короткий текст, который нужен самому приложению (выжимка, название, решение).
+    /// `nil` — не получилось или прервали; `cut` — упёрлось в предел.
+    func ask(session: String, messages: [(role: String, content: String)], sampling: PhoneSampling,
+             background: Bool) async -> (text: String, cut: Bool)? {
+        guard !isPreview else { return nil }
+        let box = StatsBox()
+        var text = ""
+        do {
+            for try await piece in runner.stream(session: session, messages: messages, sampling: sampling, background: background,
+                                                 stats: { box.set($0) }) {
+                text += piece
+            }
+        } catch {
+            return nil
+        }
+        guard !Task.isCancelled, let stats = box.value, !stats.cancelled else { return nil }
+        return (text, stats.stoppedByLimit)
+    }
+
+    /// Можно ли занять модель между ответами: она в памяти и свободна, телефон не горячий и не экономит энергию.
+    var idleReady: Bool {
+        let device = ProcessInfo.processInfo
+        return !isPreview && loadedFile != nil && !generating && !loading && checking == nil && !device.isLowPowerModeEnabled
+            && (device.thermalState == .nominal || device.thermalState == .fair)
+            && UIApplication.shared.applicationState == .active
+    }
+
+    /// Читает новое начало переписки заранее: следующий ответ начнётся без паузы.
+    func prime(_ session: String, messages: [(role: String, content: String)], thinking: Bool) async {
+        guard idleReady else { return }
+        await runner.prime(session: session, messages: messages, thinking: thinking)
+    }
+
+    func cancelBackground() {
+        runner.cancelBackground()
+    }
+
+    /// Занимает модель для ответа: экран не гаснет, она не выгружается. Отвечает другая — ждёт её: в памяти всегда одна.
+    func acquire(_ file: String, stopped: () -> Bool) async throws {
+        while running > 0, runningFile != file {
+            if stopped() { throw PhoneLoadCancelled() }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        if stopped() { throw PhoneLoadCancelled() }
+        runningFile = file
+        running += 1
+        keepTask?.cancel()
+        stayAwake()
+    }
+
+    /// Ответ закончен (или не начался).
+    func release(_ stats: PhoneRunStats?) {
+        running = max(0, running - 1)
+        if running == 0 { runningFile = nil }
+        stayAwake()
+        if let stats, stats.tokens > 0 { answered() }
+        rearm()
+    }
+
+    func cancel(_ session: String? = nil) {
+        runner.cancel(session)
+    }
+
+    /// Сколько токенов займёт переписка. `nil` — модель не в памяти или занята (`busy` — считать и тогда).
+    func count(_ file: String, messages: [(role: String, content: String)], thinking: Bool, busy: Bool = false) async -> Int? {
+        guard !isPreview, loadedFile == file, !loading, busy || !generating else { return nil }
+        return await runner.count(messages: messages, thinking: thinking)
+    }
+
+    /// Сколько токенов в каждом из текстов — словарём загруженной модели.
+    func count(_ file: String, texts: [String]) async -> [Int]? {
+        guard !isPreview, loadedFile == file, !loading else { return nil }
+        return await runner.count(texts: texts)
+    }
+
+    /// Память удалённой сессии больше не нужна.
+    func forget(_ session: String) {
+        runner.discard(session)
+    }
+
+    /// Сессия теперь под другим именем.
+    func rename(_ old: String, to new: String) {
+        runner.rename(old, to: new)
     }
 
     private static func previewStream() -> AsyncThrowingStream<String, Error> {
@@ -558,7 +1185,7 @@ final class PhoneModels {
 
     // MARK: - Режим снимков
 
-    func loadPreview() {
+    func loadPreview(_ scene: PreviewScene) {
         installed = PreviewScene.phoneInstalled
         hasToken = false
         results = PreviewScene.phoneRepos
@@ -566,15 +1193,51 @@ final class PhoneModels {
         downloads = ["gemma-3-4b-it-Q4_K_M.gguf": Download(file: "gemma-3-4b-it-Q4_K_M.gguf", repo: "unsloth/gemma-3-4b-it-GGUF",
                                                             received: 1_120_000_000, total: 2_490_000_000, state: .running,
                                                             meter: TransferMeter(bytesPerSecond: 12_500_000))]
+        let first = installed[0].file
+        for item in installed { infos[item.file] = PreviewScene.phoneInfo(item.file) }
+        benches = [first: PreviewScene.phoneBench]
+        measures = [first: PreviewScene.phoneMeasure]
+        switch scene {
+        case .phoneModels, .phoneMemory, .phoneChat, .phoneOffline:
+            loadedFile = first
+            contextSize = 16_384
+            loadedCache = .q8
+            loadedKey = key(first)
+        case .phoneLoading:
+            loadingFile = first
+            loadProgress = 0.4
+        default:
+            break
+        }
     }
 
-    func reset() {
+    /// Выход из аккаунта; `forget` — память разговоров тоже не нужна.
+    func reset(forget: Bool) {
         results = []
         files = [:]
         filesError = [:]
         query = ""
         searchError = nil
         notice = nil
+        Task {
+            await unload()
+            if forget { LlamaRunner.removeStates() }
+        }
+    }
+}
+
+/// Ход загрузки целыми процентами: движок сообщает о нём сотни раз в секунду.
+private final class LoadSteps: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = -1
+
+    func next(_ value: Double) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        let percent = Int(value * 100)
+        guard percent != last else { return nil }
+        last = percent
+        return Double(percent) / 100
     }
 }
 
@@ -588,6 +1251,21 @@ private final class RedirectStopper: NSObject, URLSessionTaskDelegate {
 
 /// Фоновая загрузка моделей: продолжается, даже если приложение свернули.
 final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    /// Описание задачи: хранится в ней самой и переживает перезапуск приложения.
+    struct Tag: Codable, Sendable {
+        /// Куда положить файл — путь внутри папки моделей.
+        let file: String
+        let repo: String
+        var path: String?
+        /// Загрузка, частью которой он качается (у модели из частей — имя первой).
+        var group: String?
+        /// Размер всей загрузки и контрольная сумма этого файла.
+        var total: Int64?
+        var sha: String?
+
+        var key: String { group ?? file }
+    }
+
     static let shared = DownloadCenter()
     static let identifier = "app.llmchat.native.models"
 
@@ -603,12 +1281,6 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }()
 
-    private struct Tag: Codable {
-        let file: String
-        let repo: String
-        var path: String?
-    }
-
     private func tag(_ task: URLSessionTask) -> Tag? {
         guard let text = task.taskDescription, let data = text.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(Tag.self, from: data)
@@ -622,24 +1294,33 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
                 let received = task.countOfBytesReceived
                 let total = task.countOfBytesExpectedToReceive
                 Task { @MainActor in
-                    self.owner?.progress(file: tag.file, repo: tag.repo, path: tag.path ?? tag.file, received: received, total: total)
+                    self.owner?.progress(tag, received: received, total: total)
                 }
             }
         }
     }
 
-    func start(url: URL, file: String, repo: String, path: String, resume: Data?) {
+    func start(url: URL, tag: Tag, resume: Data?) {
         let task = resume.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
-        if let data = try? JSONEncoder().encode(Tag(file: file, repo: repo, path: path)) {
+        if let data = try? JSONEncoder().encode(tag) {
             task.taskDescription = String(data: data, encoding: .utf8)
         }
         task.resume()
     }
 
-    func cancel(file: String) {
+    func cancel(key: String) {
         session.getAllTasks { tasks in
-            for task in tasks where self.tag(task)?.file == file { task.cancel() }
+            for task in tasks where self.tag(task)?.key == key { task.cancel() }
         }
+    }
+
+    /// Какие файлы этой загрузки ещё качаются.
+    func active(key: String) async -> Set<String> {
+        let tasks = await session.allTasks
+        return Set(tasks.compactMap { task -> String? in
+            guard task.state == .running, let tag = tag(task), tag.key == key else { return nil }
+            return tag.file
+        })
     }
 
     /// Когда прогресс загрузки последний раз уходил на экран и описание её задачи — по номеру задачи.
@@ -660,8 +1341,7 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         guard let tag = known ?? tag(downloadTask) else { return }
         if known == nil { tags[id] = tag }
         Task { @MainActor in
-            self.owner?.progress(file: tag.file, repo: tag.repo, path: tag.path ?? tag.file,
-                                 received: totalBytesWritten, total: totalBytesExpectedToWrite)
+            self.owner?.progress(tag, received: totalBytesWritten, total: totalBytesExpectedToWrite)
         }
     }
 
@@ -672,7 +1352,7 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
             let message = status == 401 || status == 403
                 ? "Модель закрыта. Добавьте токен Hugging Face и примите условия модели на её странице."
                 : "Сервер ответил ошибкой \(status)."
-            Task { @MainActor in self.owner?.failed(file: tag.file, repo: tag.repo, path: tag.path ?? tag.file, message: message, resume: nil) }
+            Task { @MainActor in self.owner?.failed(tag, message: message, resume: nil) }
             return
         }
         // Временный файл живёт только до конца этого вызова — переносим сразу.
@@ -682,10 +1362,10 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
             if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
             try FileManager.default.moveItem(at: location, to: target)
             let size = (try FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.int64Value ?? 0
-            Task { @MainActor in self.owner?.finished(file: tag.file, repo: tag.repo, size: size) }
+            Task { @MainActor in self.owner?.finished(tag, size: size) }
         } catch {
             let message = "Не удалось сохранить файл: \(error.localizedDescription)"
-            Task { @MainActor in self.owner?.failed(file: tag.file, repo: tag.repo, path: tag.path ?? tag.file, message: message, resume: nil) }
+            Task { @MainActor in self.owner?.failed(tag, message: message, resume: nil) }
         }
     }
 
@@ -699,7 +1379,7 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         let message = nsError.code == NSURLErrorNotConnectedToInternet
             ? "Нет интернета. Загрузка продолжится с того же места."
             : "Загрузка прервалась: \(error.localizedDescription)"
-        Task { @MainActor in self.owner?.failed(file: tag.file, repo: tag.repo, path: tag.path ?? tag.file, message: message, resume: resume) }
+        Task { @MainActor in self.owner?.failed(tag, message: message, resume: resume) }
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {

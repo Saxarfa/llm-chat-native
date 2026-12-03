@@ -7,6 +7,9 @@ struct ContextUsage: Equatable {
     var capacity: Int?
     /// Оценка по длине текста, а не подсчёт токенизатором модели.
     var estimated: Bool
+    /// Сколько из занятого — инструкция и выжимка старой переписки (известно у моделей телефона).
+    var instruction: Int?
+    var summary: Int?
 
     var fraction: Double? {
         guard let capacity, capacity > 0 else { return nil }
@@ -37,22 +40,29 @@ extension AppModel {
         return contextUsage[id]
     }
 
-    /// Пересчитывает контекст открытого чата. Сервер считает токенизатором модели
-    /// (`POST /api/chats/{id}/context/usage`, без поиска и загрузки модели); модель телефона —
-    /// по длине переписки и размеру её контекста.
+    /// Пересчитывает контекст открытого чата для кружка в капсуле. Сервер считает токенизатором модели
+    /// (`POST /api/chats/{id}/context/usage`, без поиска и загрузки модели); модель телефона — своим словарём,
+    /// а пока она не в памяти — по длине переписки.
     func measureContext() async {
         guard let id = activeChatID, lives[id] == nil else { return }
         let model = activeModelID
-        if preview != nil {
-            contextUsage[id] = ContextUsage(used: 9_840, capacity: 32_768, estimated: false)
-            return
-        }
+        // В режиме снимков занятость задаёт сама сцена.
+        if preview != nil { return }
         if PhoneModelID.isPhone(model) {
             let file = PhoneModelID.file(of: model)
-            let system = (ChatConfig.present(modelConfig(model)["systemPrompt"]) as? String) ?? ""
-            let used = ContextUsage.estimate([system] + thread.map { $0.text })
-            let capacity = phone.loadedFile == file && phone.contextSize > 0 ? phone.contextSize : phone.wantedContext(file)
-            contextUsage[id] = ContextUsage(used: used, capacity: capacity, estimated: true)
+            await phone.loadInfo(file)
+            let request = phonePrompt(id, model: model)
+            let thinking = (modelConfig(model)["thinking"] as? Bool) ?? false
+            // Модель в памяти — считает её словарь, нет — по длине текста.
+            let exact = await phone.count(file, messages: request.messages, thinking: thinking)
+            let parts = [request.instruction, request.head]
+            let counted = exact == nil ? nil : await phone.count(file, texts: parts)
+            guard lives[id] == nil, activeChatID == id, activeModelID == model else { return }
+            let sizes = counted ?? parts.map { PhoneContext.tokens($0) }
+            contextUsage[id] = ContextUsage(used: exact ?? PhoneContext.tokens(request.messages.map { $0.content }.joined()),
+                                            capacity: phone.plan(file).context, estimated: exact == nil,
+                                            instruction: request.instruction.isEmpty ? nil : sizes[0],
+                                            summary: request.head.isEmpty ? nil : sizes[1])
             return
         }
         guard !offline, let api, let meta = chatMeta[id] else { return }
@@ -70,8 +80,8 @@ extension AppModel {
             ], timeout: 10)
             capacity = (probe?["n_ctx"] as? NSNumber)?.intValue
         }
-        // Пока шёл запрос, пользователь мог открыть другой чат или начать новый ответ.
-        guard lives[id] == nil else { return }
+        // Пока шёл запрос, пользователь мог открыть другой чат, сменить модель или начать новый ответ.
+        guard lives[id] == nil, activeModelID == model || activeChatID != id else { return }
         contextUsage[id] = ContextUsage(used: used, capacity: capacity.flatMap { $0 > 0 ? $0 : nil },
                                         estimated: (json["estimated"] as? Bool) == true)
     }

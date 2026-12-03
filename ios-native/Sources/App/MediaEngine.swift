@@ -167,27 +167,33 @@ extension AppModel {
 
     private func patch(_ chat: ChatSummary, body: [String: Any], change: (inout ChatSummary) -> Void) async {
         guard preview == nil, let api, let index = chats.firstIndex(where: { $0.id == chat.id }) else { return }
-        let previous = chats[index]
-        change(&chats[index])
-        Haptics.tap()
-        if var local = store.chats[chat.id] {
-            local.title = chats[index].title
-            local.pinned = chats[index].pinned
-            store.put(local)
-            // Чат ещё не дошёл до ПК — менять там нечего, название уйдёт со снимком.
-            if offline || local.serverUpdatedAt == 0 { return }
-        }
-        if offline {
-            chats[index] = previous
+        // Сессия ещё не дошла до ПК — менять там нечего, название и закрепление уйдут вместе с ней.
+        let onlyHere = store.chats[chat.id].map { $0.serverUpdatedAt == 0 } ?? false
+        if offline, !onlyHere {
             chatsNotice = "Нет связи с ПК. Изменить эту сессию можно, когда ПК будет доступен."
             return
         }
+        let previous = chats[index]
+        change(&chats[index])
+        keep(chats[index])
+        Haptics.tap()
+        if onlyHere { return }
         do {
             _ = try await api.json("/api/chats/\(APIClient.pathSafe(chat.id))/metadata", method: "PATCH", body: body)
         } catch {
             if let position = chats.firstIndex(where: { $0.id == chat.id }) { chats[position] = previous }
+            keep(previous)
             chatsNotice = (error as? APIError)?.message ?? "Не удалось изменить сессию."
             Haptics.error()
+        }
+    }
+
+    /// Название и закрепление — и в копии сессии на телефоне.
+    private func keep(_ summary: ChatSummary) {
+        rawChats[summary.id]?.title = summary.title
+        store.settle(summary.id) { local in
+            local.title = summary.title
+            local.pinned = summary.pinned
         }
     }
 
@@ -196,8 +202,10 @@ extension AppModel {
         guard preview == nil, let api else { return }
         // Чат только на телефоне: на ПК удалять нечего.
         if let local = store.chats[chat.id], local.serverUpdatedAt == 0 {
-            store.remove(chat.id)
+            dropPhoneSession(chat.id)
             chats.removeAll { $0.id == chat.id }
+            lives[chat.id] = nil
+            liveRaw[chat.id] = nil
             threadCache[chat.id] = nil
             if activeChatID == chat.id { activeChatID = nil }
             Haptics.success()
@@ -209,8 +217,12 @@ extension AppModel {
             return
         }
         do {
-            _ = try await api.json("/api/chats/\(APIClient.pathSafe(chat.id))", method: "DELETE")
-            store.remove(chat.id)
+            do {
+                _ = try await api.json("/api/chats/\(APIClient.pathSafe(chat.id))", method: "DELETE")
+            } catch let error as APIError where error.status == 404 {
+                // На ПК её уже удалили — осталось убрать здесь.
+            }
+            dropPhoneSession(chat.id)
             chats.removeAll { $0.id == chat.id }
             lives[chat.id] = nil
             liveRaw[chat.id] = nil

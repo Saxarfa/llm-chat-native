@@ -91,6 +91,8 @@ struct ChatMessage {
     var suggestions: [String] = []
     /// Ошибка генерации (`metrics.error`): одна красная строка под ответом, как `inline-error` на сайте.
     var error = ""
+    /// Ответ модели телефона упёрся в предел: его можно продолжить.
+    var truncated = false
 
     init(id: String, role: String, content: String, model: String? = nil, reasoning: String? = nil,
          attachments: [FeedAttachment] = [], arts: [FeedArt] = []) {
@@ -133,6 +135,7 @@ struct ChatMessage {
         }
         let metrics = (json["metrics"] as? [String: Any]) ?? [:]
         error = ((metrics["error"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        truncated = (metrics["stopped_by_limit"] as? Bool) == true
     }
 
     static func attachmentKey(message: String, index: Int) -> String {
@@ -157,6 +160,7 @@ struct FeedMessage: Identifiable, Equatable {
     var sources: [FeedSource] = []
     var suggestions: [String] = []
     var error = ""
+    var truncated = false
 
     static func build(from messages: [ChatMessage]) -> [FeedMessage] {
         var result: [FeedMessage] = []
@@ -178,7 +182,8 @@ struct FeedMessage: Identifiable, Equatable {
                 variantIndex: message.variantIndex,
                 sources: isUser ? [] : message.sources,
                 suggestions: isUser ? [] : message.suggestions,
-                error: isUser ? "" : message.error
+                error: isUser ? "" : message.error,
+                truncated: !isUser && message.truncated
             ))
         }
         return result

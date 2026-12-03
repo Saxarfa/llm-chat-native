@@ -154,9 +154,34 @@ enum ChatParameters {
         Choice("xhigh", "Очень высокий"), Choice("max", "Максимальный"),
     ]
 
+    /// Уровни Gemini API (`geminiTable` сайта, `hosted::gemini_levels` сервера) от слабого к сильному и уровень
+    /// модели по умолчанию — по странице Google «Thinking». Выключаются рассуждения только у 2.5 Flash и Flash-Lite;
+    /// модели не из таблицы остаются с выключателем.
+    static let geminiLevels: [String: (levels: [Choice], fallback: String)] = {
+        let labels = ["none": "Без рассуждений", "minimal": "Минимальный", "low": "Низкий", "medium": "Средний",
+                      "high": "Высокий", "xhigh": "Максимальный"]
+        let groups: [(ids: [String], levels: [String], fallback: String)] = [
+            (["gemini-4-neon", "gemini-4-hydrogen"], ["low", "medium", "high", "xhigh"], "high"),
+            (["gemini-4-argon", "gemini-4-carbon", "gemini-3.8-flash"], ["low", "medium", "high"], "medium"),
+            (["gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools", "gemini-2.5-pro"], ["low", "medium", "high"], "high"),
+            (["gemini-3.6-flash"], ["minimal", "low", "medium", "high"], "medium"),
+            (["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"], ["minimal", "low", "medium", "high"], "minimal"),
+            (["gemini-3-flash-preview"], ["minimal", "low", "medium", "high"], "high"),
+            (["gemini-2.5-flash"], ["none", "low", "medium", "high"], "high"),
+            (["gemini-2.5-flash-lite"], ["none", "low", "medium", "high"], "none"),
+        ]
+        var table: [String: (levels: [Choice], fallback: String)] = [:]
+        for group in groups {
+            let choices = group.levels.map { Choice($0, labels[$0] ?? $0) }
+            for id in group.ids { table["gemini/" + id] = (choices, group.fallback) }
+        }
+        return table
+    }()
+
     static func reasoning(_ model: String) -> Reasoning? {
         if let levels = studioLevels[model] { return .levels(levels) }
         if model.hasPrefix("claude/") { return .levels(claudeLevels) }
+        if let gemini = geminiLevels[model] { return .levels(gemini.levels) }
         if toggleModels.contains(model) || HostedService.of(model) != nil { return .toggle }
         if model == "muse-glimmer-30b" {
             return .levels([Choice("low", "Минимальные"), Choice("medium", "Средние"), Choice("high", "Высокие"), Choice("xhigh", "Максимальные")])

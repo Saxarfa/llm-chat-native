@@ -115,6 +115,10 @@ final class AppModel {
     var draftOverrides: [String: Any] = [:]
     /// Сколько контекста модели занимает чат (по id чата).
     var contextUsage: [String: ContextUsage] = [:]
+    /// Где сейчас сжимается переписка и сколько кусков готово (по id чата).
+    var compacting: [String: CompactProgress] = [:]
+    /// Растёт, когда выжимка появилась или убрана: окно «Контекст» перечитывает её.
+    var summaryRevision = 0
     /// Вопросы, отправленные, пока модель ещё отвечала (по id чата).
     var queued: [String: [QueuedMessage]] = [:]
     /// Описание моделей картинок AI Studio: соотношения сторон, размеры, возможности.
@@ -162,8 +166,23 @@ final class AppModel {
     /// Сообщения чатов в том виде, как их хранит сервер: ответ модели телефона
     /// дописывается к ним и уходит на ПК целиком (`PUT /api/chats/{id}`).
     @ObservationIgnored var rawChats: [String: RawChat] = [:]
-    /// Чаты, где сейчас отвечает модель телефона.
+    /// Чаты, где сейчас отвечает модель телефона (и готовится ответить), и что именно она делает.
     @ObservationIgnored var phoneRuns: Set<String> = []
+    @ObservationIgnored var phoneTasks: [String: PhoneTask] = [:]
+    /// Чаты, которые ждут, пока другая модель телефона допишет свой ответ.
+    @ObservationIgnored var phoneWaiting: Set<String> = []
+    /// Отправка сессии на ПК: у каждой — одна за раз.
+    @ObservationIgnored var uploads: [String: Task<PushResult, Never>] = [:]
+    /// Сессии, удалённые посреди отправки: на ПК их тоже не должно остаться.
+    @ObservationIgnored var dropped: Set<String> = []
+    /// Вопросы из очереди сессии, которая так и не началась: вернутся в поле.
+    @ObservationIgnored var orphans: [QueuedMessage] = []
+    /// Работа модели телефона между ответами: сжатие заранее, название, чтение нового начала. Вопрос её прерывает.
+    @ObservationIgnored var phoneIdle: Task<Void, Never>?
+    /// Готовые куски прерванного сжатия (по чату и отпечатку): второй раз не пишутся.
+    @ObservationIgnored var summaryDrafts: [String: [String: PhoneSummary.Block]] = [:]
+    /// Сбор сведений к вопросу (поиск, чтение страниц): «Стоп» прерывает и его.
+    @ObservationIgnored var phoneFinding: [String: Task<PhoneFindings, Never>] = [:]
     /// ПК не ответил при запуске: работают только модели телефона и их чаты (этап 8.2).
     var offline = false
     /// Чаты телефона и снимок входа на самом телефоне.
@@ -191,7 +210,7 @@ final class AppModel {
     @ObservationIgnored var liveRaw: [String: (text: String, reasoning: String)] = [:]
     @ObservationIgnored var liveFlushScheduled = false
     /// Ответ закончен на сервере, но лента ещё дописывает его последний кусок.
-    @ObservationIgnored var pendingFinish: [String: (chat: [String: Any]?, notify: Bool)] = [:]
+    @ObservationIgnored var pendingFinish: [String: (chat: [String: Any]?, notify: Bool, here: Bool)] = [:]
     @ObservationIgnored var lastEventAt: [String: Date] = [:]
     @ObservationIgnored var watching: Set<String> = []
     /// Сессии, в которых ответ запросили с этого телефона: только их готовый ответ отмечается
@@ -300,15 +319,17 @@ final class AppModel {
         startSession()
     }
 
-    func logout() async {
+    /// Выход из аккаунта. `forget: false` — вход просто перестал действовать: сессии телефона остаются и уйдут на ПК после
+    /// нового входа.
+    func logout(forget: Bool = true) async {
         eventsTask?.cancel()
         eventsTask = nil
         eventsConnectedOnce = false
-        await api?.logout()
+        if forget { await api?.logout() }
         reconnectTask?.cancel()
         reconnectTask = nil
         offline = false
-        store.clear()
+        if forget { store.clear() }
         lives = [:]
         liveRaw = [:]
         pendingFinish = [:]
@@ -325,10 +346,17 @@ final class AppModel {
         pendingDelete = nil
         knowledgeLibraries = []
         studio.reset()
-        phone.reset()
-        for id in phoneRuns { lives[id] = nil }
+        stopIdleWork()
+        summaryDrafts = [:]
+        for task in phoneFinding.values { task.cancel() }
+        phone.reset(forget: forget)
         phone.cancel()
         phoneRuns = []
+        phoneTasks = [:]
+        phoneWaiting = []
+        orphans = []
+        settling = [:]
+        queued = [:]
         rawChats = [:]
         screen = .chat
         models = []
@@ -381,7 +409,7 @@ final class AppModel {
                 activeChatID = nil
             }
         } catch let error as APIError where error.status == 401 {
-            await logout()
+            await logout(forget: false)
         } catch {
             chatsError = (error as? APIError)?.message ?? "Не удалось загрузить сессии."
         }
@@ -391,6 +419,11 @@ final class AppModel {
         api?.token = auth.token
         Keychain.set(auth.token, for: Self.tokenKey)
         user = auth.user
+        // На этом телефоне вошёл другой человек: сессии прежнего ему не показываются.
+        if preview == nil, let before = store.loadSession()?.user, before.id != auth.user.id {
+            store.clear()
+            LlamaRunner.removeStates()
+        }
         if preview == nil { store.saveSession(user: auth.user, settings: nil) }
         phase = .ready
     }
@@ -406,7 +439,7 @@ final class AppModel {
             phase = .offline
         case .phoneOffline:
             user = PreviewScene.user
-            phone.loadPreview()
+            phone.loadPreview(scene)
             store.seed(PreviewScene.localChats)
             chats = store.summaries
             offline = true
@@ -416,8 +449,8 @@ final class AppModel {
             phase = .ready
         case .chat, .sidebar, .thread, .threadTop, .streaming, .models, .media, .parameters, .nano, .settings,
              .branches, .memory, .knowledge, .omni, .studio, .studioSettings, .studioHistory, .studioArt,
-             .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .tools, .queue,
-             .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost, .longThread:
+             .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .phoneMemory, .phoneLoading, .context, .tools, .queue,
+             .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost, .longThread, .math:
             user = PreviewScene.user
             chats = PreviewScene.chats
             models = PreviewScene.modelOptions
@@ -452,12 +485,18 @@ final class AppModel {
                 threadChatID = "7"
                 chatMeta["7"] = ChatMeta(overrides: ["searchMode": "auto"], branch: "main")
             }
-            if [.thread, .threadTop, .streaming, .tools, .queue, .light, .cost].contains(scene) {
+            if [.thread, .threadTop, .streaming, .tools, .queue, .light, .cost, .context, .phoneLoading].contains(scene) {
                 activeChatID = "7"
                 thread = scene == .streaming || scene == .queue ? Array(PreviewScene.feed.prefix(3)) : PreviewScene.feed
                 threadState = .loaded
                 threadChatID = "7"
                 chatMeta["7"] = ChatMeta(overrides: ["searchMode": "auto"], branch: "main")
+            }
+            if scene == .math {
+                activeChatID = "7"
+                thread = PreviewScene.mathFeed
+                threadState = .loaded
+                threadChatID = "7"
             }
             if scene == .longThread {
                 // Две длинные сессии: вторая уже в кэше, как недавно открытая. Строчная разметка разобрана заранее —
@@ -477,11 +516,14 @@ final class AppModel {
             if scene == .queue {
                 queued["7"] = [QueuedMessage(text: "А что взять из еды на два дня?", attachments: [])]
             }
-            if scene == .tools || scene == .thread || scene == .light {
+            if [.tools, .thread, .light].contains(scene) {
                 contextUsage["7"] = ContextUsage(used: 9_840, capacity: 32_768, estimated: false)
             }
+            if scene == .context || scene == .phoneLoading {
+                contextUsage["7"] = ContextUsage(used: 9_504, capacity: 16_384, estimated: false)
+            }
             if scene == .queue {
-                contextUsage["7"] = ContextUsage(used: 23_310, capacity: 32_768, estimated: false)
+                contextUsage["7"] = ContextUsage(used: 23_310, capacity: 32_768, estimated: false, instruction: 640, summary: 2_180)
             }
             if scene == .branches {
                 activeChatID = "7"
@@ -509,15 +551,16 @@ final class AppModel {
                 screen = .studio
                 studio.loadPreview()
             }
-            if [.models, .phoneModels, .phoneChat, .phoneSettings, .phoneParameters].contains(scene) {
-                phone.loadPreview()
+            if [.models, .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .phoneMemory, .phoneLoading].contains(scene) {
+                phone.loadPreview(scene)
             }
             if scene == .phoneParameters {
                 settings.modelConfigs[PhoneModelID.make(file: PreviewScene.phoneInstalled[0].file)] = ["thinking": true, "temperature": 0.6]
             }
-            if scene == .phoneChat || scene == .phoneParameters {
+            if scene == .phoneChat || scene == .phoneParameters || scene == .phoneLoading {
                 draftModel = PhoneModelID.make(file: PreviewScene.phoneInstalled[0].file)
             }
+            if scene == .phoneLoading, let index = chats.firstIndex(where: { $0.id == "7" }) { chats[index].modelID = draftModel }
             if scene == .parameters {
                 chatMeta["7"]?.overrides["knowledge"] = ["enabled": true, "collections": ["l1"], "strict": false] as [String: Any]
             }

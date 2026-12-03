@@ -38,6 +38,13 @@ extension AppModel {
         let previous = chatMeta[id]
         chatMeta[id] = ChatMeta(overrides: value, branch: previous?.branch ?? "main",
                                 branches: previous?.branches ?? [])
+        // Сессия есть только на телефоне или связи нет: выбор действует сразу, на ПК уйдёт потом.
+        if var local = store.chats[id] {
+            local.overrides = value
+            local.overridesDirty = changesHere(id) && (local.serverUpdatedAt > 0 || uploads[id] != nil)
+            store.put(local)
+            if changesHere(id) { return }
+        }
         guard preview == nil, let api else { return }
         do {
             _ = try await api.json("/api/chats/\(APIClient.pathSafe(id))/overrides", method: "PUT",
@@ -53,8 +60,9 @@ extension AppModel {
     func setModelValue(_ key: String, _ value: Any?, model chosen: String? = nil) async {
         let model = chosen ?? activeModelID
         var patch: [String: Any] = [key: value ?? NSNull()]
-        // У AI Studio и Claude выбор уровня включает рассуждения (как `ComposerTools.tsx` и `Settings.tsx` сайта).
-        if value != nil, model.hasPrefix("aistudio/") || model.hasPrefix("claude/"), key == "reasoning_strength" {
+        // У AI Studio, Claude и Gemini API с уровнями выбор уровня включает рассуждения (`levelEnablesThinking` сайта).
+        if value != nil, model.hasPrefix("aistudio/") || model.hasPrefix("claude/") || ChatParameters.geminiLevels[model] != nil,
+           key == "reasoning_strength" {
             patch["thinking"] = true
         }
         await saveModelConfig(model: model, patch: patch)

@@ -148,6 +148,8 @@ enum AnswerPlainText {
             case .table(let header, let rows):
                 let lines = ([header] + rows).map { row in row.map { cell($0) }.joined(separator: "\t") }
                 piece = (lines.joined(separator: "\n"), font(15, design: .default), ink, 3)
+            case .math(let tex):
+                piece = (MathText.plain(tex), body, ink, 5)
             case .rule:
                 continue
             }
@@ -169,9 +171,14 @@ enum AnswerPlainText {
         return result
     }
 
-    /// Текст без строчной разметки (жирный, курсив, `код`, ссылки).
+    /// Текст без строчной разметки (жирный, курсив, `код`, ссылки); степени и индексы формул — знаками.
     private static func plain(_ text: String) -> String {
-        String(InlineMarkdown.render(text).characters)
+        let value = InlineMarkdown.render(text)
+        return value.runs.map { run -> String in
+            let piece = String(value[run.range].characters)
+            guard let offset = run.swiftUI.baselineOffset, offset != 0 else { return piece }
+            return MathText.shifted(piece, up: offset > 0)
+        }.joined()
     }
 
     /// Ячейка таблицы в одну строку: переносы `<br>` — пробелами, иначе строка таблицы распалась бы.

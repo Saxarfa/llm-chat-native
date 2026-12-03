@@ -463,7 +463,12 @@ struct DraftAttachmentStrip: View {
                     Text(item.name)
                         .font(.system(size: 12))
                         .foregroundStyle(Theme.ink)
-                        .lineLimit(2)
+                        .lineLimit(item.tokens == nil ? 2 : 1)
+                    if let tokens = item.tokens {
+                        Text("≈ \(ContextSheet.format(tokens)) ток.")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(Theme.subtle)
+                    }
                 }
                 .padding(8)
                 .frame(width: 112, height: 64, alignment: .topLeading)

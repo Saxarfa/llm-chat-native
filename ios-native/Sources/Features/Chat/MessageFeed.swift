@@ -1182,7 +1182,15 @@ private struct AssistantMessageView: View {
                     }
                     .textSelection(.enabled)
                 if canRegenerate {
-                    RetryAnswerButton(message: message)
+                    AnswerPill(title: "Повторить", symbol: "arrow.clockwise", identifier: "answer.retry") {
+                        await model.regenerate(message)
+                    }
+                }
+            }
+            // Ответ модели телефона упёрся в предел длины.
+            if message.truncated, canRegenerate, PhoneModelID.isPhone(message.model), model.thread.last?.id == message.id {
+                AnswerPill(title: "Продолжить", symbol: "arrow.right", identifier: "answer.continue") {
+                    await model.continueOnPhone(message)
                 }
             }
             if !message.text.isEmpty || !message.arts.isEmpty || !message.error.isEmpty {
@@ -1274,15 +1282,18 @@ private struct AnswerIcon: View {
     }
 }
 
-/// «Повторить» под оборвавшимся ответом — то же, что «Ответить заново», но словом: значок в ряду ниже легко
-/// не заметить. Видимая капсула 34 pt, зона нажатия 44: промежутки ленты не меняются.
-private struct RetryAnswerButton: View {
+/// Действие словом под оборвавшимся ответом: «Повторить» — то же, что «Ответить заново» (значок в ряду ниже легко
+/// не заметить), «Продолжить». Видимая капсула 34 pt, зона нажатия 44: промежутки ленты не меняются.
+private struct AnswerPill: View {
     @Environment(AppModel.self) private var model
-    let message: FeedMessage
+    let title: String
+    let symbol: String
+    let identifier: String
+    let action: () async -> Void
 
     var body: some View {
-        Button(action: retry) {
-            Label("Повторить", systemImage: "arrow.clockwise")
+        Button(action: run) {
+            Label(title, systemImage: symbol)
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(Theme.ink)
                 .padding(.horizontal, 14)
@@ -1294,13 +1305,13 @@ private struct RetryAnswerButton: View {
         .buttonStyle(PressScaleStyle())
         .disabled(model.branchBusy)
         .padding(.vertical, -5)
-        .accessibilityIdentifier("answer.retry")
+        .accessibilityIdentifier(identifier)
     }
 
-    private func retry() {
+    private func run() {
         // Палец, начавший свайп шторки на кнопке, отпускается на ней же — это не нажатие.
         guard !DrawerSwipe.blocksTaps else { return }
-        Task { await model.regenerate(message) }
+        Task { await action() }
     }
 }
 
@@ -1355,7 +1366,7 @@ final class ReadAloud: NSObject, AVSpeechSynthesizerDelegate {
 
     /// Без разметки Markdown: голос не должен читать звёздочки и решётки.
     nonisolated static func plain(_ text: String) -> String {
-        var result = text
+        var result = MathText.replacingFormulas(in: text)
         for mark in ["```", "**", "__", "`", "#", "*", ">", "|"] {
             result = result.replacingOccurrences(of: mark, with: mark == "|" ? ", " : "")
         }

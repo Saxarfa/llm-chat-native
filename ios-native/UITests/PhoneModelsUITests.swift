@@ -42,12 +42,12 @@ final class PhoneModelsUITests: XCTestCase {
         sleep(1)
         snap("ui-p1-models")
         XCTAssertEqual(app.buttons.matching(identifier: "phone.installed").count, 3)
-        XCTAssertTrue(app.staticTexts["Может не хватить"].exists, "у модели на 7,3 ГБ — предупреждение о памяти, а не запрет")
+        XCTAssertTrue(app.staticTexts["Может не хватить"].exists, "у модели на 13 ГБ — предупреждение о памяти, а не запрет")
         XCTAssertTrue(element(app, "phone.download").exists, "идущая загрузка видна в окне")
 
         let repo = app.buttons.matching(identifier: "phone.repo").firstMatch
         XCTAssertTrue(repo.waitForExistence(timeout: 5))
-        app.swipeUp()
+        for _ in 0..<4 where !repo.isHittable { app.swipeUp() }
         sleep(1)
         snap("ui-p2-search")
         repo.tap()
@@ -61,6 +61,48 @@ final class PhoneModelsUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]+%")).firstMatch
             .waitForExistence(timeout: 3))
         snap("ui-p4-download")
+    }
+
+    /// «В памяти»: выгрузка и загрузка одним касанием, замеры памяти и проверка скорости.
+    func testLoadAndUnload() {
+        let app = launch("phoneModels")
+        XCTAssertTrue(app.staticTexts["Модели на телефоне"].waitForExistence(timeout: 10))
+        let card = element(app, "phone.loaded")
+        XCTAssertTrue(card.waitForExistence(timeout: 5), "модель в памяти — карточкой сверху")
+        sleep(1)
+        snap("ui-p7-loaded")
+        element(app, "phone.unload").tap()
+        let gone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: card)
+        wait(for: [gone], timeout: 5)
+        snap("ui-p8-unloaded")
+        let power = app.buttons.matching(identifier: "phone.power").element(boundBy: 1)
+        XCTAssertTrue(power.exists, "у каждой модели кнопка питания")
+        power.tap()
+        XCTAssertTrue(card.waitForExistence(timeout: 5), "загрузилась другая модель")
+        let open = element(app, "phone.memory.open")
+        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        for _ in 0..<4 where !open.isHittable { app.swipeUp() }
+        open.tap()
+        // Строка, которая открывает страницу, называется так же — ждать надо то, что есть только на странице.
+        XCTAssertTrue(app.staticTexts["Увеличенный предел"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["После первого ответа"].waitForExistence(timeout: 3))
+        sleep(1)
+        snap("ui-p9-memory")
+    }
+
+    /// Чип модели телефона: пока модель грузится, вместо рассуждений — проценты; долгое нажатие — меню.
+    func testChipWhileLoading() {
+        let app = launch("phoneLoading")
+        let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Модель:'")).firstMatch
+        XCTAssertTrue(chip.waitForExistence(timeout: 10))
+        app.skipKeyboardTip()
+        XCTAssertTrue(element(app, "composer.context").waitForExistence(timeout: 5), "кружок рядом с чипом")
+        sleep(1)
+        snap("ui-p10-loading")
+        chip.press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Отменить загрузку"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Настройки модели"].firstMatch.exists)
+        snap("ui-p11-menu")
     }
 
     /// Чат с моделью телефона: вопрос → ответ печатается → остаётся в ленте.

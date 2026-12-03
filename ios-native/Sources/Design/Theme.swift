@@ -29,6 +29,8 @@ enum Theme {
     static let buttonPrimary = dynamic(dark: 0xF2F0EA, light: 0x34382F)
     static let buttonPrimaryText = dynamic(dark: 0x151513, light: 0xFFFDF7)
     static let danger = dynamic(dark: 0xD5968A, light: 0xB4513F)
+    /// Модель телефона в памяти: точка в чипе и кнопка питания.
+    static let ready = dynamic(dark: 0x5FBF9A, light: 0x2F8F68)
     /// Синий акцент, как в настройках iOS: переключатели, галочки выбора, выбранная плитка.
     static let accent = dynamic(dark: 0x4A8DF0, light: 0x2F6FDB)
     /// Поднятая карточка в шторках (группы строк в настройках, меню «+»): у Claude #20201F.

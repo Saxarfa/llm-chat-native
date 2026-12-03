@@ -69,7 +69,7 @@ struct StudioDraft: Equatable {
         if let text = values["size"] as? String, !text.isEmpty { size = text }
         if let text = StudioValue.text(values["width"]) { width = text }
         if let text = StudioValue.text(values["height"]) { height = text }
-        if let number = StudioValue.double(values["steps"]) { steps = Int(number) }
+        if let raw = values["steps"] { steps = StudioValue.double(raw).flatMap { Int(exactly: $0) } ?? 0 }
         if let number = StudioValue.double(values["cfg"]) { cfg = number }
         if let text = StudioValue.text(values["seed"]) { seed = text }
         if values.keys.contains("loras") { loras = StudioLora.list(values["loras"]) }
@@ -78,8 +78,21 @@ struct StudioDraft: Equatable {
     /// Ширина и высота, которые уйдут на сервер.
     var dimensions: (Int, Int) {
         if size == "custom" { return (Int(width) ?? 0, Int(height) ?? 0) }
-        let parts = size.split(separator: "x").compactMap { Int($0) }
-        return parts.count == 2 ? (parts[0], parts[1]) : (1024, 1024)
+        let parts = size.split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]) else { return (0, 0) }
+        return (width, height)
+    }
+
+    func isCompleteNumber(_ key: String) -> Bool {
+        switch key {
+        case "seed":
+            return Int(seed).map { (-1...9_007_199_254_740_991).contains($0) } ?? false
+        case "width", "height":
+            let alignment = StudioModels.alignment(model)
+            return Int(key == "width" ? width : height).map { (256...4096).contains($0) && $0 % alignment == 0 } ?? false
+        default:
+            return true
+        }
     }
 
     /// Тело `POST /api/images` и параметров цикла.
@@ -102,7 +115,7 @@ struct StudioDraft: Equatable {
         if !(1...80).contains(steps) { return "Шаги: целое число от 1 до 80." }
         if !(0...20).contains(cfg) { return "CFG должен быть от 0 до 20." }
         if !(0...1).contains(denoise) { return "Denoise должен быть от 0 до 1." }
-        guard let number = Int(seed), number >= -1, number <= 9_007_199_254_740_991 else {
+        guard isCompleteNumber("seed") else {
             return "Seed: -1 или целое число до 9007199254740991."
         }
         if let models, !models.isEmpty, !models.contains(model) {
@@ -314,12 +327,15 @@ enum StudioValue {
     }
 
     static func int(_ raw: Any?) -> Int? {
-        double(raw).flatMap { $0.isFinite ? Int($0) : nil }
+        double(raw).flatMap { Int(exactly: $0.rounded(.towardZero)) }
     }
 
     static func text(_ raw: Any?) -> String? {
         if let text = raw as? String { return text }
-        if let number = double(raw) { return number == number.rounded() ? String(Int(number)) : String(number) }
+        if let number = double(raw), number.isFinite {
+            if let integer = Int(exactly: number) { return String(integer) }
+            return String(number)
+        }
         return nil
     }
 }

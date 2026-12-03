@@ -24,6 +24,28 @@ final class ClaudeApiTests: XCTestCase {
         XCTAssertFalse(ChatParameters.supported(model, "temperature"))
     }
 
+    func testGeminiLevelsLikeSite() {
+        // Уровни и умолчания — как `geminiTable` сайта; модель не из таблицы остаётся с выключателем.
+        guard case .levels(let neon)? = ChatParameters.reasoning("gemini/gemini-4-neon") else { return XCTFail("у Gemini 4 Neon — уровни") }
+        XCTAssertEqual(neon.map(\.value), ["low", "medium", "high", "xhigh"])
+        guard case .levels(let old)? = ChatParameters.reasoning("gemini/gemini-2.5-flash") else { return XCTFail("у 2.5 Flash — уровни") }
+        XCTAssertEqual(old.map(\.value), ["none", "low", "medium", "high"])
+        guard case .toggle? = ChatParameters.reasoning("gemini/gemini-flash-latest") else { return XCTFail("псевдоним — выключатель") }
+
+        let strength = { (model: String, saved: [String: Any]) -> String? in
+            var settings = ServerSettings()
+            settings.modelConfigs[model] = saved
+            return ChatConfig.config(model: model, settings: settings, overrides: [:])["reasoning_strength"] as? String
+        }
+        XCTAssertEqual(strength("gemini/gemini-4-neon", [:]), "high")
+        XCTAssertEqual(strength("gemini/gemini-4-argon", [:]), "medium")
+        XCTAssertEqual(strength("gemini/gemini-3.5-flash-lite", [:]), "minimal")
+        XCTAssertEqual(strength("gemini/gemini-3.8-flash", ["thinking": false]), "low")
+        XCTAssertEqual(strength("gemini/gemini-3.8-flash", ["reasoning_strength": "xhigh"]), "high")
+        XCTAssertEqual(strength("gemini/gemini-4-neon", ["reasoning_strength": "minimal"]), "low")
+        XCTAssertEqual(strength("gemini/gemini-4-neon", ["reasoning_strength": "odd"]), "high")
+    }
+
     func testClaudeOrderLikeClaudeApp() {
         let ids = ["claude/claude-haiku-5-5", "claude/claude-sonnet-5-5", "claude/claude-opus-4-8",
                    "claude/claude-opus-5-5", "claude/claude-fable-5-2"]
@@ -88,6 +110,24 @@ final class ClaudeApiTests: XCTestCase {
         settings.modelConfigs["phone/model.gguf"] = ["max_tokens": 512]
         XCTAssertEqual(ChatParameters.number(ChatConfig.config(model: "phone/model.gguf", settings: settings,
                                                                overrides: [:])["max_tokens"]), 512)
+    }
+
+    /// Как `configFor` на сайте: значения карточки Qwen 3.8 для режима с рассуждениями и без них.
+    func testQwen38UsesModelCardValuesForEachMode() {
+        let qwen = "qwen-3.8-27b-it"
+        let thinking = ChatConfig.config(model: qwen, settings: ServerSettings(), overrides: [:])
+        XCTAssertEqual(ChatParameters.number(thinking["temperature"]), 1)
+        XCTAssertEqual(ChatParameters.number(thinking["top_k"]), 20)
+        XCTAssertEqual(ChatParameters.number(thinking["repeat_penalty"]), 1, "без штрафа за повторы, как в карточке")
+        XCTAssertEqual(ChatParameters.number(thinking["presence_penalty"]), 0)
+        var settings = ServerSettings()
+        settings.modelConfigs[qwen] = ["thinking": false]
+        let instruct = ChatConfig.config(model: qwen, settings: settings, overrides: [:])
+        XCTAssertEqual(ChatParameters.number(instruct["top_p"]), 0.8)
+        XCTAssertEqual(ChatParameters.number(instruct["presence_penalty"]), 1.5)
+        settings.modelConfigs[qwen] = ["thinking": false, "temperature": 0.4]
+        XCTAssertEqual(ChatParameters.number(ChatConfig.config(model: qwen, settings: settings, overrides: [:])["temperature"]), 0.4,
+                       "сохранённое вручную важнее профиля")
     }
 
     func testRevealStopsAtWordEnd() {

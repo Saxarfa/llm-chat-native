@@ -805,7 +805,7 @@ private struct StudioComposer: View {
     private var message: String? {
         if let error = studio.lastError { return error }
         if let flash = studio.flash { return flash }
-        if studio.loop, !studio.valid { return "Следующий арт ждёт корректных настроек" }
+        if studio.loop, studio.loopPaused { return "Следующий арт ждёт корректных настроек" }
         if let notice = studio.notice { return notice }
         if studio.seedLocked { return "Seed закреплён · \(studio.draft.seed)" }
         return nil

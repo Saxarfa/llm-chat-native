@@ -7,7 +7,12 @@ struct PhoneModelsSheet: View {
     /// Выбрать модель для чата и закрыть окна выбора.
     let onChoose: (String) -> Void
 
-    @State private var path: [String] = []
+    /// Страницы окна: репозиторий Hugging Face и замеры памяти.
+    private enum Route: Hashable {
+        case repo(String), memory
+    }
+
+    @State private var path: [Route] = []
     @State private var importing = false
     @State private var editingToken = false
     @State private var tokenDraft = ""
@@ -20,8 +25,10 @@ struct PhoneModelsSheet: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    PhoneLoadedCard()
                     installedSection
                     downloadsSection
+                    if !phone.installed.isEmpty { memorySection }
                     searchSection
                     toolsSection
                 }
@@ -34,11 +41,14 @@ struct PhoneModelsSheet: View {
             // Шапка как у Claude: круглая ✕, заголовок по центру, под ним память и место на диске.
             .safeAreaInset(edge: .top, spacing: 0) {
                 SheetHeader(title: "Модели на телефоне",
-                            subtitle: "Память \(PhoneMemory.gigabytes(phone.availableMemory)) · на диске \(PhoneMemory.gigabytes(phone.diskUsed))")
+                            subtitle: "Память \(PhoneMemory.gigabytes(phone.limits.app)) · на диске \(PhoneMemory.gigabytes(phone.diskUsed))")
             }
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: String.self) { repo in
-                PhoneRepoView(repo: repo)
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .repo(let repo): PhoneRepoView(repo: repo)
+                case .memory: PhoneMemoryView()
+                }
             }
         }
         .accessibilityIdentifier("phone.sheet")
@@ -72,7 +82,11 @@ struct PhoneModelsSheet: View {
                 .environment(model)
         }
         .task {
-            // В режиме снимков окно настроек открывается само.
+            // В режиме снимков окно настроек и страница памяти открываются сами.
+            if model.preview == .phoneMemory, path.isEmpty {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                path = [.memory]
+            }
             guard model.preview == .phoneSettings, configuring == nil, let first = phone.installed.first else { return }
             try? await Task.sleep(nanoseconds: 700_000_000)
             configuring = first
@@ -103,10 +117,10 @@ struct PhoneModelsSheet: View {
     private func installedRow(_ item: PhoneModel) -> some View {
         let loaded = phone.loadedFile == item.file
         let selected = model.activeModelID == item.chatID
-        // Своё имя, если его задали; иначе имя файла (квантование — строкой ниже).
-        let name = ChatConfig.text(ChatConfig.dict(model.settings.modelProfiles[item.chatID])["alias"]) ?? item.name
+        let name = model.phoneTitle(of: item)
         let info = phone.infos[item.file]
-        return HStack(spacing: 12) {
+        let speed = phone.benches[item.file].map { PhoneMemoryView.rate($0.answerPerSecond) + " ток/с" }
+        return HStack(spacing: 8) {
             Button {
                 Haptics.selection()
                 onChoose(item.chatID)
@@ -121,18 +135,16 @@ struct PhoneModelsSheet: View {
                             .lineLimit(2)
                         // Не влезает в строку — бейдж уходит на следующую, а не рвётся вместе с размером на две
                         // («Q4_K_M · / 7,3 ГБ», «Может не / хватить» — снимок phoneModels 0.16.4).
-                        let details = Text([item.quant, PhoneMemory.gigabytes(item.size), loaded ? "в памяти" : nil]
-                            .compactMap { $0 }.joined(separator: " · "))
+                        let details = Text([item.quant, PhoneMemory.gigabytes(item.size), speed].compactMap { $0 }.joined(separator: " · "))
                             .lineLimit(1)
-                        let badge = FitBadge(fit: phone.fit(item.size, context: phone.wantedContext(item.file), file: item.file))
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 6) {
                                 details
-                                badge
+                                status(item, loaded: loaded)
                             }
                             VStack(alignment: .leading, spacing: 4) {
                                 details
-                                badge
+                                status(item, loaded: loaded)
                             }
                         }
                         .font(.system(size: 13))
@@ -157,28 +169,17 @@ struct PhoneModelsSheet: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Theme.ink)
             }
-            Button {
-                Haptics.tap()
-                configuring = item
-            } label: {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Theme.muted)
-                    .frame(width: 40, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PressScaleStyle())
-            .accessibilityLabel("Настройки: \(item.name)")
-            .accessibilityIdentifier("phone.settings")
+            PhonePowerButton(item: item)
             Menu {
                 Button("Выбрать для сессии", systemImage: "bubble.left") { onChoose(item.chatID) }
                 Button("Настройки модели", systemImage: "slider.horizontal.3") { configuring = item }
+                Button("Проверить на этом iPhone", systemImage: "gauge.with.dots.needle.67percent") {
+                    path.append(.memory)
+                    Task { await phone.check(item.file) }
+                }
+                .disabled(phone.generating || phone.checking != nil)
                 if phone.visionFile(for: item.file) == nil, item.repo != nil {
                     Button("Добавить зрение", systemImage: "eye") { Task { await phone.addVision(for: item) } }
-                }
-                if loaded {
-                    Button("Выгрузить из памяти", systemImage: "memorychip") { Task { await phone.unload() } }
-                        .disabled(phone.generating)
                 }
                 Button("Удалить", systemImage: "trash", role: .destructive) { removing = item }
                     .disabled(loaded && phone.generating)
@@ -186,10 +187,11 @@ struct PhoneModelsSheet: View {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(Theme.muted)
-                    .frame(width: 40, height: 44)
+                    .frame(width: 36, height: 44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Действия: \(item.name)")
+            .accessibilityIdentifier("phone.actions")
         }
         .padding(.leading, 16)
         .padding(.trailing, 6)
@@ -197,6 +199,54 @@ struct PhoneModelsSheet: View {
         .frame(minHeight: 56)
         // Заголовок файла нужен для честной оценки памяти под контекст.
         .task { await phone.loadInfo(item.file) }
+    }
+
+    @ViewBuilder private func status(_ item: PhoneModel, loaded: Bool) -> some View {
+        if loaded {
+            HStack(spacing: 5) {
+                Circle().fill(Theme.ready).frame(width: 7, height: 7)
+                Text("В памяти")
+            }
+            .lineLimit(1)
+            .fixedSize()
+        } else {
+            FitBadge(fit: phone.outlook(item).fit)
+        }
+    }
+
+    // MARK: - Память
+
+    @ViewBuilder private var memorySection: some View {
+        let settings = model.phone
+        SectionCaption(text: "Память")
+        SettingsCard {
+            ToggleRow(title: "Загружать заранее", isOn: settings.preloadEnabled) { settings.preloadEnabled = $0 }
+            CardDivider()
+            ChoiceRow(title: "Держать в памяти", choices: PhoneKeep.allCases.map { Choice($0.rawValue, $0.title) },
+                      selected: settings.keep.rawValue) { value in
+                settings.keep = PhoneKeep(rawValue: value) ?? .auto
+            }
+            CardDivider()
+            Button {
+                Haptics.tap()
+                path.append(.memory)
+            } label: {
+                HStack {
+                    Text("Память iPhone")
+                        .foregroundStyle(Theme.ink)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                        .foregroundStyle(Theme.subtle)
+                }
+                .font(.system(size: RowMetrics.text))
+                .padding(.horizontal, RowMetrics.plainLeading)
+                .frame(minHeight: RowMetrics.height)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RowPressStyle())
+            .accessibilityIdentifier("phone.memory.open")
+        }
     }
 
     // MARK: - Загрузки
@@ -247,7 +297,7 @@ struct PhoneModelsSheet: View {
                     if index > 0 { CardDivider() }
                     Button {
                         Haptics.tap()
-                        path.append(repo.id)
+                        path.append(.repo(repo.id))
                     } label: {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -325,6 +375,154 @@ struct PhoneModelsSheet: View {
     }
 }
 
+extension AppModel {
+    /// Своё имя модели телефона, если его задали; иначе имя файла (квантование — отдельно).
+    func phoneTitle(of item: PhoneModel) -> String {
+        ChatConfig.text(ChatConfig.dict(settings.modelProfiles[item.chatID])["alias"]) ?? item.name
+    }
+}
+
+/// Модель, которая сейчас в памяти или загружается: что занято, «Выгрузить» или «Отменить». Отдельный вид: ход загрузки
+/// меняется сто раз и не должен перерисовывать всё окно.
+private struct PhoneLoadedCard: View {
+    @Environment(AppModel.self) private var model
+
+    private var phone: PhoneModels { model.phone }
+
+    var body: some View {
+        let loading = phone.loadingFile != nil
+        let file = phone.loadingFile ?? phone.loadedFile
+        if let file, let item = phone.installed.first(where: { $0.file == file }) {
+            SectionCaption(text: loading ? "Загрузка в память" : "В памяти")
+            SettingsCard {
+                header(item, loading: loading)
+                    .padding(.leading, RowMetrics.plainLeading)
+                    .padding(.trailing, 14)
+                    .padding(.top, 10)
+                bar(item, loading: loading)
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("phone.loaded")
+        }
+    }
+
+    private func header(_ item: PhoneModel, loading: Bool) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.phoneTitle(of: item))
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(loading ? Theme.accent : Theme.ready)
+                        .frame(width: 7, height: 7)
+                    Text(loading ? ContextSheet.percent(phone.loadProgress) : details(item))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.subtle)
+            }
+            Spacer(minLength: 8)
+            Button(loading ? "Отменить" : "Выгрузить") {
+                Haptics.tap()
+                if loading {
+                    phone.cancelLoad()
+                } else {
+                    Task { await phone.unload() }
+                }
+            }
+            .buttonStyle(PillButtonStyle(fill: Theme.fillActive))
+            .disabled(!loading && phone.generating)
+            .accessibilityIdentifier("phone.unload")
+        }
+    }
+
+    private func details(_ item: PhoneModel) -> String {
+        [item.quant, "контекст \(phone.contextSize / 1024)K", phone.loadedCache?.title].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    @ViewBuilder private func bar(_ item: PhoneModel, loading: Bool) -> some View {
+        let limit = phone.limits.metal
+        let used = phone.measures[item.file].map { ($0.answered ?? $0.loaded).metal } ?? phone.outlook(item).need.total
+        let share = loading ? phone.loadProgress : limit > 0 ? min(1, Double(used) / Double(limit)) : 0
+        GeometryReader { proxy in
+            Capsule()
+                .fill(loading ? Theme.accent : Theme.ready)
+                .frame(width: max(6, proxy.size.width * share))
+        }
+        .frame(height: 6)
+        .background(Theme.fillActive, in: Capsule())
+        .padding(.horizontal, RowMetrics.plainLeading)
+        .padding(.top, 10)
+        .padding(.bottom, loading ? 16 : 7)
+        .animation(.linear(duration: 0.15), value: share)
+        if !loading {
+            HStack {
+                Text(PhoneMemory.gigabytes(used))
+                Spacer()
+                if limit > 0 { Text("из \(PhoneMemory.gigabytes(limit))") }
+            }
+            .font(.system(size: 13).monospacedDigit())
+            .foregroundStyle(Theme.subtle)
+            .padding(.horizontal, RowMetrics.plainLeading)
+            .padding(.bottom, 13)
+        }
+    }
+}
+
+/// Кнопка питания: загрузить, отменить загрузку, выгрузить. Другая модель при этом сменяет прежнюю — в памяти всегда одна.
+private struct PhonePowerButton: View {
+    @Environment(AppModel.self) private var model
+    let item: PhoneModel
+
+    private var phone: PhoneModels { model.phone }
+
+    var body: some View {
+        let loading = phone.loadingFile == item.file
+        let loaded = phone.loadedFile == item.file && !loading
+        if phone.checking == item.file {
+            ProgressView().controlSize(.small).tint(Theme.muted)
+                .frame(width: 38, height: 44)
+        } else {
+            Button {
+                toggle(loading: loading, loaded: loaded)
+            } label: {
+                ZStack {
+                    Circle().fill(loaded ? Theme.ready.opacity(0.2) : Theme.fill)
+                    if loading {
+                        ContextRing(share: phone.loadProgress, tint: Theme.accent)
+                            .frame(width: 22, height: 22)
+                    } else {
+                        Image(systemName: "power")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(loaded ? Theme.ready : Theme.ink)
+                    }
+                }
+                .frame(width: 38, height: 38)
+                .frame(height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+            .disabled(!loading && (phone.generating || phone.checking != nil))
+            .accessibilityLabel((loading ? "Отменить загрузку: " : loaded ? "Выгрузить: " : "Загрузить: ") + item.name)
+            .accessibilityIdentifier("phone.power")
+        }
+    }
+
+    private func toggle(loading: Bool, loaded: Bool) {
+        Haptics.tap()
+        if loading {
+            phone.cancelLoad()
+        } else if loaded {
+            Task { await phone.unload() }
+        } else {
+            Task { await model.loadPhone(item.file) }
+        }
+    }
+}
+
 /// Строка загрузки: ход, отмена или повтор.
 private struct DownloadRow: View {
     @Environment(AppModel.self) private var model
@@ -369,6 +567,9 @@ private struct DownloadRow: View {
                         .foregroundStyle(Theme.subtle)
                         .accessibilityIdentifier("phone.download.speed")
                 }
+            case .checking:
+                ProgressView().progressViewStyle(.linear).tint(Theme.buttonPrimary)
+                Text("Проверяю файл…").font(.system(size: 13)).foregroundStyle(Theme.subtle)
             case .failed(let message):
                 Text(message)
                     .font(.system(size: 14))
@@ -490,7 +691,8 @@ struct PhoneRepoView: View {
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(Theme.ink)
                 HStack(spacing: 6) {
-                    Text(PhoneMemory.gigabytes(file.size))
+                    Text(PhoneMemory.gigabytes(file.size) + (file.parts.count > 1 ? " · частей: \(file.parts.count)" : ""))
+                        .lineLimit(1)
                     FitBadge(fit: phone.fit(file.size))
                 }
                 .font(.system(size: 13))
@@ -509,7 +711,7 @@ struct PhoneRepoView: View {
                     .font(.system(size: 14))
                     .foregroundStyle(Theme.muted)
             } else if let download {
-                if case .failed = download.state {
+                if download.isFailed {
                     downloadButton(file, title: "Повторить")
                 } else {
                     Text("\(Int(download.progress * 100))%")

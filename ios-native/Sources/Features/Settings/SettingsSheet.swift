@@ -55,6 +55,8 @@ struct SettingsSheet: View {
                 Task { await model.logout() }
             }
             Button("Отмена", role: .cancel) {}
+        } message: {
+            if model.store.unsent > 0 { Text("Не всё ушло на ПК (\(model.store.unsent)). Неотправленное удалится.") }
         }
         .task {
             // Снимки: раздел открывается, когда окно уже на экране.

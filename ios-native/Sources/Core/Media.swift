@@ -158,6 +158,8 @@ struct DraftAttachment: Identifiable, Equatable {
     /// Как ждёт сервер: `data:<тип>;base64,<данные>`.
     let dataURL: String
     let kind: FeedAttachment.Kind
+    /// Сколько контекста займёт текст файла (у моделей телефона).
+    var tokens: Int?
     /// Ключ миниатюры в `ImageStore` (только у картинок).
     var storeKey: String { "draft:\(id.uuidString)" }
 
@@ -189,6 +191,11 @@ enum ImageStore {
 
     static func image(_ key: String) -> UIImage? {
         images.object(forKey: key as NSString)
+    }
+
+    /// Не хватает памяти: раскодированные картинки снова соберутся из байтов.
+    static func dropImages() {
+        images.removeAllObjects()
     }
 
     static func put(_ image: UIImage, key: String) {
@@ -291,6 +298,13 @@ enum AttachmentPrep {
         return item
     }
 
+    /// Файл для модели телефона уходит текстом.
+    static func phoneFile(_ data: Data, name: String) throws -> DraftAttachment {
+        let text = try PhoneFiles.text(data, name: name)
+        return DraftAttachment(name: name, dataURL: "data:text/markdown;base64," + Data(text.utf8).base64EncodedString(),
+                               kind: .markdown, tokens: PhoneContext.tokens(text))
+    }
+
     /// Файл из «Файлов»: Markdown, PDF или картинка.
     static func file(at url: URL, model: String) throws -> DraftAttachment {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -299,6 +313,9 @@ enum AttachmentPrep {
         let kind = url.pathExtension.lowercased()
         guard let data = try? Data(contentsOf: url) else {
             throw AttachmentError(message: "Не удалось прочитать файл.")
+        }
+        if PhoneModelID.isPhone(model), !["png", "jpg", "jpeg", "webp", "heic", "heif"].contains(kind) {
+            return try phoneFile(data, name: name)
         }
         switch kind {
         case "md", "markdown":

@@ -14,10 +14,11 @@ enum PhoneModelID {
 
 /// Скачанная или добавленная модель. Список хранится рядом с файлами (`models.json`).
 struct PhoneModel: Codable, Identifiable, Equatable {
-    /// Имя файла в папке моделей — оно же часть id в чатах.
+    /// Имя файла в папке моделей — оно же часть id в чатах. У модели из нескольких файлов — имя первого.
     var file: String
     /// Откуда скачана (`автор/репозиторий` на Hugging Face); `nil` — добавлена из «Файлов».
     var repo: String?
+    /// Размер всех файлов модели.
     var size: Int64
     var added: Double
 
@@ -50,39 +51,71 @@ struct HFRepo: Identifiable, Equatable {
     var name: String { id.split(separator: "/").dropFirst().joined(separator: "/") }
 }
 
-/// Файл GGUF в репозитории.
+/// Файл GGUF в репозитории. Модель из нескольких частей — одна строка: размер общий, качаются все части.
 struct HFFile: Identifiable, Equatable {
-    /// Путь внутри репозитория (бывает в подпапке, например `Q4_K_M/model.gguf`).
-    let path: String
-    let size: Int64
+    /// Один файл на Hugging Face.
+    struct Part: Codable, Equatable {
+        let path: String
+        let size: Int64
+        /// SHA-256 содержимого (`lfs.oid`): по нему проверяется скачанное.
+        var sha: String?
 
+        var file: String { (path as NSString).lastPathComponent }
+    }
+
+    let parts: [Part]
+
+    init(path: String, size: Int64, sha: String? = nil) {
+        parts = [Part(path: path, size: size, sha: sha)]
+    }
+
+    init(parts: [Part]) {
+        self.parts = parts
+    }
+
+    /// Путь внутри репозитория (бывает в подпапке, например `Q4_K_M/model.gguf`); у частей — путь первой.
+    var path: String { parts.first?.path ?? "" }
+    var size: Int64 { parts.reduce(0) { $0 + $1.size } }
     var id: String { path }
     var file: String { (path as NSString).lastPathComponent }
     var quant: String? { PhoneModelNames.quant(file) }
 
-    /// Из дерева репозитория — только цельные GGUF модели: без проекторов картинок (`mmproj`)
-    /// и без частей многофайловых моделей (`-00001-of-00003`), их llama.cpp так не загрузит.
+    /// Из дерева репозитория — только модели: без проекторов картинок (`mmproj`) и отдельных голов MTP.
+    /// Части многофайловой модели собираются в одну строку; неполный набор не предлагается.
     static func list(_ tree: [[String: Any]]) -> [HFFile] {
-        tree.compactMap { item -> HFFile? in
-            guard (item["type"] as? String) == "file", let path = item["path"] as? String,
-                  isUsable(path) else { return nil }
-            let lfs = item["lfs"] as? [String: Any]
-            let size = (lfs?["size"] as? NSNumber)?.int64Value ?? (item["size"] as? NSNumber)?.int64Value ?? 0
-            return HFFile(path: path, size: size)
+        var whole: [HFFile] = []
+        var split: [String: [Int: Part]] = [:]
+        for part in parts(tree) where isUsable(part.path) {
+            guard let number = PhoneSplit.parse(part.file), number.count > 1 else {
+                whole.append(HFFile(parts: [part]))
+                continue
+            }
+            let folder = (part.path as NSString).deletingLastPathComponent
+            split["\(folder)/\(number.base)/\(number.count)", default: [:]][number.index] = part
         }
-        .sorted { $0.size < $1.size }
+        for (key, items) in split {
+            guard let count = Int(key.split(separator: "/").last ?? ""), items.count == count else { continue }
+            whole.append(HFFile(parts: items.sorted { $0.key < $1.key }.map(\.value)))
+        }
+        return whole.sorted { $0.size < $1.size }
     }
 
     /// Проекторы картинок (`mmproj`): с ними модель видит изображения (библиотека mtmd llama.cpp).
     static func projectors(_ tree: [[String: Any]]) -> [HFFile] {
-        tree.compactMap { item -> HFFile? in
+        parts(tree).filter { part in
+            let name = part.file.lowercased()
+            return name.hasSuffix(".gguf") && name.contains("mmproj") && PhoneSplit.parse(name) == nil
+        }
+        .map { HFFile(parts: [$0]) }
+    }
+
+    private static func parts(_ tree: [[String: Any]]) -> [Part] {
+        tree.compactMap { item -> Part? in
             guard (item["type"] as? String) == "file", let path = item["path"] as? String else { return nil }
-            let name = (path as NSString).lastPathComponent.lowercased()
-            guard name.hasSuffix(".gguf"), name.contains("mmproj"),
-                  name.range(of: #"-\d{5}-of-\d{5}\.gguf$"#, options: .regularExpression) == nil else { return nil }
             let lfs = item["lfs"] as? [String: Any]
             let size = (lfs?["size"] as? NSNumber)?.int64Value ?? (item["size"] as? NSNumber)?.int64Value ?? 0
-            return HFFile(path: path, size: size)
+            let sha = (lfs?["oid"] as? String).flatMap { $0.count == 64 ? $0.lowercased() : nil }
+            return Part(path: path, size: size, sha: sha)
         }
     }
 
@@ -99,7 +132,6 @@ struct HFFile: Identifiable, Equatable {
         let name = (path as NSString).lastPathComponent.lowercased()
         guard name.hasSuffix(".gguf") else { return false }
         if name.contains("mmproj") { return false }
-        if name.range(of: #"-\d{5}-of-\d{5}\.gguf$"#, options: .regularExpression) != nil { return false }
         // Отдельные «головы» MTP (`MTP/mtp-gemma-4-…gguf`, ~77 МБ) — не модель: сами по себе не отвечают
         // (снимок пользователя 16.11.2026: их предлагали скачать как Q4_0). Модели со встроенным MTP
         // (`…-MTP-Q4_K_M.gguf`) остаются.
@@ -117,16 +149,23 @@ enum PhoneModelNames {
     private static let quantRegex = try? NSRegularExpression(pattern: quantPattern)
 
     /// Квантование из имени файла: `Q4_K_M`, `IQ3_XXS`, `Q8_0`, `F16`.
-    static func quant(_ file: String) -> String? {
+    static func quant(_ raw: String) -> String? {
         guard let regex = quantRegex else { return nil }
+        let file = whole(raw)
         let range = NSRange(file.startIndex..., in: file)
         guard let match = regex.matches(in: file, range: range).last,
               let found = Range(match.range(at: 1), in: file) else { return nil }
         return file[found].uppercased()
     }
 
+    /// Имя модели без номера части: `модель-00001-of-00002.gguf` → `модель.gguf`.
+    private static func whole(_ file: String) -> String {
+        PhoneSplit.parse(file).map { $0.base + ".gguf" } ?? file
+    }
+
     /// Имя для списка: без `.gguf` и квантования, с пробелами вместо дефисов.
-    static func title(_ file: String) -> String {
+    static func title(_ raw: String) -> String {
+        let file = whole(raw)
         var name = file
         if name.lowercased().hasSuffix(".gguf") { name = String(name.dropLast(5)) }
         if let quant = quant(file), let range = name.range(of: quant, options: [.caseInsensitive, .backwards]) {
@@ -148,27 +187,76 @@ enum PhoneModelNames {
     }
 }
 
+/// Хватит ли телефону памяти на модель. Пределов два, и считаются они отдельно: предел приложения (за него iOS
+/// закрывает приложение) и предел видеочипа. Веса модели отображаются из файла: в предел видеочипа они входят
+/// всегда, в предел приложения — только если так показал замер на этом телефоне.
 enum PhoneMemory {
-    /// Сколько памяти нужно модели: веса целиком, кэш контекста и буферы Metal.
-    /// `kv` — точный размер кэша из заголовка GGUF (`GGUFInfo.kvBytes`); без него — грубая оценка
-    /// для сжатого кэша q8_0 (у f16 было 160 000 байт на токен).
-    static func needed(fileSize: Int64, context: Int = 4096, kv: Int64? = nil) -> Int64 {
-        let cache = kv ?? Int64(context) * 85_000
-        return fileSize + cache + 400_000_000
+    /// Сколько нужно модели с таким контекстом.
+    struct Need: Equatable {
+        /// Веса, которые держит видеочип (без таблицы, которую движок читает с диска).
+        var weights: Int64
+        /// Кэш контекста.
+        var cache: Int64
+        /// Рабочие буферы движка.
+        var buffers: Int64 = PhoneMemory.buffers
+        /// Файл зрения: занимает память, пока модель смотрит на картинку.
+        var vision: Int64 = 0
+
+        var total: Int64 { weights + cache + buffers + vision }
+
+        /// Сколько войдёт в предел приложения.
+        func app(_ weightsCounted: Bool) -> Int64 { cache + buffers + vision + (weightsCounted ? weights : 0) }
+    }
+
+    /// Что есть у телефона. Ноль — предел неизвестен.
+    struct Limits: Equatable {
+        /// Сколько приложению можно занять ещё — без модели в памяти.
+        var app: Int64
+        var metal: Int64
+        /// Веса модели идут в предел приложения.
+        var weightsCounted = false
     }
 
     enum Fit: Equatable {
         case fits, tight, tooBig
     }
 
-    /// `available` — сколько ещё может занять приложение (`os_proc_available_memory`),
-    /// плюс то, что уже занимает загруженная модель.
-    static func fit(fileSize: Int64, available: Int64, context: Int = 4096, kv: Int64? = nil) -> Fit {
-        guard available > 0 else { return .tight }
-        let need = needed(fileSize: fileSize, context: context, kv: kv)
-        if need <= available * 85 / 100 { return .fits }
-        if need <= available { return .tight }
-        return .tooBig
+    static let buffers: Int64 = 220_000_000
+    /// Сколько должно остаться приложению, чтобы iOS его не закрыла.
+    static let spare: Int64 = 700_000_000
+    private static let least: Int64 = 250_000_000
+
+    static func fit(_ need: Need, _ limits: Limits) -> Fit {
+        let app = need.app(limits.weightsCounted)
+        guard limits.app > 0 || limits.metal > 0 else { return .tight }
+        if limits.metal > 0, need.total > limits.metal { return .tooBig }
+        if limits.app > 0, app > limits.app - least { return .tooBig }
+        if limits.metal > 0, need.total > limits.metal * 85 / 100 { return .tight }
+        if limits.app > 0, app > limits.app - spare { return .tight }
+        return .fits
+    }
+
+    /// Грубая оценка кэша, пока заголовок файла не прочитан.
+    static func roughCache(_ context: Int, _ cache: PhoneCacheTypes) -> Int64 {
+        Int64(context) * 80_000 * (cache.keys.sixteenths + cache.values.sixteenths) / 32
+    }
+
+    /// Контекст «Авто» и сжатие кэша к нему: наибольший контекст, с которым модель помещается с запасом; кэш сжимается
+    /// сильнее, только если выбранный контекст иначе не помещается. Не помещается ничего — наименьший контекст
+    /// с самым сильным сжатием.
+    static func plan(contexts: [Int], order: [PhoneCacheTypes], limits: Limits,
+                     need: (Int, PhoneCacheTypes) -> Need) -> (context: Int, cache: PhoneCacheTypes) {
+        let sorted = contexts.sorted()
+        let first = order.first ?? .q8
+        guard let smallest = sorted.first else { return (4096, first) }
+        // «Авто»: размер растёт, пока хватает обычного сжатия.
+        if sorted.count > 1 {
+            if let best = sorted.last(where: { fit(need($0, first), limits) == .fits }) { return (best, first) }
+        }
+        for wanted in [Fit.fits, .tight] {
+            if let cache = order.first(where: { fit(need(smallest, $0), limits) == wanted }) { return (smallest, cache) }
+        }
+        return (smallest, order.last ?? first)
     }
 
     static func gigabytes(_ bytes: Int64) -> String {
@@ -176,6 +264,55 @@ enum PhoneMemory {
         if value >= 10 { return String(format: "%.0f ГБ", value) }
         if value >= 1 { return String(format: "%.1f ГБ", value).replacingOccurrences(of: ".", with: ",") }
         return String(format: "%.0f МБ", value * 1000)
+    }
+}
+
+/// «Держать в памяти»: когда выгружать модель, которой не пользуются.
+enum PhoneKeep: String, CaseIterable {
+    case auto, five, thirty, open
+
+    static let key = "phone_keep"
+    static let preloadKey = "phone_preload"
+
+    var title: String {
+        switch self {
+        case .auto: return "Авто"
+        case .five: return "5 минут"
+        case .thirty: return "30 минут"
+        case .open: return "Пока открыто приложение"
+        }
+    }
+
+    /// Через сколько секунд без вопросов выгрузить; `nil` — не выгружать. `phoneModel` — сейчас выбрана модель телефона.
+    func seconds(phoneModel: Bool) -> Double? {
+        switch self {
+        case .auto: return phoneModel ? 600 : 120
+        case .five: return 300
+        case .thirty: return 1800
+        case .open: return nil
+        }
+    }
+}
+
+/// Замеры памяти одной модели: до загрузки, после неё и после первого ответа.
+struct PhoneMeasure: Codable, Equatable {
+    var date: Double
+    var context: Int
+    var cache: String
+    var before: PhoneMemorySample
+    var loaded: PhoneMemorySample
+    var answered: PhoneMemorySample?
+
+    /// Сколько модель заняла в пределе приложения.
+    var app: Int64 { max(0, before.available - (answered ?? loaded).available) }
+
+    /// Идут ли веса в предел приложения: занято заметно больше кэша и буферов. `nil` — по замеру не понять.
+    func weightsCounted(need: PhoneMemory.Need) -> Bool? {
+        guard before.available > 0, answered != nil, need.weights > 500_000_000 else { return nil }
+        let extra = app - need.cache - need.buffers
+        if extra > need.weights / 2 { return true }
+        if extra < need.weights / 4 { return false }
+        return nil
     }
 }
 
@@ -280,38 +417,10 @@ enum ThinkSplitter {
     }
 }
 
-/// Параметры выборки токенов — из тех же «Параметров чата», что и у моделей на ПК.
-struct PhoneSampling: Equatable {
-    var temperature: Float = 0.7
-    var topP: Float = 0.9
-    var topK: Int32 = 40
-    var minP: Float = 0.05
-    var repeatPenalty: Float = 1.1
-    var presencePenalty: Float = 0
-    var frequencyPenalty: Float = 0
-    /// Сколько последних токенов видят штрафы за повторы; 0 — штрафов нет.
-    var repeatLastN: Int32 = 64
-    var typicalP: Float = 1
-    var topNSigma: Float = 0
-    var xtcProbability: Float = 0
-    var xtcThreshold: Float = 0.1
-    var dryMultiplier: Float = 0
-    var dryBase: Float = 1.75
-    var dryAllowedLength: Int32 = 2
-    var dryPenaltyLastN: Int32 = 512
-    /// `-1` — каждый раз новое зерно.
-    var seed: Int64 = -1
-    /// `-1` — до конца контекста.
-    var maxTokens: Int = -1
-    var stop: [String] = []
-    /// Рассуждать перед ответом (если модель умеет).
-    var thinking = false
-    /// Ускорять ответ головой MTP, если она есть в файле модели.
-    var mtp = true
-
-    init() {}
-
+/// Параметры выборки из настроек модели (сама структура — в `PhoneEngineTypes.swift`).
+extension PhoneSampling {
     init(config: [String: Any]) {
+        self.init()
         func number(_ key: String) -> Double? { ChatParameters.number(config[key]) }
         if let value = number("temperature") { temperature = Float(value) }
         if let value = number("top_p") { topP = Float(value) }
@@ -334,88 +443,10 @@ struct PhoneSampling: Equatable {
         stop = ((config["stop"] as? [Any]) ?? []).compactMap { $0 as? String }.filter { !$0.isEmpty }
         thinking = (config["thinking"] as? Bool) ?? false
         mtp = (config["mtp"] as? Bool) ?? true
-    }
-}
-
-/// Промпт для моделей, чей шаблон llama.cpp без Jinja не знает.
-/// Gemma 4: `<|turn>роль\n…<turn|>\n`, ответ модели — роль `model` (сверено с шаблоном из её GGUF).
-enum PhoneChatFormat {
-    static func render(template: String?, messages: [(role: String, content: String)], thinking: Bool = false) -> String? {
-        guard let template, template.contains("<|turn>") else { return nil }
-        var rest = messages[...]
-        var out = ""
-        var system: String?
-        if let first = rest.first, first.role == "system" {
-            system = first.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            rest = rest.dropFirst()
-        }
-        // Рассуждения включает метка в самом начале системной реплики (как enable_thinking в шаблоне).
-        if system != nil || thinking {
-            out += "<|turn>system\n" + (thinking ? "<|think|>" : "") + (system ?? "") + "<turn|>\n"
-        }
-        for message in rest {
-            let role = message.role == "assistant" ? "model" : message.role
-            out += "<|turn>\(role)\n\(message.content.trimmingCharacters(in: .whitespacesAndNewlines))<turn|>\n"
-        }
-        return out + "<|turn>model\n"
+        if let value = number(Self.reasoningKey), value > 0 { reasoningLimit = Int(value) }
     }
 
-    /// Служебные токены размышлений Gemma 4 → теги, которые понимает `ThinkSplitter`.
-    static let thinkTags = ["<|channel>": "<think>", "<channel|>": "</think>"]
-
-    /// Окончание промпта, выключающее рассуждения у моделей вроде Qwen3 (как enable_thinking=false).
-    static let thinkingOff = "<think>\n\n</think>\n\n"
-
-    /// Метки границ реплик у распространённых шаблонов: если модель их пишет, ответ закончен.
-    static let turnMarkers = ["<|im_end|>", "<|im_start|>", "<end_of_turn>", "<start_of_turn>",
-                              "<turn|>", "<|turn>", "<|eot_id|>", "<|start_header_id|>",
-                              "<|end|>", "<|endoftext|>", "</s>"]
-
-    /// Старый ответ без хвоста, где модель продолжала писать за собеседника (до 0.8.1).
-    static func clean(_ text: String) -> String {
-        guard let cut = turnMarkers.compactMap({ text.range(of: $0)?.lowerBound }).min() else { return text }
-        return String(text[..<cut])
-    }
-}
-
-/// Ищет стоп-строки в потоке кусков: придерживает хвост, который может оказаться началом
-/// стоп-строки, чтобы её части не успели попасть на экран.
-struct StopScanner {
-    let stops: [String]
-    private var held = ""
-    private(set) var stopped = false
-
-    init(stops: [String]) {
-        self.stops = stops.filter { !$0.isEmpty }
-    }
-
-    /// Возвращает текст, который уже можно показать.
-    mutating func feed(_ text: String) -> String {
-        guard !stopped else { return "" }
-        held += text
-        if let cut = stops.compactMap({ held.range(of: $0)?.lowerBound }).min() {
-            stopped = true
-            let out = String(held[..<cut])
-            held = ""
-            return out
-        }
-        // Самый длинный хвост, совпадающий с началом какой-нибудь стоп-строки, придерживаем.
-        var keep = 0
-        for stop in stops {
-            var length = min(stop.count - 1, held.count)
-            while length > keep {
-                if stop.hasPrefix(held.suffix(length)) { keep = length; break }
-                length -= 1
-            }
-        }
-        let out = String(held.dropLast(keep))
-        held = String(held.suffix(keep))
-        return out
-    }
-
-    /// Остаток в конце ответа.
-    mutating func flush() -> String {
-        defer { held = "" }
-        return stopped ? "" : held
-    }
+    /// «Предел рассуждений» в параметрах модели. Нет значения — без предела.
+    static let reasoningKey = "phone_reasoning"
+    static let reasoningChoices = [256, 512, 1024, 2048, 4096]
 }

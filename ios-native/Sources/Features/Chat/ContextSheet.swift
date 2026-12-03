@@ -1,0 +1,291 @@
+import SwiftUI
+
+/// Кружок занятости контекста: до 85% — синий, дальше — красный. Со своим цветом (`tint`) — ход загрузки;
+/// `spinning` — идёт сжатие.
+struct ContextRing: View {
+    let share: Double
+    var lineWidth: CGFloat = 3
+    var tint: Color?
+    var spinning = false
+    @State private var turn = false
+
+    private var arc: Double { spinning ? 0.3 : min(1, max(0.02, share)) }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(Theme.ink.opacity(0.16), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: arc)
+                .stroke(tint ?? Self.color(share), style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                .rotationEffect(.degrees(turn ? 270 : -90))
+                .animation(spinning ? .linear(duration: 1).repeatForever(autoreverses: false) : .easeOut(duration: 0.3), value: turn)
+        }
+        .padding(lineWidth / 2)
+        .animation(.easeOut(duration: 0.3), value: arc)
+        .onChange(of: spinning, initial: true) { _, on in turn = on }
+    }
+
+    static func color(_ share: Double) -> Color { share >= 0.85 ? Theme.danger : Theme.accent }
+}
+
+/// Окно «Контекст» по нажатию на кружок: сколько занято, чем и сколько осталось; сжатие старой переписки.
+struct ContextSheet: View {
+    @Environment(AppModel.self) private var model
+    @State private var info: CompactInfo?
+    @State private var busy = false
+    @State private var problem: String?
+    @State private var showsSummary = false
+
+    var body: some View {
+        let usage = model.activeContext
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let usage { usageSection(usage) }
+                    if let info { compactSection(info) }
+                }
+                .padding(.horizontal, RowMetrics.cardInset)
+                .padding(.bottom, 24)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .background(Theme.sheet)
+            .safeAreaInset(edge: .top, spacing: 0) { SheetHeader(title: "Контекст") }
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showsSummary) {
+                SummaryPage(text: info?.text ?? "", busy: busy) { act { try await model.clearSummary($0) } }
+            }
+        }
+        .accessibilityIdentifier("context.details")
+        .presentationDetents([.height(height(usage)), .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.sheet)
+        .presentationCornerRadius(28)
+        .task(id: model.summaryRevision) { info = await model.compactInfo() ?? info }
+    }
+
+    private func height(_ usage: ContextUsage?) -> CGFloat {
+        let rows = usage?.instruction == nil ? 1 : usage?.summary == nil ? 3 : 4
+        return 150 + CGFloat(rows) * RowMetrics.height + (info == nil ? 0 : 66 + RowMetrics.height * 3)
+    }
+
+    // MARK: - Занято
+
+    @ViewBuilder private func usageSection(_ usage: ContextUsage) -> some View {
+        let approx = usage.estimated ? "≈ " : ""
+        HStack(alignment: .firstTextBaseline) {
+            Text(approx + Self.format(usage.used))
+                .font(.system(size: 28, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Theme.ink)
+            Spacer(minLength: 12)
+            Text(summary(usage))
+                .font(.system(size: RowMetrics.text).monospacedDigit())
+                .foregroundStyle(Theme.muted)
+        }
+        .padding(.horizontal, 4)
+        if let share = usage.fraction {
+            bar(usage, share)
+                .padding(.horizontal, 4)
+        }
+        SettingsCard {
+            if let instruction = usage.instruction {
+                row("Инструкция", approx + Self.format(instruction), color: Theme.muted)
+                CardDivider()
+                if let head = usage.summary {
+                    row("Выжимка", approx + Self.format(head), color: Theme.ready)
+                    CardDivider()
+                }
+                row("Переписка", approx + Self.format(max(0, usage.used - instruction - (usage.summary ?? 0))),
+                    color: ContextRing.color(usage.fraction ?? 0))
+                CardDivider()
+            }
+            row("Свободно", usage.capacity.map { approx + Self.format(max(0, $0 - usage.used)) } ?? "—", color: nil)
+        }
+    }
+
+    private func summary(_ usage: ContextUsage) -> String {
+        guard let capacity = usage.capacity, let share = usage.fraction else { return "предел неизвестен" }
+        return "из \(Self.format(capacity)) · \(Self.percent(share))"
+    }
+
+    private func bar(_ usage: ContextUsage, _ share: Double) -> some View {
+        GeometryReader { proxy in
+            let whole = proxy.size.width
+            let instruction = part(usage.instruction, of: usage)
+            let head = part(usage.summary, of: usage)
+            HStack(spacing: 0) {
+                Theme.muted.frame(width: whole * instruction)
+                Theme.ready.frame(width: whole * head)
+                ContextRing.color(share).frame(width: whole * max(0, share - instruction - head))
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(height: 10)
+        .background(Theme.fillActive)
+        .clipShape(Capsule())
+    }
+
+    private func part(_ tokens: Int?, of usage: ContextUsage) -> Double {
+        guard let tokens, let capacity = usage.capacity, capacity > 0 else { return 0 }
+        return min(1, Double(tokens) / Double(capacity))
+    }
+
+    private func row(_ title: String, _ value: String, color: Color?) -> some View {
+        HStack(spacing: 10) {
+            if let color {
+                Circle().fill(color).frame(width: 9, height: 9)
+            }
+            Text(title)
+                .foregroundStyle(Theme.ink)
+            Spacer(minLength: 8)
+            Text(value)
+                .monospacedDigit()
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+        }
+        .font(.system(size: RowMetrics.text))
+        .padding(.horizontal, RowMetrics.plainLeading)
+        .frame(minHeight: RowMetrics.height)
+    }
+
+    // MARK: - Сжатие
+
+    @ViewBuilder private func compactSection(_ info: CompactInfo) -> some View {
+        let progress = model.activeChatID.flatMap { model.compacting[$0] }
+        SettingsCard {
+            ToggleRow(title: "Сжимать старую переписку", isOn: info.auto) { on in
+                act { try await model.setAutoCompact(on, info: $0) }
+            }
+            CardDivider()
+            Button {
+                Haptics.tap()
+                showsSummary = true
+            } label: {
+                HStack(spacing: 8) {
+                    Text("Сжато")
+                        .foregroundStyle(Theme.ink)
+                    Spacer(minLength: 8)
+                    Text(info.covered > 0 ? "\(info.covered) из \(info.total)" : "Нет")
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.muted)
+                    if info.covered > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                            .foregroundStyle(Theme.subtle)
+                    }
+                }
+                .font(.system(size: RowMetrics.text))
+                .padding(.horizontal, RowMetrics.plainLeading)
+                .frame(minHeight: RowMetrics.height)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RowPressStyle())
+            .disabled(info.covered == 0)
+            .accessibilityIdentifier("context.summary")
+            CardDivider()
+            Button {
+                Haptics.tap()
+                act { _ in try await model.compactNow() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(progress == nil ? "Сжать сейчас" : progressTitle(progress))
+                        .foregroundStyle(Theme.ink)
+                    Spacer(minLength: 8)
+                    if busy || progress != nil {
+                        ProgressView().controlSize(.small).tint(Theme.muted)
+                    }
+                }
+                .font(.system(size: RowMetrics.text))
+                .padding(.horizontal, RowMetrics.plainLeading)
+                .frame(minHeight: RowMetrics.height)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RowPressStyle())
+            .disabled(busy || progress != nil || info.busy || model.activeLive != nil)
+            .accessibilityIdentifier("context.compact")
+        }
+        if let problem {
+            SettingsNote(text: problem, symbol: "exclamationmark.triangle")
+        }
+    }
+
+    private func progressTitle(_ progress: CompactProgress?) -> String {
+        guard let progress, progress.total > 1 else { return "Сжимаю…" }
+        return "Сжимаю: \(progress.done + 1) из \(progress.total)"
+    }
+
+    /// Действие со сжатием: новое состояние — в окно, ошибка — строкой под карточкой.
+    private func act(_ work: @escaping (CompactInfo) async throws -> CompactInfo) {
+        guard !busy, let info else { return }
+        busy = true
+        problem = nil
+        Task {
+            do {
+                self.info = try await work(info)
+                await model.measureContext()
+            } catch is PhoneLoadCancelled {
+            } catch {
+                problem = (error as? PhoneEngineError)?.message ?? (error as? APIError)?.message ?? error.localizedDescription
+                self.info = await model.compactInfo() ?? info
+                Haptics.error()
+            }
+            busy = false
+        }
+    }
+
+    // MARK: - Числа
+
+    static func percent(_ share: Double) -> String { "\(Int((share * 100).rounded()))%" }
+
+    private static let formatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.groupingSeparator = "\u{00A0}"
+        return formatter
+    }()
+
+    static func format(_ value: Int) -> String {
+        formatter.string(from: NSNumber(value: value)) ?? String(value)
+    }
+}
+
+/// Текст выжимки и «Убрать выжимку».
+private struct SummaryPage: View {
+    @Environment(\.dismiss) private var dismiss
+    let text: String
+    let busy: Bool
+    let onClear: () -> Void
+    @State private var confirm = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(text)
+                    .font(.system(size: 16))
+                    .lineSpacing(3)
+                    .foregroundStyle(Theme.ink)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: RowMetrics.cardRadius, style: .continuous))
+                Button("Убрать выжимку") { confirm = true }
+                    .buttonStyle(PillButtonStyle(fill: Theme.card))
+                    .disabled(busy)
+                    .confirmationDialog("Убрать выжимку?", isPresented: $confirm, titleVisibility: .visible) {
+                        Button("Убрать", role: .destructive) {
+                            onClear()
+                            dismiss()
+                        }
+                        Button("Отмена", role: .cancel) {}
+                    }
+            }
+            .padding(.horizontal, RowMetrics.cardInset)
+            .padding(.bottom, 24)
+        }
+        .background(Theme.sheet)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            SheetBar(title: "Выжимка", symbol: "chevron.left", label: "Назад", action: { dismiss() })
+        }
+        .toolbar(.hidden, for: .navigationBar)
+    }
+}

@@ -19,6 +19,8 @@ enum PreviewScene: String, CaseIterable {
     case phoneModels, phoneChat
     /// Этап 8.2: настройки модели телефона (из «Моделей на телефоне» и из чата), работа без ПК.
     case phoneSettings, phoneParameters, phoneOffline
+    /// 0.17.8: замеры памяти, загрузка модели в чипе капсулы, окно «Контекст».
+    case phoneMemory, phoneLoading, context
     /// 0.10: меню «+» у поля ввода (вложения, поиск, рассуждения, память, базы знаний);
     /// вопрос в очереди, пока модель отвечает, и линия контекста.
     case tools, queue
@@ -31,6 +33,8 @@ enum PreviewScene: String, CaseIterable {
     case cost
     /// 0.17.6: две длинные сессии (`longFeed`) — замер входа в сессию, прокрутка к началу и подгрузка ранних сообщений.
     case longThread
+    /// 0.17.8: формулы в ответе — в строке, отдельной строкой, в списке и таблице.
+    case math
 
     /// Тема снимка: светлая — у сцен `light…`, у остальных тёмная.
     var appearance: Appearance {
@@ -59,16 +63,30 @@ enum PreviewScene: String, CaseIterable {
     /// Заголовок файла для снимков: Qwen3 умеет выключать рассуждения, Llama — нет.
     static func phoneInfo(_ file: String) -> GGUFInfo {
         file.hasPrefix("Qwen3")
-            ? GGUFInfo(architecture: "qwen3", chatTemplate: "{%- if enable_thinking %}<think>{% endif %}", trainContext: 262_144)
+            ? GGUFInfo(architecture: "qwen3", chatTemplate: "{%- if enable_thinking %}<think>{% endif %}", trainContext: 262_144,
+                       layers: 36, kvHeads: [8], keyLength: 128, valueLength: 128)
             : GGUFInfo(architecture: "llama", chatTemplate: "<|start_header_id|>", trainContext: 8192)
     }
+
+    /// Сжатие переписки для окна «Контекст».
+    static let compactSample = CompactInfo(auto: true, covered: 14, total: 22,
+                                           text: "Пользователь выбирает рюкзак для похода на три дня: до 45 литров, бюджет 12 000 ₽. Решили взять модель с отдельным карманом под воду, красный цвет отклонён.")
+
+    static let phoneBench = PhoneBench(date: 1_700_000_300, loadSeconds: 1.8, readPerSecond: 512, answerPerSecond: 21.4,
+                                       peak: 1_310_000_000, left: 5_240_000_000, metal: 3_420_000_000, context: 16_384, cache: "q8_0")
+
+    static let phoneMeasure = PhoneMeasure(
+        date: 1_700_000_300, context: 16_384, cache: "q8_0",
+        before: PhoneMemorySample(footprint: 160_000_000, available: 6_280_000_000, metal: 40_000_000, metalLimit: 8_590_000_000),
+        loaded: PhoneMemorySample(footprint: 1_190_000_000, available: 5_250_000_000, metal: 3_400_000_000, metalLimit: 8_590_000_000),
+        answered: PhoneMemorySample(footprint: 1_310_000_000, available: 5_130_000_000, metal: 3_420_000_000, metalLimit: 8_590_000_000))
 
     static let phoneInstalled: [PhoneModel] = [
         PhoneModel(file: "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", repo: "unsloth/Qwen3-4B-Instruct-2507-GGUF",
                    size: 2_500_000_000, added: 1_700_000_200),
         PhoneModel(file: "Llama-3.2-3B-Instruct-Q4_K_M.gguf", repo: "bartowski/Llama-3.2-3B-Instruct-GGUF",
                    size: 2_020_000_000, added: 1_700_000_100),
-        PhoneModel(file: "gemma-3-12b-it-Q4_K_M.gguf", repo: nil, size: 7_300_000_000, added: 1_700_000_000),
+        PhoneModel(file: "gemma-3-27b-it-Q3_K_M.gguf", repo: nil, size: 13_400_000_000, added: 1_700_000_000),
     ]
 
     static let phoneRepos: [HFRepo] = [
@@ -390,6 +408,32 @@ enum PreviewScene: String, CaseIterable {
         }
         return FeedMessage.build(from: raw)
     }
+
+    /// Сцена `math`: формулы модели (LaTeX) в тексте, отдельной строкой, в списке и таблице; цена — не формула.
+    static let mathFeed: [FeedMessage] = FeedMessage.build(from: [
+        ChatMessage(id: "m1", role: "user", content: "Что такое тёмная энергия?"),
+        ChatMessage(id: "m2", role: "assistant", content: #"""
+        В модели ($\Lambda$CDM) это **космологическая постоянная** ($\Lambda$). Энергия покоя — $E = mc^2$, плотность — $\rho_{\text{вак}} = \frac{\Lambda c^2}{8\pi G}$. Телескоп стоит $10 млрд, а не $5.
+
+        Уравнение Фридмана:
+
+        $$
+        \left(\frac{\dot a}{a}\right)^2 = \frac{8\pi G}{3}\rho - \frac{kc^2}{a^2} + \frac{\Lambda c^2}{3}
+        $$
+
+        - сумма: $$\sum_{i=1}^{n} x_i^2 \geq 0$$
+        - предел температуры: $T \to 2{,}7\,\text{K}$
+
+        \[ x_{1,2} = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}, \qquad \int_0^\infty e^{-x}\,dx = 1 \]
+
+        $$f(x) = \begin{cases} x^2, & x \ge 0 \\ -x, & x < 0 \end{cases} \qquad A = \begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix}$$
+
+        | Величина | Формула |
+        |---|---|
+        | Модуль | $|x| \le 1$ |
+        | Сила | $F = G\frac{m_1 m_2}{r^2}$ |
+        """#, model: "gemma-3-27b"),
+    ])
 
     static let feed: [FeedMessage] = FeedMessage.build(from: [
         ChatMessage(id: "a", role: "user", content: "Объясни коротко, как устроен WAL в SQLite и когда его включать."),

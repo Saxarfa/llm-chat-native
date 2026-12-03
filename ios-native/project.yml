@@ -10,8 +10,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.17.7"
-    CURRENT_PROJECT_VERSION: "59"
+    MARKETING_VERSION: "0.18.0"
+    CURRENT_PROJECT_VERSION: "60"
     TARGETED_DEVICE_FAMILY: "1"
     CODE_SIGN_STYLE: Manual
     DEVELOPMENT_TEAM: ""
@@ -84,6 +84,30 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: app.llmchat.native.uitests
         GENERATE_INFOPLIST_FILE: "YES"
         TEST_TARGET_NAME: LLMChat
+  # Движок моделей телефона на Mac: настоящий llama.cpp (слой macOS того же релиза) и крошечные модели.
+  LLMChatEngineTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    scheme:
+      testTargets:
+        - LLMChatEngineTests
+    sources:
+      - path: EngineTests
+        excludes:
+          - "*.py"
+      - path: Sources/App/LlamaRunner.swift
+      - path: Sources/App/PhoneMemoryProbe.swift
+      - path: Sources/Core/PhoneEngineTypes.swift
+      - path: Sources/Core/GGUFInfo.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.llmchat.native.enginetests
+        GENERATE_INFOPLIST_FILE: "YES"
+        CODE_SIGN_STYLE: Automatic
+        FRAMEWORK_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Frameworks/macosx"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Frameworks/macosx"
+        OTHER_LDFLAGS: "$(inherited) -framework llama"
   # Проверки логики без интерфейса (разбор ответов сервера) — тоже только в workflow.
   LLMChatTests:
     type: bundle.unit-test

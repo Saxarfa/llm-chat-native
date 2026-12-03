@@ -17,6 +17,8 @@ struct MarkdownBlock: Identifiable, Equatable {
         case list([ListItem])
         case quote(String)
         case table(header: [String], rows: [[String]])
+        /// Отдельная формула (`$$…$$`, `\[…\]`) — её LaTeX.
+        case math(String)
         case rule
     }
 
@@ -67,6 +69,12 @@ enum MarkdownParser {
                     index += 1
                 }
                 kinds.append((kind: .code(language: language, text: body.joined(separator: "\n")), line: start))
+                continue
+            }
+
+            if let math = mathBlock(in: lines, at: index) {
+                kinds.append((kind: .math(math.tex), line: start))
+                index = math.end
                 continue
             }
 
@@ -164,6 +172,46 @@ enum MarkdownParser {
         return nil
     }
 
+    /// Отдельная формула с этой строки и номер строки после неё. Пустая строка обрывает формулу: незакрытый `$$` не
+    /// забирает остаток ответа, а разбор не смотрит дальше пустой строки. У последних строк ответа формула может быть
+    /// ещё не дописана — тогда она тоже формула.
+    private static func mathBlock(in lines: [String], at start: Int) -> (tex: String, end: Int)? {
+        let first = lines[start].trimmingCharacters(in: .whitespaces)
+        let close: String
+        if first.hasPrefix("$$") {
+            close = "$$"
+        } else if first.hasPrefix("\\[") {
+            close = "\\]"
+        } else {
+            return nil
+        }
+        let opening = String(first.dropFirst(2))
+        if let end = opening.range(of: close) {
+            // Формула в одной строке; с текстом после неё — обычный абзац.
+            let tail = opening[end.upperBound...].trimmingCharacters(in: .whitespaces)
+            let tex = opening[..<end.lowerBound].trimmingCharacters(in: .whitespaces)
+            guard !tex.isEmpty, tail.allSatisfy({ ".,;:".contains($0) }) else { return nil }
+            return (tex, start + 1)
+        }
+        var body = [opening]
+        var index = start + 1
+        while index < lines.count {
+            var line = lines[index].trimmingCharacters(in: .whitespaces)
+            // Последняя строка может быть ещё не дописана — пустой она не считается.
+            if line.isEmpty, index < lines.count - 1 { return nil }
+            while let last = line.last, ".,;:".contains(last) { line.removeLast() }
+            if line.hasSuffix(close) {
+                body.append(String(line.dropLast(close.count)))
+                index += 1
+                break
+            }
+            body.append(lines[index])
+            index += 1
+        }
+        let tex = body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (tex, index)
+    }
+
     private static func heading(_ trimmed: String) -> (level: Int, text: String)? {
         let hashes = trimmed.prefix { $0 == "#" }
         guard (1...6).contains(hashes.count) else { return nil }
@@ -191,6 +239,11 @@ enum MarkdownParser {
     private static func tableCells(_ trimmed: String) -> [String] {
         let placeholder = "\u{1}"
         var text = trimmed.replacingOccurrences(of: "\\|", with: placeholder)
+        // Черта внутри формулы (`$|x|$`) столбцы не делит.
+        for span in MathText.spans(in: text).reversed() where text[span.range].contains("|") {
+            let formula = text[span.range].replacingOccurrences(of: "|", with: placeholder)
+            text.replaceSubrange(span.range, with: formula)
+        }
         if text.hasPrefix("|") { text.removeFirst() }
         if text.hasSuffix("|") { text.removeLast() }
         return text.components(separatedBy: "|").map {
@@ -200,6 +253,7 @@ enum MarkdownParser {
 
     private static func startsBlock(_ trimmed: String) -> Bool {
         fenceMarker(trimmed) != nil || heading(trimmed) != nil || trimmed.hasPrefix(">") || isRule(trimmed)
+            || trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\[")
     }
 
     private static func listItem(_ line: String) -> (indent: Int, marker: String, text: String)? {

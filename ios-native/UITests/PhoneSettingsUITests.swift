@@ -39,14 +39,17 @@ final class PhoneSettingsUITests: XCTestCase {
         Double(((field.value as? String) ?? "").replacingOccurrences(of: ",", with: "."))
     }
 
-    /// «Модели на телефоне» → кнопка настроек у модели: рассуждения, контекст, температура
+    /// «Модели на телефоне» → «⋯» → «Настройки модели»: рассуждения, контекст, температура
     /// вводом с клавиатуры и кнопкой «+».
     func testModelSettings() {
         let app = launch("phoneModels")
-        let gear = app.buttons.matching(identifier: "phone.settings").firstMatch
-        XCTAssertTrue(gear.waitForExistence(timeout: 10), "у модели есть видимая кнопка настроек")
+        let actions = app.buttons.matching(identifier: "phone.actions").firstMatch
+        XCTAssertTrue(actions.waitForExistence(timeout: 10), "у модели есть меню действий")
         sleep(1)
-        gear.tap()
+        actions.tap()
+        let settings = app.buttons["Настройки модели"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
         // Страница модели телефона: имя и фото, промпт, рассуждения, контекст, зрение и MTP.
         XCTAssertTrue(app.staticTexts["Настройки модели"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Изменить фото"].firstMatch.exists, "фото модели телефона меняется")
@@ -57,6 +60,7 @@ final class PhoneSettingsUITests: XCTestCase {
         XCTAssertTrue(app.switches.matching(NSPredicate(format: "label CONTAINS %@", "Рассуждения")).firstMatch
             .waitForExistence(timeout: 5), "Qwen3 умеет выключать рассуждения — переключатель есть")
         XCTAssertTrue(app.staticTexts["Контекст"].exists)
+        XCTAssertTrue(app.staticTexts["KV-кэш"].exists, "сжатие кэша контекста")
         XCTAssertTrue(app.staticTexts["Зрение"].exists, "видно, умеет ли модель смотреть на картинки")
         sleep(1)
         snap("ui-s1-model-settings")

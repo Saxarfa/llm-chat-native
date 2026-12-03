@@ -104,9 +104,14 @@ private struct TextParameters: View {
                               isOn: thinkingOn) { value in
                         set("thinking", value)
                     }
+                    if thinkingOn {
+                        CardDivider()
+                        reasoningLimit(config)
+                    }
+                } else if phoneThinking == .always {
+                    reasoningLimit(config)
                 } else {
-                    Text(phoneThinking == .always ? "Эта модель рассуждает всегда — выключить нельзя."
-                         : (phoneThinking == nil ? "Читаю сведения о модели…" : "Эта модель не умеет рассуждать перед ответом."))
+                    Text(phoneThinking == nil ? "Читаю сведения о модели…" : "Эта модель не умеет рассуждать перед ответом.")
                         .font(.system(size: 15))
                         .foregroundStyle(Theme.muted)
                         .padding(16)
@@ -192,6 +197,15 @@ private struct TextParameters: View {
         }
     }
 
+    /// Сколько токенов модель телефона рассуждает, прежде чем перейти к ответу.
+    private func reasoningLimit(_ config: [String: Any]) -> some View {
+        let limit = Int(ChatParameters.number(config[PhoneSampling.reasoningKey]) ?? 0)
+        let choices = [Choice("0", "Без предела")] + PhoneSampling.reasoningChoices.map { Choice(String($0), "\($0) токенов") }
+        return ChoiceRow(title: "Предел рассуждений", choices: choices, selected: String(limit)) { value in
+            set(PhoneSampling.reasoningKey, value == "0" ? nil : Int(value))
+        }
+    }
+
     private func row(_ spec: ParameterSpec, config: [String: Any], saved: [String: Any]) -> some View {
         ParameterRow(spec: spec, value: ChatParameters.number(config[spec.key]) ?? spec.fallback ?? spec.min,
                      changed: saved[spec.key] != nil,
@@ -205,7 +219,7 @@ private struct TextParameters: View {
     }
 }
 
-/// Контекст модели телефона и сколько памяти он займёт.
+/// Контекст модели телефона, сжатие его кэша и сколько памяти всё вместе займёт.
 private struct PhoneContextSection: View {
     @Environment(AppModel.self) private var model
     let modelID: String
@@ -213,25 +227,44 @@ private struct PhoneContextSection: View {
     var body: some View {
         let phone = model.phone
         let file = PhoneModelID.file(of: modelID)
-        let wanted = phone.wantedContext(file)
-        let choices = phone.contextChoices(file)
-        let size = phone.installed.first { $0.file == file }?.size
+        let plan = phone.plan(file)
+        let setting = phone.contextSetting(file)
+        let sizes = phone.contextChoices(file)
+        let kv = phone.kvSetting(file)
+        let auto = Choice("auto", setting == nil ? "Авто · \(Self.tokens(plan.context))" : "Авто")
 
         SectionCaption(text: "Память")
         SettingsCard {
-            ChoiceRow(title: "Контекст", choices: choices.map { Choice(String($0), Self.tokens($0)) },
-                      selected: String(min(wanted, choices.last ?? wanted))) { value in
-                Task { await model.setModelValue(PhoneModels.contextKey, Int(value) ?? PhoneModels.context, model: modelID) }
+            ChoiceRow(title: "Контекст", choices: [auto] + sizes.map { Choice(String($0), Self.tokens($0)) },
+                      selected: setting.map { String(min($0, sizes.last ?? $0)) } ?? "auto") { value in
+                phone.clearSafe(file)
+                Task { await model.setModelValue(PhoneModels.contextKey, Int(value), model: modelID) }
+            }
+            CardDivider()
+            ChoiceRow(title: "KV-кэш", choices: PhoneKV.allCases.map { kind in
+                Choice(kind.rawValue, kind == .auto && kv == .auto ? "Авто · \(plan.cache.title)" : kind.title)
+            }, selected: kv.rawValue) { value in
+                Task { await model.setModelValue(PhoneKV.key, value == PhoneKV.auto.rawValue ? nil : value, model: modelID) }
             }
         }
-        if let size {
-            let need = phone.needed(size, context: wanted, file: file)
-            let fit = phone.fit(size, context: wanted, file: file)
-            SettingsNote(text: fit == .tooBig
-                         ? "Нужно около \(PhoneMemory.gigabytes(need)), свободно \(PhoneMemory.gigabytes(phone.availableMemory)) — памяти может не хватить."
-                         : "Нужно около \(PhoneMemory.gigabytes(need)) из \(PhoneMemory.gigabytes(phone.availableMemory)).",
-                         symbol: fit == .tooBig ? "exclamationmark.triangle" : "memorychip")
+        if plan.reduced {
+            SettingsNote(text: "Контекст уменьшен до \(Self.tokens(plan.context)): в прошлый раз приложение закрылось.",
+                         symbol: "exclamationmark.triangle")
         }
+        if let item = phone.installed.first(where: { $0.file == file }) {
+            let outlook = phone.outlook(item)
+            let pair = Self.pair(outlook.need, phone.limits)
+            SettingsNote(text: "Нужно около \(PhoneMemory.gigabytes(pair.need)) из \(PhoneMemory.gigabytes(pair.limit))"
+                         + (outlook.fit == .tooBig ? " — памяти может не хватить." : "."),
+                         symbol: outlook.fit == .tooBig ? "exclamationmark.triangle" : "memorychip")
+        }
+    }
+
+    /// Пределов два — показывается тот, до которого ближе.
+    private static func pair(_ need: PhoneMemory.Need, _ limits: PhoneMemory.Limits) -> (need: Int64, limit: Int64) {
+        let app = need.app(limits.weightsCounted)
+        let closer = limits.app > 0 && limits.metal > 0 && Double(app) / Double(limits.app) > Double(need.total) / Double(limits.metal)
+        return closer || limits.metal == 0 ? (app, limits.app) : (need.total, limits.metal)
     }
 
     static func tokens(_ count: Int) -> String {
@@ -254,6 +287,13 @@ private struct PhoneAbilitiesSection: View {
 
         SectionCaption(text: "Умения")
         SettingsCard {
+            if PhoneToolFormat.detect(phone.infos[file]?.chatTemplate) != nil {
+                ToggleRow(title: "Инструменты",
+                          isOn: (model.modelConfig(modelID)[PhoneToolbox.key] as? Bool) ?? true) { value in
+                    Task { await model.setModelValue(PhoneToolbox.key, value, model: modelID) }
+                }
+                CardDivider()
+            }
             if hasMTP {
                 ToggleRow(title: "Ускорение MTP",
                           isOn: (model.modelConfig(modelID)["mtp"] as? Bool) ?? true) { value in

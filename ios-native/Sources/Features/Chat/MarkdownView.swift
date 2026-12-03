@@ -18,10 +18,12 @@ enum InlineMarkdown {
         return cache
     }()
 
-    static func render(_ text: String, size: CGFloat = 17) -> AttributedString {
-        let key = "\(size)|\(text)" as NSString
+    /// `design` и `weight` — шрифт вида: у индексов и степеней формул он задаётся явно, меньшего размера.
+    static func render(_ text: String, size: CGFloat = 17, design: Font.Design = .default,
+                       weight: Font.Weight = .regular) -> AttributedString {
+        let key = "\(size)|\(design)|\(weight)|\(text)" as NSString
         if let ready = cache.object(forKey: key) { return ready.value }
-        let result = make(text, size: size)
+        let result = make(text, size: size, design: design, weight: weight)
         cache.setObject(Rendered(result), forKey: key)
         return result
     }
@@ -34,13 +36,15 @@ enum InlineMarkdown {
             for block in message.blocks {
                 switch block.kind {
                 case .heading(let level, let text):
-                    _ = render(text, size: style.heading(level))
+                    _ = render(text, size: style.heading(level), design: style.design, weight: .semibold)
                 case .paragraph(let text), .quote(let text):
-                    _ = render(text, size: style.textSize)
+                    _ = render(text, size: style.textSize, design: style.design)
                 case .list(let items):
-                    for item in items { _ = render(item.text, size: style.textSize) }
+                    for item in items { _ = render(item.text, size: style.textSize, design: style.design) }
                 case .table(let header, let rows):
                     for cell in header + rows.flatMap({ $0 }) { _ = render(TableCell.clean(cell), size: 15) }
+                case .math(let tex):
+                    _ = MathCache.nodes(tex)
                 case .code, .rule:
                     break
                 }
@@ -48,12 +52,24 @@ enum InlineMarkdown {
         }
     }
 
-    private static func make(_ text: String, size: CGFloat) -> AttributedString {
+    private static func make(_ text: String, size: CGFloat, design: Font.Design, weight: Font.Weight) -> AttributedString {
         var options = AttributedString.MarkdownParsingOptions()
         options.interpretedSyntax = .inlineOnlyPreservingWhitespace
         options.failurePolicy = .returnPartiallyParsedIfPossible
-        guard var result = try? AttributedString(markdown: text, options: options) else {
+        // Формулы на время разбора заменены метками: `_` и `*` в них — не разметка, а `\` она бы съела.
+        let formulas = text.contains("\u{E000}") ? [] : MathText.spans(in: text)
+        var source = text
+        for (number, span) in formulas.enumerated().reversed() {
+            source.replaceSubrange(span.range, with: mark(number))
+        }
+        guard var result = try? AttributedString(markdown: source, options: options) else {
             return AttributedString(text)
+        }
+        for (number, span) in formulas.enumerated() {
+            guard let range = result.range(of: mark(number)) else { continue }
+            let around = result[range].runs.first?.attributes ?? AttributeContainer()
+            let formula = MathText.runs(MathCache.nodes(span.tex))
+            result.replaceSubrange(range, with: attributed(formula, size: size, design: design, weight: weight, around: around))
         }
 
         var codeRanges: [Range<AttributedString.Index>] = []
@@ -75,6 +91,53 @@ enum InlineMarkdown {
             result[range].swiftUI.underlineStyle = Text.LineStyle(pattern: .solid, color: Theme.subtle)
         }
         return result
+    }
+
+    private static func mark(_ number: Int) -> String { "\u{E000}\(number)\u{E001}" }
+
+    /// Формула с начертаниями: переменные курсивом, индексы и степени мельче и со сдвигом. `around` — атрибуты текста
+    /// вокруг (жирный, ссылка).
+    static func attributed(_ formula: [MathRun], size: CGFloat, design: Font.Design, weight: Font.Weight = .regular,
+                           around: AttributeContainer = AttributeContainer()) -> AttributedString {
+        var result = AttributedString()
+        for run in formula {
+            var piece = AttributedString(run.text, attributes: around)
+            if run.scale != 1 || run.rise != 0 {
+                var font = Font.system(size: size * CGFloat(run.scale), weight: run.bold ? .bold : weight, design: design)
+                if run.italic { font = font.italic() }
+                piece.swiftUI.font = font
+                piece.swiftUI.baselineOffset = size * CGFloat(run.rise)
+            } else if run.italic || run.bold {
+                var intent = around.inlinePresentationIntent ?? []
+                if run.italic { intent.insert(.emphasized) }
+                if run.bold { intent.insert(.stronglyEmphasized) }
+                piece.inlinePresentationIntent = intent
+            }
+            result.append(piece)
+        }
+        return result
+    }
+}
+
+/// Разобранные формулы: каждая разбирается один раз, а не при каждой перерисовке.
+enum MathCache {
+    private final class Parsed {
+        let nodes: [MathNode]
+        init(_ nodes: [MathNode]) { self.nodes = nodes }
+    }
+
+    private static let cache: NSCache<NSString, Parsed> = {
+        let cache = NSCache<NSString, Parsed>()
+        cache.countLimit = 1000
+        return cache
+    }()
+
+    static func nodes(_ tex: String) -> [MathNode] {
+        let key = tex as NSString
+        if let ready = cache.object(forKey: key) { return ready.nodes }
+        let nodes = MathText.parse(tex)
+        cache.setObject(Parsed(nodes), forKey: key)
+        return nodes
     }
 }
 
@@ -175,7 +238,7 @@ private struct MarkdownBlockView: View {
     var body: some View {
         switch block.kind {
         case .heading(let level, let text):
-            Text(InlineMarkdown.render(text, size: style.heading(level)))
+            Text(InlineMarkdown.render(text, size: style.heading(level), design: style.design, weight: .semibold))
                 .font(.system(size: style.heading(level), weight: .semibold, design: style.design))
                 .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)
@@ -206,6 +269,8 @@ private struct MarkdownBlockView: View {
                 }
         case .table(let header, let rows):
             TableBlockView(header: header, rows: rows)
+        case .math(let tex):
+            MathBlockView(tex: tex, style: style)
         case .rule:
             Rectangle().fill(Theme.line).frame(height: 1).padding(.vertical, 4)
         }
@@ -224,7 +289,7 @@ private struct BodyText: View {
     var body: some View {
         // Текст ответа — шрифтом из настроек; по умолчанию с засечками, как в приложении Claude.
         let points = style.textSize
-        let rendered = InlineMarkdown.render(text, size: points)
+        let rendered = InlineMarkdown.render(text, size: points, design: style.design)
         let paragraph = Text(rendered)
             .font(.system(size: points, design: style.design))
             .foregroundStyle(color)

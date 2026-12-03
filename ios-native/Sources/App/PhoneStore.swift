@@ -17,18 +17,60 @@ struct LocalChat {
     /// Есть изменения, которых нет на ПК.
     var dirty: Bool
     var pinned = false
+    /// Выжимка начала переписки: только на телефоне, на ПК не уходит.
+    var digest: PhoneSummary?
+    /// Сжимать переписку самой.
+    var autoCompact = true
+
+    /// Ветки, сделанные на телефоне без ПК: полные снимки в том же виде, что у сервера. Пусто — веток нет.
+    var branches: [[String: Any]] = []
+    var branch = "main"
+    /// Поиск или базы знаний сессии поменяли без связи: на ПК это ещё не ушло.
+    var overridesDirty = false
+    /// Отпечаток переписки (`PhoneHistory.stamp`), какой её последний раз видел ПК, и какой её туда последний раз отправляли:
+    /// по ним понятно, менял ли её там кто-то ещё.
+    var synced: String?
+    var sent: String?
+    /// Открытая на ПК ветка.
+    var serverBranch: String?
+
+    /// Сессия «Инкогнито» модели телефона: только в памяти приложения.
+    var isTemporary: Bool { id.hasPrefix(PhoneService.incognito) }
+
+    var tree: PhoneHistory.Tree {
+        get { PhoneHistory.Tree(branches: branches, active: branch) }
+        set {
+            branches = newValue.branches
+            branch = newValue.active
+        }
+    }
 
     var summary: ChatSummary {
         ChatSummary(id: id, title: title, pinned: pinned, updatedAt: max(changed, serverUpdatedAt), modelID: model)
     }
 
     var json: [String: Any] {
-        ["id": id, "title": title, "model": model, "messages": messages, "overrides": overrides,
-         "created": created, "serverUpdatedAt": serverUpdatedAt, "changed": changed, "dirty": dirty, "pinned": pinned]
+        var json: [String: Any] = ["id": id, "title": title, "model": model, "messages": messages, "overrides": overrides,
+                                   "created": created, "serverUpdatedAt": serverUpdatedAt, "changed": changed, "dirty": dirty,
+                                   "pinned": pinned, "autoCompact": autoCompact]
+        if let digest, let data = try? JSONEncoder().encode(digest) {
+            json["digest"] = try? JSONSerialization.jsonObject(with: data)
+        }
+        if !branches.isEmpty {
+            json["branches"] = branches
+            json["branch"] = branch
+        }
+        if overridesDirty { json["overridesDirty"] = true }
+        if let synced { json["synced"] = synced }
+        if let sent { json["sent"] = sent }
+        if let serverBranch { json["serverBranch"] = serverBranch }
+        return json
     }
 
     init(id: String, title: String, model: String, messages: [[String: Any]], overrides: [String: Any],
-         created: Double, serverUpdatedAt: Double, changed: Double, dirty: Bool, pinned: Bool = false) {
+         created: Double, serverUpdatedAt: Double, changed: Double, dirty: Bool, pinned: Bool = false,
+         digest: PhoneSummary? = nil, autoCompact: Bool = true, tree: PhoneHistory.Tree? = nil,
+         overridesDirty: Bool = false, synced: String? = nil, sent: String? = nil, serverBranch: String? = nil) {
         self.id = id
         self.title = title
         self.model = model
@@ -39,6 +81,14 @@ struct LocalChat {
         self.changed = changed
         self.dirty = dirty
         self.pinned = pinned
+        self.digest = digest
+        self.autoCompact = autoCompact
+        branches = tree?.branches ?? []
+        branch = tree?.active ?? "main"
+        self.overridesDirty = overridesDirty
+        self.synced = synced
+        self.sent = sent
+        self.serverBranch = serverBranch
     }
 
     init?(json: [String: Any]) {
@@ -53,6 +103,38 @@ struct LocalChat {
         changed = (json["changed"] as? NSNumber)?.doubleValue ?? 0
         dirty = (json["dirty"] as? Bool) ?? false
         pinned = (json["pinned"] as? Bool) ?? false
+        autoCompact = (json["autoCompact"] as? Bool) ?? true
+        digest = (json["digest"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+            .flatMap { try? JSONDecoder().decode(PhoneSummary.self, from: $0) }
+        branches = (json["branches"] as? [[String: Any]]) ?? []
+        branch = (json["branch"] as? String) ?? "main"
+        overridesDirty = (json["overridesDirty"] as? Bool) ?? false
+        synced = json["synced"] as? String
+        sent = json["sent"] as? String
+        serverBranch = json["serverBranch"] as? String
+    }
+}
+
+/// Что просили запомнить или забыть без связи с ПК: уйдёт туда, когда она появится.
+enum PendingFact: Equatable {
+    case add(String)
+    case remove(String, Int)
+
+    var json: [String: Any] {
+        switch self {
+        case .add(let text): return ["add": text]
+        case .remove(let id, let version): return ["remove": id, "version": version]
+        }
+    }
+
+    init?(json: [String: Any]) {
+        if let text = json["add"] as? String {
+            self = .add(text)
+        } else if let id = json["remove"] as? String {
+            self = .remove(id, (json["version"] as? NSNumber)?.intValue ?? 1)
+        } else {
+            return nil
+        }
     }
 }
 
@@ -61,6 +143,9 @@ struct LocalChat {
 @MainActor
 final class PhoneStore {
     private(set) var chats: [String: LocalChat] = [:]
+    /// Копия памяти аккаунта: модель телефона знает факты и без ПК.
+    private(set) var memory = MemorySnapshot()
+    private(set) var pendingFacts: [PendingFact] = []
     private let folder: URL?
 
     /// `folder == nil` — только в памяти (режим снимков и модульные тесты).
@@ -77,6 +162,7 @@ final class PhoneStore {
     private var chatsFolder: URL? { folder?.appendingPathComponent("chats", isDirectory: true) }
 
     private func load() {
+        loadMemory()
         guard let chatsFolder else { return }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: chatsFolder.path)) ?? []
         for name in names where name.hasSuffix(".json") {
@@ -90,19 +176,27 @@ final class PhoneStore {
 
     /// Чаты для шторки — новые сверху.
     var summaries: [ChatSummary] {
-        chats.values.map(\.summary).sorted { $0.updatedAt > $1.updatedAt }
+        chats.values.filter { !$0.isTemporary }.map(\.summary).sorted { $0.updatedAt > $1.updatedAt }
     }
 
     var dirty: [LocalChat] {
-        chats.values.filter(\.dirty).sorted { $0.changed < $1.changed }
+        chats.values.filter { $0.dirty && !$0.isTemporary }.sorted { $0.changed < $1.changed }
     }
 
     func put(_ chat: LocalChat) {
         chats[chat.id] = chat
-        guard let chatsFolder else { return }
+        // «Инкогнито» на диск не пишется.
+        guard let chatsFolder, !chat.isTemporary else { return }
         try? FileManager.default.createDirectory(at: chatsFolder, withIntermediateDirectories: true)
         guard let data = try? JSONSerialization.data(withJSONObject: chat.json) else { return }
         try? data.write(to: chatsFolder.appendingPathComponent(Self.fileName(chat.id)), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    /// Меняет запись, если она ещё есть: за время запроса сессию могли удалить или дописать.
+    func settle(_ id: String, _ change: (inout LocalChat) -> Void) {
+        guard var local = chats[id] else { return }
+        change(&local)
+        put(local)
     }
 
     func remove(_ id: String) {
@@ -145,9 +239,75 @@ final class PhoneStore {
         return Session(user: user, settings: (json["settings"] as? [String: Any]) ?? [:])
     }
 
+    // MARK: - Память аккаунта
+
+    private var memoryURL: URL? { folder?.appendingPathComponent("memory.json") }
+
+    private func loadMemory() {
+        guard let memoryURL, let data = try? Data(contentsOf: memoryURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        memory = MemorySnapshot(json: (json["memory"] as? [String: Any]) ?? [:])
+        pendingFacts = ((json["pending"] as? [[String: Any]]) ?? []).compactMap(PendingFact.init(json:))
+    }
+
+    private func writeMemory() {
+        guard let folder, let memoryURL else { return }
+        let facts = memory.facts.map { ["id": $0.id, "scope": $0.scope, "text": $0.text, "version": $0.version, "origin": $0.origin] as [String: Any] }
+        let json: [String: Any] = ["memory": ["enabled": memory.enabled, "auto_save": memory.autoSave, "version": memory.version,
+                                              "memories": facts] as [String: Any],
+                                   "pending": pendingFacts.map(\.json)]
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard let data = try? JSONSerialization.data(withJSONObject: json) else { return }
+        try? data.write(to: memoryURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    /// Свежая память с ПК. То, что туда ещё не ушло, остаётся в силе.
+    func saveMemory(_ json: [String: Any]) {
+        memory = MemorySnapshot(json: json)
+        for item in pendingFacts { apply(item) }
+        writeMemory()
+    }
+
+    func queue(_ item: PendingFact) {
+        pendingFacts.append(item)
+        apply(item)
+        writeMemory()
+    }
+
+    /// Факт, который ещё не ушёл на ПК, забывается прямо тут. `false` — на ПК он уже есть.
+    func forgetUnsent(_ fact: MemoryFact) -> Bool {
+        guard fact.id.hasPrefix("phone-"), let place = pendingFacts.firstIndex(of: .add(fact.text)) else { return false }
+        pendingFacts.remove(at: place)
+        memory.facts.removeAll { $0.id == fact.id }
+        writeMemory()
+        return true
+    }
+
+    /// Сколько всего ещё не ушло на ПК: сессии и просьбы запомнить или забыть.
+    var unsent: Int { dirty.count + pendingFacts.count }
+
+    /// ПК принял (или отклонил) — больше не ждёт.
+    func sent(_ item: PendingFact) {
+        guard let place = pendingFacts.firstIndex(of: item) else { return }
+        pendingFacts.remove(at: place)
+        writeMemory()
+    }
+
+    private func apply(_ item: PendingFact) {
+        switch item {
+        case .add(let text):
+            guard !memory.facts.contains(where: { $0.text == text }) else { return }
+            memory.facts.insert(MemoryFact(id: "phone-" + UUID().uuidString.lowercased(), text: text, origin: "model"), at: 0)
+        case .remove(let id, _):
+            memory.facts.removeAll { $0.id == id }
+        }
+    }
+
     /// Выход из аккаунта: чаты и снимок входа принадлежат прежнему пользователю.
     func clear() {
         chats = [:]
+        memory = MemorySnapshot()
+        pendingFacts = []
         guard let folder else { return }
         try? FileManager.default.removeItem(at: folder)
     }

@@ -1,6 +1,6 @@
 import XCTest
 
-/// 0.10: капсула ввода — меню «+», очередь вопросов, линия контекста; «Настройки модели» из шапки.
+/// 0.10: капсула ввода — меню «+», очередь вопросов, кружок контекста; «Настройки модели» из шапки.
 final class ComposerUITests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
@@ -85,9 +85,38 @@ final class ComposerUITests: XCTestCase {
         wait(for: [gone], timeout: 6)
     }
 
-    /// Линии контекста по низу карточки ввода больше нет (13.11.2026), а у модели на чипе
-    /// виден уровень рассуждений, как у Claude.
-    func testCardWithoutContextLine() {
+    /// Кружок контекста с процентами — в раскрытой карточке между чипом модели и микрофоном (03.12.2026).
+    func testContextRing() {
+        let app = launch("thread")
+        let input = element(app, "chat.input")
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        XCTAssertFalse(element(app, "composer.context").exists, "в строке-капсуле кружка нет")
+        input.tap()
+        app.skipKeyboardTip()
+        let ring = element(app, "composer.context")
+        XCTAssertTrue(ring.waitForExistence(timeout: 5), "кружок в раскрытой карточке")
+        XCTAssertEqual(ring.label, "Контекст: 30%")
+        let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Модель:'")).firstMatch
+        XCTAssertLessThan(chip.frame.maxX, ring.frame.maxX)
+        XCTAssertLessThan(ring.frame.midX, element(app, "composer.mic").frame.midX)
+        sleep(1)
+        snap("ui-c6-ring")
+        ring.tap()
+        XCTAssertTrue(element(app, "context.details").waitForExistence(timeout: 5), "нажатие открывает окно «Контекст»")
+        XCTAssertTrue(text(app, contains: "30%").exists)
+        XCTAssertTrue(app.staticTexts["Свободно"].exists)
+        XCTAssertTrue(app.switches.matching(NSPredicate(format: "label CONTAINS %@", "Сжимать старую переписку")).firstMatch
+            .waitForExistence(timeout: 5), "сжатие включается и выключается тут же")
+        sleep(1)
+        snap("ui-c7-context")
+        element(app, "context.summary").tap()
+        XCTAssertTrue(app.buttons["Убрать выжимку"].firstMatch.waitForExistence(timeout: 5), "текст выжимки и «Убрать»")
+        sleep(1)
+        snap("ui-c8-summary")
+    }
+
+    /// Пустое поле с клавиатурой раскрывается в карточку, а без клавиатуры складывается.
+    func testCardFolds() {
         let app = launch("thread")
         let input = element(app, "chat.input")
         XCTAssertTrue(input.waitForExistence(timeout: 10))
@@ -96,7 +125,6 @@ final class ComposerUITests: XCTestCase {
         snap("ui-c4a-focus")
         let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Модель:'")).firstMatch
         XCTAssertTrue(chip.waitForExistence(timeout: 5), "пустое поле с клавиатурой раскрывается в карточку")
-        XCTAssertFalse(element(app, "composer.context").exists, "линии контекста нет")
         sleep(1)
         snap("ui-c4-card")
         // Пустая карточка сворачивается после ухода клавиатуры и раскрывается повторно.

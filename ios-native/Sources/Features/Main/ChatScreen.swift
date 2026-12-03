@@ -391,12 +391,24 @@ struct ComposerBar: View {
     /// Ошибка неушедшего сообщения, которое вернулось в поле целиком: пока плашка показывает её,
     /// в плашке есть «Повторить».
     @State private var retryError: String?
+    @State private var showContext = false
+    @State private var showModelSettings = false
 
     /// Смена модели из окна выбора — «счётчик уровня» (выбор пользователя 23.11.2026): название
     /// перетекает через размытие, уровень прокручивается, ширина чипа идёт той же пружиной.
     private static let chipMotion = Animation.spring(response: 0.42, dampingFraction: 0.72)
     /// Пауза после начала закрытия окна, чтобы смена пришлась на уже открывшийся чип.
     private static let chipDelay: Duration = .milliseconds(180)
+
+    /// Модель телефона читает текст, код и документы: их текст достаёт сам телефон.
+    private static let phoneTypes: [UTType] = {
+        var types: [UTType] = [.text, .plainText, .sourceCode, .json, .xml, .commaSeparatedText, .html, .rtf, .pdf,
+                               .png, .jpeg, .webP, .heic]
+        for kind in ["md", "markdown", "docx", "xlsx", "csv", "log", "yaml", "yml", "toml", "ini"] {
+            if let type = UTType(filenameExtension: kind) { types.append(type) }
+        }
+        return types
+    }()
 
     private static let fileTypes: [UTType] = {
         var types: [UTType] = [.pdf, .png, .jpeg, .webP, .heic, .mpeg4Movie]
@@ -424,9 +436,28 @@ struct ComposerBar: View {
 
     /// Подпись чипа целиком: модель и уровень рассуждений. Смена не из окна выбора (другая сессия)
     /// не анимируется — новая подпись встаёт сразу (просьба пользователя 22.11.2026).
-    private var chipText: String { model.activeModelName + "·" + (reasoningLabel ?? "") }
+    private var chipText: String { model.activeModelName + "·" + (reasoning.text ?? "") }
 
-    private var liveChip: ChipLabel { ChipLabel(name: model.activeModelName, level: reasoningLabel) }
+    private var liveChip: ChipLabel {
+        let id = model.activeModelID
+        let thinking = reasoning
+        var label = ChipLabel(name: model.activeModelName, short: model.activeModelName, level: thinking.text, bulb: thinking.toggle)
+        guard PhoneModelID.isPhone(id) else { return label }
+        let file = PhoneModelID.file(of: id)
+        if label.name == PhoneModelNames.display(id) { label.short = PhoneModelNames.title(file) }
+        if model.phone.loadingFile == file {
+            label.memory = .loading
+        } else {
+            label.memory = model.phone.loadedFile == file ? .ready : .away
+        }
+        return label
+    }
+
+    /// От чего зависит занятость контекста: поменялось — кружок пересчитывается.
+    private var contextKey: [String] {
+        [model.activeChatID ?? "", model.activeModelID, String(model.thread.count), model.activeLive == nil ? "" : "live",
+         model.threadState == .loaded ? "loaded" : "", model.phone.loadedFile ?? "", String(model.phone.contextSize)]
+    }
 
     /// Окно выбора закрывается — замороженная подпись отпускается с анимацией.
     private func releaseChip() {
@@ -478,6 +509,26 @@ struct ComposerBar: View {
         .sheet(isPresented: $showTools, onDismiss: openPending) {
             ComposerToolsSheet { source in pendingSource = source }
         }
+        .sheet(isPresented: $showContext, onDismiss: {
+            returnFocus = false
+        }) {
+            ContextSheet()
+        }
+        .sheet(isPresented: $showModelSettings) {
+            ModelSettingsSheet()
+        }
+        .onChange(of: showContext) { _, open in
+            if !open, returnFocus { focused = true }
+        }
+        // Поставили курсор — модель телефона грузится, пока пишется вопрос.
+        .onChange(of: focused) { _, focused in
+            if focused { model.phone.preload(model.activeModelID) }
+        }
+        .task(id: contextKey) {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            await model.measureContext()
+        }
         // Закончили с «+» — капсула поднимается вместе с клавиатурой (просьба пользователя 18.11.2026):
         // сразу, как меню начало уходить, а если из него открыли камеру, «Фото» или «Файлы» — после них.
         .onChange(of: showTools) { _, open in
@@ -488,7 +539,8 @@ struct ComposerBar: View {
         .onChange(of: showCamera) { _, open in if !open { finishTools() } }
         .photosPicker(isPresented: $showPhotos, selection: $picked, maxSelectionCount: AttachmentPrep.limit,
                       matching: .images)
-        .fileImporter(isPresented: $showFiles, allowedContentTypes: Self.fileTypes,
+        .fileImporter(isPresented: $showFiles,
+                      allowedContentTypes: PhoneModelID.isPhone(model.activeModelID) ? Self.phoneTypes : Self.fileTypes,
                       allowsMultipleSelection: true) { result in
             if case .success(let urls) = result {
                 Task { await model.addFiles(urls) }
@@ -507,8 +559,10 @@ struct ComposerBar: View {
             .ignoresSafeArea()
         }
         .onAppear {
-            if model.preview == .models || model.preview == .phoneModels || model.preview == .phoneSettings { showModels = true }
+            if [.models, .phoneModels, .phoneSettings, .phoneMemory].contains(model.preview) { showModels = true }
             if model.preview == .tools { showTools = true }
+            if model.preview == .context { showContext = true }
+            if model.preview == .phoneLoading { focused = true }
         }
         .onChange(of: model.editing) { _, message in
             if let message {
@@ -577,9 +631,6 @@ struct ComposerBar: View {
                 .onTapGesture { focused = true }
         }
         .overlay(shape.strokeBorder(Theme.capsuleLine).allowsHitTesting(false))
-        // Линии контекста по низу карточки больше нет (замечание пользователя 13.11.2026:
-        // «убери, потом подумаем, куда её засунуть»); подсчёт `measureContext` и окно
-        // `ContextDetails` остались для будущего места.
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
     }
 
@@ -599,6 +650,11 @@ struct ComposerBar: View {
                     .transition(.opacity)
             }
             Spacer(minLength: 4)
+            // Кружок контекста (вариант «кружок и проценты», выбран пользователем 03.12.2026). Предел неизвестен — его нет.
+            if expanded, let usage = model.activeContext, let share = usage.fraction {
+                contextButton(share)
+                    .transition(.opacity)
+            }
             if model.editing == nil {
                 micButton
             }
@@ -788,27 +844,29 @@ struct ComposerBar: View {
         return "Спросите что-нибудь"
     }
 
-    /// Уровень рассуждений рядом с названием модели: «Средний», «Рассуждения» или ничего.
-    private var reasoningLabel: String? {
+    /// Рассуждения рядом с названием модели: уровень словом («Средний») или «вкл/выкл» — лампочкой.
+    private var reasoning: (text: String?, toggle: Bool) {
         let id = model.activeModelID
         let config = model.modelConfig(id)
         if PhoneModelID.isPhone(id) {
-            return (config["thinking"] as? Bool) == true ? "Рассуждения" : nil
+            return (config["thinking"] as? Bool) == true ? ("Рассуждения", true) : (nil, false)
         }
         switch ChatParameters.reasoning(id) {
         case .toggle:
-            return (config["thinking"] as? Bool) ?? true ? "Рассуждения" : nil
+            return (config["thinking"] as? Bool) ?? true ? ("Рассуждения", true) : (nil, false)
         case .levels(let levels):
             let value = ChatConfig.text(config["reasoning_strength"]) ?? "high"
-            return levels.first { $0.value == value }?.label
+            return (levels.first { $0.value == value }?.label, false)
         case nil:
-            return nil
+            return (nil, false)
         }
     }
 
     private var modelButton: some View {
         let live = liveChip
-        let shown = heldChip ?? live
+        var shown = heldChip ?? live
+        // Точка и ход загрузки — всегда настоящие: замораживаются только название и уровень.
+        shown.memory = live.memory
         return Button {
             // Состояние читается текущее (не снятое при отрисовке): капсула уже свернулась —
             // значит, это касание по тающему чипу, и оно должно открыть клавиатуру.
@@ -819,11 +877,12 @@ struct ComposerBar: View {
             Haptics.tap()
             showModels = true
         } label: {
-            // Как у Claude: рядом с моделью — уровень рассуждений. Если целиком не влезает,
-            // сокращается название модели, а уровень остаётся виден.
+            // Как у Claude: рядом с моделью — уровень рассуждений. Если целиком не влезает, уходит квантование,
+            // затем сокращается само название, а уровень остаётся виден.
             ViewThatFits(in: .horizontal) {
-                chip(shown).fixedSize()
-                chip(shown)
+                ModelChip(label: shown, name: shown.name).fixedSize()
+                ModelChip(label: shown, name: shown.short).fixedSize()
+                ModelChip(label: shown, name: shown.short)
             }
             // Смена не из окна выбора — без анимации: подпись и ширина чипа встают сразу.
             // Из окна выбора подпись отпускает `releaseChip`, когда `chipText` уже не меняется.
@@ -833,6 +892,11 @@ struct ComposerBar: View {
             .padding(.vertical, -7)
         }
         .buttonStyle(PressScaleStyle())
+        .contentShape(.contextMenuPreview, Capsule())
+        // Долгое нажатие — только у модели телефона: у остальных меню пустое и не открывается.
+        .contextMenu {
+            if live.memory != .none { chipMenu(live.memory) }
+        }
         // Ряд кнопок отдаёт чипу всё свободное место; без этого HStack делил ширину
         // пополам с распоркой, и уровень рассуждений никогда не помещался.
         .layoutPriority(1)
@@ -840,27 +904,63 @@ struct ComposerBar: View {
         .accessibilityHint("Выбрать модель")
     }
 
-    private func chip(_ label: ChipLabel) -> some View {
-        HStack(spacing: 6) {
-            Text(label.name)
-                .fontWeight(.medium)
-                .foregroundStyle(Theme.ink)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .contentTransition(.interpolate)
-            if let level = label.level {
-                Text(level)
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .layoutPriority(1)
-                    .contentTransition(.numericText())
+    @ViewBuilder
+    private func chipMenu(_ memory: ChipLabel.Memory) -> some View {
+        let file = PhoneModelID.file(of: model.activeModelID)
+        switch memory {
+        case .ready:
+            Button("Выгрузить из памяти", systemImage: "power") {
+                Haptics.tap()
+                Task { await model.phone.unload() }
             }
+            .disabled(model.phone.generating)
+        case .loading:
+            Button("Отменить загрузку", systemImage: "xmark") {
+                Haptics.tap()
+                model.phone.cancelLoad()
+            }
+        case .away, .none:
+            Button("Загрузить в память", systemImage: "power") {
+                Haptics.tap()
+                Task { await model.loadPhone(file) }
+            }
+            .disabled(model.phone.generating)
         }
-        .font(.system(size: 14))
-        .padding(.horizontal, 16)
-        .frame(height: 36)
-        .background(Theme.capsuleControl, in: Capsule())
+        Button("Настройки модели", systemImage: "slider.horizontal.3") {
+            Keyboard.hide()
+            showModelSettings = true
+        }
+    }
+
+    /// Кружок контекста с процентами: нажатие открывает окно «Контекст».
+    private func contextButton(_ share: Double) -> some View {
+        Button {
+            guard self.expanded else { focused = true; return }
+            returnFocus = focused
+            Keyboard.hide()
+            Haptics.tap()
+            showContext = true
+        } label: {
+            HStack(spacing: 5) {
+                ContextRing(share: share, spinning: model.activeChatID.flatMap { model.compacting[$0] } != nil)
+                    .frame(width: 20, height: 20)
+                Text(ContextSheet.percent(share))
+                    .font(.system(size: 13).monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+                    .contentTransition(.numericText())
+                    .animation(.easeOut(duration: 0.3), value: share)
+            }
+            .fixedSize()
+            // Зона нажатия — кружок вместе с процентами, 44 pt по высоте; место в ряду прежнее.
+            .padding(.horizontal, 4)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .padding(.horizontal, -4)
+            .padding(.vertical, -4)
+        }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityLabel("Контекст: \(ContextSheet.percent(share))")
+        .accessibilityIdentifier("composer.context")
     }
 
     /// Микрофон: диктовка в поле ввода (речь распознаёт iOS).
@@ -934,15 +1034,17 @@ struct ComposerBar: View {
         model.draftAttachments = []
         retryError = nil
         Task {
-            // Не ушло — возвращаем текст и вложения, если пользователь не начал новое сообщение.
+            // Не ушло — текст и вложения возвращаются в поле, вместе с тем, что успели написать.
             let sent = await model.send(message, attachments: files)
             if !sent {
-                let restoreText = text.isEmpty
-                let restoreFiles = model.draftAttachments.isEmpty
-                if restoreText { text = message }
-                if restoreFiles { model.draftAttachments = files }
-                // «Повторить» отправит то, что в поле, — поэтому только если вернулось всё сообщение.
-                retryError = restoreText && restoreFiles ? model.sendError : nil
+                let rest = model.orphans
+                model.orphans = []
+                let whole = text.isEmpty && model.draftAttachments.isEmpty && rest.isEmpty
+                text = ([message] + rest.map(\.text) + [text]).filter { !$0.isEmpty }.joined(separator: "\n\n")
+                let returned = files + rest.flatMap(\.attachments) + model.draftAttachments
+                model.draftAttachments = Array(returned.prefix(AttachmentPrep.limit))
+                // «Повторить» отправит то, что в поле, — поэтому только если там одно это сообщение.
+                retryError = whole ? model.sendError : nil
             }
         }
     }
@@ -961,56 +1063,85 @@ private struct ControlHit: ViewModifier {
     }
 }
 
-/// Подробности контекста — как всплывающее окно индикатора на сайте.
-private struct ContextDetails: View {
-    let usage: ContextUsage
-
-    var body: some View {
-        let approx = usage.estimated ? "≈ " : ""
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Контекст модели")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Theme.ink)
-            HStack(spacing: 24) {
-                number("Использовано", approx + Self.format(usage.used))
-                number("Свободно", usage.capacity.map { approx + Self.format(max(0, $0 - usage.used)) } ?? "—")
-            }
-            HStack {
-                Text("Лимит контекста")
-                Spacer()
-                Text(usage.capacity.map(Self.format) ?? "Неизвестен")
-                    .monospacedDigit()
-            }
-            .font(.system(size: 13))
-            .foregroundStyle(Theme.muted)
-        }
-        .padding(16)
-        .frame(width: 280, alignment: .leading)
-        .background(Theme.surface)
-        .accessibilityIdentifier("context.details")
+/// Подпись чипа модели в капсуле: название, рассуждения и — у модели телефона — готова ли она.
+private struct ChipLabel: Equatable {
+    /// Модель телефона: не в памяти, грузится, готова. У остальных точки нет.
+    enum Memory: Equatable {
+        case none, away, loading, ready
     }
 
-    private func number(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.subtle)
-            Text(value)
-                .font(.system(size: 17, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Theme.ink)
-        }
-    }
-
-    static func format(_ value: Int) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        formatter.groupingSeparator = "\u{00A0}"
-        return formatter.string(from: NSNumber(value: value)) ?? String(value)
-    }
+    var name: String
+    /// Название без квантования — когда полное не помещается.
+    var short: String
+    var level: String?
+    /// Рассуждения «вкл/выкл» — лампочкой: слово рядом с кружком контекста не помещается.
+    var bulb = false
+    var memory = Memory.none
 }
 
-/// Подпись чипа модели в капсуле: название и уровень рассуждений.
-private struct ChipLabel: Equatable {
-    var name: String
-    var level: String?
+/// Чип модели. Ход загрузки читает сам: иначе каждый её процент перерисовывал бы всю капсулу.
+private struct ModelChip: View {
+    @Environment(AppModel.self) private var model
+    let label: ChipLabel
+    let name: String
+
+    var body: some View {
+        let loading = label.memory == .loading
+        let progress = loading ? model.phone.loadProgress : 0
+        HStack(spacing: 7) {
+            if label.memory != .none {
+                dot
+            }
+            Text(name)
+                .fontWeight(.medium)
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .contentTransition(.interpolate)
+            if loading {
+                Text(ContextSheet.percent(progress))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize()
+                    .layoutPriority(1)
+            } else if label.bulb {
+                Image(systemName: "lightbulb")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.muted)
+                    .layoutPriority(1)
+            } else if let level = label.level {
+                Text(level)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(1)
+                    .contentTransition(.numericText())
+            }
+        }
+        .font(.system(size: 14))
+        .padding(.horizontal, label.memory == .none ? 16 : 14)
+        .frame(height: 36)
+        .background {
+            GeometryReader { proxy in
+                Theme.accent.opacity(0.38)
+                    .frame(width: proxy.size.width * progress)
+            }
+            .opacity(loading ? 1 : 0)
+            .background(Theme.capsuleControl)
+            .clipShape(Capsule())
+            .animation(.linear(duration: 0.15), value: progress)
+        }
+    }
+
+    /// Пустая — не загружена, синяя — грузится, зелёная — в памяти.
+    private var dot: some View {
+        ZStack {
+            if label.memory == .ready {
+                Circle().fill(Theme.ready)
+            } else {
+                Circle().strokeBorder(label.memory == .loading ? Theme.accent : Theme.subtle, lineWidth: 1.5)
+            }
+        }
+        .frame(width: 7, height: 7)
+    }
 }

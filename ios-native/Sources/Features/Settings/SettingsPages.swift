@@ -82,14 +82,18 @@ struct ProfilePage: View {
 
 /// Небольшая кнопка-капсула (действия под аватаром).
 struct PillButtonStyle: ButtonStyle {
+    /// На карточке того же цвета кнопке нужна своя подложка.
+    var fill: Color = Theme.card
+    @Environment(\.isEnabled) private var enabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 15, weight: .medium))
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, RowMetrics.plainLeading)
             .frame(minHeight: 38)
-            .background(Theme.card, in: Capsule())
-            .opacity(configuration.isPressed ? 0.7 : 1)
+            .background(fill, in: Capsule())
+            .opacity(configuration.isPressed ? 0.7 : enabled ? 1 : 0.4)
     }
 }
 

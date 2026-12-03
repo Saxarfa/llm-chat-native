@@ -58,12 +58,21 @@ extension AppModel {
         }
     }
 
-    /// Модели для раздела «Модели»: доступные сейчас и те, у кого уже есть профиль.
+    /// Модели для раздела «Модели»: доступные сейчас и облачные с сохранённым профилем.
+    /// Удалённую модель телефона или ПК профиль в список не возвращает; пока llama-swap молчит,
+    /// из моделей ПК остаётся выбранная (`listedModels` на сайте).
     var profileModels: [String] {
         var seen = Set<String>()
         var result: [String] = []
-        for id in allModels.map(\.id) + settings.modelProfiles.keys.sorted() where seen.insert(id).inserted {
-            result.append(id)
+        let available = allModels.map(\.id)
+        let pcKnown = available.contains { ChatConfig.group(of: $0) == .local }
+        for id in available { if seen.insert(id).inserted { result.append(id) } }
+        for id in settings.modelProfiles.keys.sorted() where ChatConfig.selectable(id) {
+            switch ChatConfig.group(of: id) {
+            case .phone: continue
+            case .local where pcKnown || id != activeModelID || id == "local-model": continue
+            default: if seen.insert(id).inserted { result.append(id) }
+            }
         }
         return result
     }

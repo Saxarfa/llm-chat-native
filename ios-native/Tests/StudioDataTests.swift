@@ -28,6 +28,32 @@ final class StudioDataTests: XCTestCase {
         XCTAssertEqual(lora?.json["strength_clip"] as? Double, 0)
     }
 
+    func testMalformedStoredParametersBlockGeneration() {
+        for raw in ["1e80", "inf", "nan", "1.5", ""] {
+            let draft = StudioDraft(json: ["steps": raw])
+            XCTAssertNotNil(draft.problem(models: nil))
+        }
+        for size in ["512", "512x", "1024xx1024", "badx512x512"] {
+            let draft = StudioDraft(json: ["size": size])
+            XCTAssertNotNil(draft.problem(models: nil))
+        }
+    }
+
+    @MainActor
+    func testSettingsRefreshPreservesUnfinishedNumbers() {
+        let studio = StudioModel()
+        studio.ready = true
+        studio.edit { $0.size = "custom"; $0.width = "001"; $0.seed = "" }
+        studio.receive(["version": 1, "source_tab": "other", "values": ["width": 1024, "seed": "7"] as [String: Any]])
+        XCTAssertEqual(studio.draft.width, "001")
+        XCTAssertEqual(studio.draft.seed, "")
+        XCTAssertNotNil(studio.problem)
+        studio.edit { $0.width = "832"; $0.seed = "0" }
+        XCTAssertNil(studio.problem)
+        XCTAssertEqual(studio.draft.parameters["seed"] as? Int, 0)
+        studio.reset()
+    }
+
     func testModelStrengthZeroIsKept() {
         let lora = StudioLora(json: json(#"{"name": "a.safetensors", "strength": 0, "strength_clip": 1}"#))
         XCTAssertEqual(lora?.strength, 0)

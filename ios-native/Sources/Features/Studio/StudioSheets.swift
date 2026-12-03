@@ -153,13 +153,11 @@ private struct CustomSize: View {
         let studio = model.studio
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                field("Ширина", text: Binding(get: { studio.draft.width }, set: { value in studio.edit { $0.width = digits(value) } }))
-                field("Высота", text: Binding(get: { studio.draft.height }, set: { value in studio.edit { $0.height = digits(value) } }))
+                field("Ширина", text: Binding(get: { studio.draft.width }, set: { value in studio.edit { $0.width = value } }))
+                field("Высота", text: Binding(get: { studio.draft.height }, set: { value in studio.edit { $0.height = value } }))
             }
         }
     }
-
-    private func digits(_ value: String) -> String { String(value.filter(\.isNumber).prefix(4)) }
 
     private func field(_ title: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -322,7 +320,7 @@ private struct SeedCard: View {
             if !random {
                 CardDivider()
                 TextField("Seed", text: Binding(get: { studio.draft.seed },
-                                                set: { value in studio.edit { $0.seed = String(value.filter(\.isNumber).prefix(16)) } }))
+                                                set: { value in studio.edit { $0.seed = value.replacingOccurrences(of: "−", with: "-") } }))
                     .keyboardType(.numberPad)
                     .font(.system(size: 17).monospacedDigit())
                     .foregroundStyle(Theme.ink)
@@ -597,7 +595,7 @@ private struct StudioHistoryPanel: View {
                             .frame(minHeight: 40)
                     }
                     .foregroundStyle(Theme.danger)
-                    .disabled(studio.deleting || studio.clearableCount == 0)
+                    .disabled(studio.deleting || (studio.clearableCount == 0 && !studio.historyMayBeTruncated))
                 }
                 .padding(.horizontal, 16)
                 if jobs.isEmpty {
@@ -620,7 +618,11 @@ private struct StudioHistoryPanel: View {
             }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("Будет удалено артов: \(studio.clearableCount). Избранное останется.")
+            if studio.historyMayBeTruncated {
+                Text("Будут удалены все завершённые задания, кроме избранного.")
+            } else {
+                Text("Будет удалено артов: \(studio.clearableCount). Избранное останется.")
+            }
         }
     }
 

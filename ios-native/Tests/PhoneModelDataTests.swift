@@ -33,9 +33,41 @@ final class PhoneModelDataTests: XCTestCase {
             ["type": "file", "path": "Q2_K/model-Q2_K.gguf", "size": 1_600_000_000],
         ]
         let files = HFFile.list(tree)
-        XCTAssertEqual(files.map(\.path), ["Q2_K/model-Q2_K.gguf", "model-Q4_K_M.gguf", "model-Q8_0.gguf"])
+        XCTAssertEqual(files.map(\.path), ["Q2_K/model-Q2_K.gguf", "model-Q4_K_M.gguf", "model-Q8_0.gguf"], "неполный набор частей не предлагается")
         XCTAssertEqual(files.last?.size, 4_280_000_000, "размер LFS важнее размера указателя")
         XCTAssertEqual(files.first?.file, "model-Q2_K.gguf")
+    }
+
+    /// Модель из нескольких частей — одна строка с общим размером; контрольная сумма берётся у Hugging Face.
+    func testSplitModelIsOneFile() {
+        let sha = String(repeating: "aB", count: 32)
+        let tree: [[String: Any]] = [
+            ["type": "file", "path": "BF16/model-BF16-00002-of-00002.gguf", "size": 3_000_000_000],
+            ["type": "file", "path": "BF16/model-BF16-00001-of-00002.gguf", "size": 5_000_000_000, "lfs": ["oid": sha, "size": 5_000_000_000] as [String: Any]],
+            ["type": "file", "path": "model-Q4_K_M.gguf", "size": 2_500_000_000, "lfs": ["oid": "коротко"]],
+        ]
+        let files = HFFile.list(tree)
+        XCTAssertEqual(files.map(\.file), ["model-Q4_K_M.gguf", "model-BF16-00001-of-00002.gguf"])
+        XCTAssertEqual(files.last?.size, 8_000_000_000)
+        XCTAssertEqual(files.last?.parts.map(\.file), ["model-BF16-00001-of-00002.gguf", "model-BF16-00002-of-00002.gguf"])
+        XCTAssertEqual(files.last?.parts.first?.sha, sha.lowercased())
+        XCTAssertNil(files.first?.parts.first?.sha)
+        XCTAssertEqual(files.last?.quant, "BF16")
+        XCTAssertEqual(PhoneModelNames.title("model-BF16-00001-of-00002.gguf"), "model")
+        XCTAssertEqual(PhoneSplit.names("model-BF16-00001-of-00002.gguf"),
+                       ["model-BF16-00001-of-00002.gguf", "model-BF16-00002-of-00002.gguf"])
+        XCTAssertEqual(PhoneSplit.names("model-Q4_K_M.gguf"), ["model-Q4_K_M.gguf"])
+        XCTAssertEqual(PhoneSplit.paths("/a/b/m-00001-of-00002.gguf"), ["/a/b/m-00001-of-00002.gguf", "/a/b/m-00002-of-00002.gguf"])
+        XCTAssertNil(PhoneSplit.parse("m-00003-of-00002.gguf"))
+    }
+
+    /// Контрольная сумма скачанного файла.
+    func testFileChecksum() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("abc".utf8).write(to: url)
+        XCTAssertEqual(PhoneModels.sha256(url), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        XCTAssertNil(PhoneModels.sha256(url.appendingPathComponent("нет")))
     }
 
     /// Проектор картинок (mmproj) качается вместе с моделью: предпочтение — F16, затем BF16, Q8_0.
@@ -69,13 +101,82 @@ final class PhoneModelDataTests: XCTestCase {
         XCTAssertFalse(PhoneSampling(config: ["mtp": false]).mtp)
     }
 
+    /// Пределов два: видеочип держит веса, кэш и буферы, приложение — кэш и буферы (веса — если так показал замер).
     func testMemoryFit() {
-        let available: Int64 = 5_200_000_000
-        XCTAssertEqual(PhoneMemory.fit(fileSize: 2_500_000_000, available: available), .fits)
-        XCTAssertEqual(PhoneMemory.fit(fileSize: 3_900_000_000, available: available), .tight)
-        XCTAssertEqual(PhoneMemory.fit(fileSize: 7_300_000_000, available: available), .tooBig)
+        let phone = PhoneMemory.Limits(app: 6_400_000_000, metal: 8_590_000_000)
+        func fit(_ weights: Int64, _ cache: Int64 = 300_000_000, _ limits: PhoneMemory.Limits? = nil) -> PhoneMemory.Fit {
+            PhoneMemory.fit(PhoneMemory.Need(weights: weights, cache: cache), limits ?? phone)
+        }
+        XCTAssertEqual(fit(2_740_000_000), .fits)
+        XCTAssertEqual(fit(5_680_000_000), .fits, "Qwen 3.5 9B помещается")
+        XCTAssertEqual(fit(6_980_000_000), .tight, "Gemma 4 12B — впритык")
+        XCTAssertEqual(fit(8_400_000_000), .tooBig)
+        XCTAssertEqual(fit(2_000_000_000, 5_700_000_000), .tight, "кэш съел предел приложения")
+        XCTAssertEqual(fit(1_000_000_000, 6_000_000_000), .tooBig)
+        let counted = PhoneMemory.Limits(app: 6_400_000_000, metal: 8_590_000_000, weightsCounted: true)
+        XCTAssertEqual(fit(5_680_000_000, 300_000_000, counted), .tooBig, "веса идут в предел приложения")
+        XCTAssertEqual(fit(1, 1, PhoneMemory.Limits(app: 0, metal: 0)), .tight, "пределы неизвестны")
         XCTAssertEqual(PhoneMemory.gigabytes(2_500_000_000), "2,5 ГБ")
         XCTAssertEqual(PhoneMemory.gigabytes(800_000_000), "800 МБ")
+    }
+
+    /// «Авто»: наибольший контекст, с которым модель помещается с запасом; сильнее кэш сжимается, только если
+    /// выбранный контекст иначе не помещается.
+    func testAutoContext() {
+        let phone = PhoneMemory.Limits(app: 6_400_000_000, metal: 8_590_000_000)
+        let contexts = [4096, 8192, 16384, 32768, 65536]
+        func plan(_ contexts: [Int], weights: Int64, perToken: Int64, kv: PhoneKV = .auto) -> (context: Int, cache: PhoneCacheTypes) {
+            PhoneMemory.plan(contexts: contexts, order: kv.order, limits: phone) { context, cache in
+                let bytes = Int64(context) * perToken * (cache.keys.sixteenths + cache.values.sixteenths) / 34
+                return PhoneMemory.Need(weights: weights, cache: bytes)
+            }
+        }
+        XCTAssertEqual(plan(contexts, weights: 2_700_000_000, perToken: 17_400).context, 65536, "Qwen 3.5 4B")
+        let dense = plan(contexts, weights: 4_800_000_000, perToken: 87_000)
+        XCTAssertEqual(dense.context, 16384, "Llama 8B: 32K не помещается с запасом")
+        XCTAssertEqual(dense.cache, .q8)
+        let big = plan(contexts, weights: 7_200_000_000, perToken: 12_800)
+        XCTAssertEqual(big.context, 4096, "не помещается с запасом — наименьший контекст")
+        let fixed = plan([32768], weights: 4_800_000_000, perToken: 87_000)
+        XCTAssertEqual(fixed.context, 32768, "выбранный контекст не меняется")
+        XCTAssertEqual(fixed.cache, .q8q4, "помещается, если сжать значения до q4_0")
+        XCTAssertEqual(plan([32768], weights: 4_800_000_000, perToken: 87_000, kv: .q8).cache, .q8, "сжатие выбрано руками")
+        XCTAssertEqual(PhoneKV(rawValue: "q4_0"), .q4)
+        XCTAssertEqual(PhoneCacheTypes.q8q4.title, "q8_0 / q4_0")
+    }
+
+    func testKeepInMemory() {
+        XCTAssertEqual(PhoneKeep.auto.seconds(phoneModel: true), 600)
+        XCTAssertEqual(PhoneKeep.auto.seconds(phoneModel: false), 120, "ушли на модель ПК — выгрузка раньше")
+        XCTAssertEqual(PhoneKeep.five.seconds(phoneModel: false), 300)
+        XCTAssertNil(PhoneKeep.open.seconds(phoneModel: true))
+    }
+
+    /// По замеру видно, идут ли веса в предел приложения.
+    func testMeasureTellsWhereWeightsGo() {
+        let need = PhoneMemory.Need(weights: 5_000_000_000, cache: 300_000_000)
+        func measure(_ left: Int64) -> PhoneMeasure {
+            PhoneMeasure(date: 0, context: 4096, cache: "q8_0", before: PhoneMemorySample(available: 6_400_000_000),
+                         loaded: PhoneMemorySample(available: 6_000_000_000), answered: PhoneMemorySample(available: left))
+        }
+        XCTAssertEqual(measure(5_800_000_000).weightsCounted(need: need), false)
+        XCTAssertEqual(measure(900_000_000).weightsCounted(need: need), true)
+        XCTAssertNil(measure(4_000_000_000).weightsCounted(need: need), "не понять")
+        var early = measure(900_000_000)
+        early.answered = nil
+        XCTAssertNil(early.weightsCounted(need: need), "ответа ещё не было")
+    }
+
+    /// Право на увеличенный предел памяти читается из профиля внутри приложения.
+    func testProfileEntitlement() {
+        func profile(_ body: String) -> Data {
+            Data("подпись<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\(body)</dict></plist>хвост".utf8)
+        }
+        let key = "com.apple.developer.kernel.increased-memory-limit"
+        XCTAssertEqual(PhoneMemoryProbe.hasIncreasedLimit(profile: profile("<key>Entitlements</key><dict><key>\(key)</key><true/></dict>")), true)
+        XCTAssertEqual(PhoneMemoryProbe.hasIncreasedLimit(profile: profile("<key>Entitlements</key><dict></dict>")), false)
+        XCTAssertNil(PhoneMemoryProbe.hasIncreasedLimit(profile: profile("")))
+        XCTAssertNil(PhoneMemoryProbe.hasIncreasedLimit(profile: Data("мусор".utf8)))
     }
 
     func testThinkSplitter() {

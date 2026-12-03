@@ -24,6 +24,7 @@ final class StudioModel {
     var config: StudioConfig?
     var jobs: [StudioJob] = [] {
         didSet {
+            jobsRevision += 1
             // Готовые и очередь считаются один раз на изменение заданий, а не при каждом обращении:
             // виды студии и шторка зовут их по многу раз за перерисовку (аудит 20.11.2026).
             let done = jobs.filter(\.isDone)
@@ -36,7 +37,9 @@ final class StudioModel {
     private(set) var completed: [StudioJob] = []
     /// Очередь: идущие и ждущие задания, первым — то, что запущено раньше.
     private(set) var activeJobs: [StudioJob] = []
+    private(set) var historyReady = false
     var loop = false
+    private(set) var loopPaused = false
     var busy = false
     var error: String?
     /// Выбранный в ленте арт; `nil` — показывать самый новый.
@@ -60,9 +63,12 @@ final class StudioModel {
     @ObservationIgnored private var pending: [String: Any] = [:]
     @ObservationIgnored private var version = -1
     @ObservationIgnored private var flushTask: Task<Void, Never>?
-    @ObservationIgnored private var writing = false
-    /// Удалённые на этом телефоне — не показывать, даже если старый опрос их ещё вернул.
-    @ObservationIgnored private var hidden: Set<String> = []
+    @ObservationIgnored private var writer: Task<Bool, Never>?
+    @ObservationIgnored private var inflight: [String: Any] = [:]
+    @ObservationIgnored private var unfinishedNumbers: [String: String] = [:]
+    @ObservationIgnored private var pauseChanged = false
+    @ObservationIgnored private var jobsRevision = 0
+    @ObservationIgnored private var stopping: Set<String> = []
     @ObservationIgnored private var loopRevision = 0
     @ObservationIgnored private var loopPending = false
     @ObservationIgnored private var activeIDs: Set<String> = []
@@ -94,7 +100,7 @@ final class StudioModel {
     var problem: String? { draft.problem(models: config?.online == true ? config?.models : nil) }
 
     var valid: Bool {
-        ready && !switching && config?.models.contains(draft.model) == true
+        ready && historyReady && available && !switching && config?.models.contains(draft.model) == true
             && !draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && problem == nil
     }
 
@@ -123,6 +129,11 @@ final class StudioModel {
 
     func reset() {
         flushTask?.cancel()
+        writer?.cancel()
+        writer = nil
+        inflight = [:]
+        unfinishedNumbers = [:]
+        pauseChanged = false
         undoTask?.cancel()
         draft = StudioDraft()
         ready = false
@@ -130,7 +141,9 @@ final class StudioModel {
         syncError = nil
         config = nil
         jobs = []
+        historyReady = false
         loop = false
+        loopPaused = false
         busy = false
         error = nil
         selectedID = nil
@@ -140,7 +153,7 @@ final class StudioModel {
         loraSets = []
         pending = [:]
         version = -1
-        hidden = []
+        stopping = []
         activeIDs = []
     }
 
@@ -150,6 +163,7 @@ final class StudioModel {
             if jobs.isEmpty { loadPreview() }
             return
         }
+        historyReady = false
         await loadSettings()
         Task { await loadLoras() }
         await withTaskGroup(of: Void.self) { group in
@@ -185,11 +199,14 @@ final class StudioModel {
 
     func refreshJobs() async {
         guard let api else { return }
-        let revision = loopRevision
+        jobsRevision += 1
+        let ticket = jobsRevision
+        let revision = loopPending ? nil : loopRevision
         do {
             let history = try await api.json("/api/images", timeout: 20)
+            guard ticket == jobsRevision else { return }
             let list = ((history["jobs"] as? [[String: Any]]) ?? []).compactMap(StudioJob.init(json:))
-                .filter { !hidden.contains($0.id) }
+            historyReady = true
             var finished = false
             for job in list {
                 if job.isActive { activeIDs.insert(job.id) } else if activeIDs.remove(job.id) != nil, job.isDone { finished = true }
@@ -197,14 +214,23 @@ final class StudioModel {
             if list != jobs { jobs = list }
             if finished { Haptics.success() }
             if !loopPending, revision == loopRevision {
-                loop = ((history["loop"] as? [String: Any])?["enabled"] as? Bool) == true
+                let control = history["loop"] as? [String: Any]
+                let wasEnabled = loop
+                loop = control?["enabled"] as? Bool == true
+                loopPaused = control?["paused"] as? Bool == true
+                if loop, !wasEnabled, hasUnfinishedNumber {
+                    pauseChanged = true
+                    await flush()
+                }
             }
             if let id = selectedID, !completed.contains(where: { $0.id == id }) { selectedID = nil }
             if error == "Нет связи с компьютером." { error = nil }
         } catch is CancellationError {
         } catch let failure as APIError where failure.status == 401 {
-            await app?.logout()
+            guard ticket == jobsRevision else { return }
+            await app?.logout(forget: false)
         } catch {
+            guard ticket == jobsRevision else { return }
             self.error = "Нет связи с компьютером."
         }
     }
@@ -235,7 +261,10 @@ final class StudioModel {
         guard incoming >= version, let values = result["values"] as? [String: Any] else { return }
         version = incoming
         var next = StudioDraft(json: values)
+        next.apply(inflight)
         next.apply(pending)
+        if next.model != draft.model { unfinishedNumbers = [:] }
+        next.apply(unfinishedNumbers)
         if next != draft { draft = next }
     }
 
@@ -247,13 +276,32 @@ final class StudioModel {
 
     /// Правка черновика: сразу на экране, на сервер — через мгновение одной пачкой.
     func edit(_ change: (inout StudioDraft) -> Void) {
-        let before = draft.values
+        let before = draft
+        let wasIncomplete = hasUnfinishedNumber
         change(&draft)
-        for (key, value) in draft.values where (before[key] as? NSObject)?.isEqual(value) != true {
+        let oldValues = before.values
+        for (key, value) in draft.values {
+            // Сравниваем и сохраняем набранные цифры до преобразования ширины и высоты в Int.
+            let textField: KeyPath<StudioDraft, String>?
+            switch key {
+            case "width": textField = \.width
+            case "height": textField = \.height
+            case "seed": textField = \.seed
+            default: textField = nil
+            }
+            if let textField {
+                guard draft[keyPath: textField] != before[keyPath: textField] else { continue }
+                if !draft.isCompleteNumber(key) {
+                    unfinishedNumbers[key] = draft[keyPath: textField]
+                    continue
+                }
+            } else if (oldValues[key] as? NSObject)?.isEqual(value) == true { continue }
+            unfinishedNumbers.removeValue(forKey: key)
             pending[key] = value
         }
-        if isPreview { pending = [:] }
-        guard !pending.isEmpty else { return }
+        if loop, wasIncomplete != hasUnfinishedNumber { pauseChanged = true }
+        if isPreview { pending = [:]; pauseChanged = false }
+        guard !pending.isEmpty || pauseChanged else { return }
         flushTask?.cancel()
         flushTask = Task {
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -262,19 +310,38 @@ final class StudioModel {
         }
     }
 
-    func flush() async {
-        guard ready, !writing, let api else { return }
-        writing = true
-        defer { writing = false }
-        while !pending.isEmpty {
+    @discardableResult
+    func flush() async -> Bool {
+        if let writer { return await writer.value }
+        guard ready else { return false }
+        if pending.isEmpty, !pauseChanged { return true }
+        guard let api else { return false }
+        let task = Task { await self.writeSettings(api) }
+        writer = task
+        return await task.value
+    }
+
+    private func writeSettings(_ api: APIClient) async -> Bool {
+        defer { if !Task.isCancelled { writer = nil } }
+        while !pending.isEmpty || pauseChanged {
+            guard !Task.isCancelled else { return false }
             let patch = pending
             pending = [:]
+            inflight = patch
+            let changed = pauseChanged
+            pauseChanged = false
             do {
-                let result = try await api.json("/api/images/settings", method: "PATCH",
-                                                body: ["values": patch, "source_tab": tab])
+                var body: [String: Any] = ["values": patch, "source_tab": tab]
+                if loop && hasUnfinishedNumber { body["pause_loop"] = true }
+                let result = try await api.json("/api/images/settings", method: "PATCH", body: body)
+                guard !Task.isCancelled else { return false }
+                inflight = [:]
                 accept(result)
                 syncError = nil
             } catch {
+                guard !Task.isCancelled else { return false }
+                inflight = [:]
+                if changed { pauseChanged = true }
                 pending = patch.merging(pending) { _, newer in newer }
                 syncError = "Нет синхронизации настроек. Повторяю…"
                 flushTask = Task {
@@ -282,9 +349,14 @@ final class StudioModel {
                     guard !Task.isCancelled else { return }
                     await self.flush()
                 }
-                return
+                return false
             }
         }
+        return true
+    }
+
+    private var hasUnfinishedNumber: Bool {
+        unfinishedNumbers["seed"] != nil || (draft.size == "custom" && !unfinishedNumbers.isEmpty)
     }
 
     /// Смена чекпоинта: сервер подставляет сохранённый профиль его движка.
@@ -298,7 +370,7 @@ final class StudioModel {
         guard let api else { return }
         switching = true
         defer { switching = false }
-        await flush()
+        guard await flush() else { return }
         do {
             accept(try await api.json("/api/images/settings", method: "PATCH",
                                       body: ["values": ["model": model], "source_tab": tab]))
@@ -324,9 +396,10 @@ final class StudioModel {
         busy = true
         error = nil
         defer { busy = false }
-        await flush()
+        let parameters = draft.parameters
+        guard await flush() else { return }
         do {
-            let result = try await api.json("/api/images", method: "POST", body: draft.parameters, timeout: 30)
+            let result = try await api.json("/api/images", method: "POST", body: parameters, timeout: 30)
             if let raw = result["job"] as? [String: Any], let job = StudioJob(json: raw) {
                 jobs.removeAll { $0.id == job.id }
                 jobs.insert(job, at: 0)
@@ -341,7 +414,8 @@ final class StudioModel {
 
     /// Остановить задание: идущее (по умолчанию) или любое из очереди.
     func stop(_ target: StudioJob? = nil) async {
-        guard let job = target ?? pendingJob else { return }
+        guard let job = target ?? pendingJob, stopping.insert(job.id).inserted else { return }
+        defer { stopping.remove(job.id) }
         Haptics.tap()
         if isPreview {
             jobs.removeAll { $0.id == job.id }
@@ -351,7 +425,6 @@ final class StudioModel {
         guard let api else { return }
         do {
             _ = try await api.json("/api/images/\(APIClient.pathSafe(job.id))/stop", method: "POST", timeout: 30)
-            loop = false
             await refreshJobs()
         } catch {
             self.error = (error as? APIError)?.message ?? "Не удалось остановить генерацию."
@@ -361,6 +434,7 @@ final class StudioModel {
     /// Непрерывная генерация: новый арт сразу после готового, с текущими настройками.
     func toggleLoop() async {
         let enabled = !loop
+        guard !enabled || valid else { return }
         Haptics.tap()
         loopRevision = max(Int(Date().timeIntervalSince1970 * 1000), loopRevision + 1)
         let revision = loopRevision
@@ -371,7 +445,10 @@ final class StudioModel {
         guard let api else { return }
         if enabled {
             remember(draft.prompt)
-            await flush()
+            guard await flush() else {
+                if revision == loopRevision { loop = false }
+                return
+            }
         }
         guard revision == loopRevision else { return }
         var body: [String: Any] = ["enabled": enabled, "paused": enabled && !valid, "revision": revision]
@@ -380,12 +457,15 @@ final class StudioModel {
             let result = try await api.json("/api/images/loop", method: "PUT", body: body, timeout: 30)
             if revision == loopRevision {
                 loop = (result["enabled"] as? Bool) == true
+                loopPaused = (result["paused"] as? Bool) == true
                 if enabled { selectedID = nil }
             }
         } catch {
             if revision == loopRevision {
                 self.error = (error as? APIError)?.message ?? "Не удалось переключить цикл."
-                loop = false
+                loop = !enabled
+                loopPending = false
+                await refreshJobs()
             }
         }
     }
@@ -494,7 +574,6 @@ final class StudioModel {
                 return
             }
         }
-        hidden.insert(job.id)
         jobs.removeAll { $0.id == job.id }
         showUndo(.single(job))
     }
@@ -506,33 +585,37 @@ final class StudioModel {
         defer { deleting = false }
         let removable = jobs.filter { !$0.favorite && ["done", "error", "cancelled"].contains($0.status) }
         var batch = "preview"
+        var count = removable.count
         if !isPreview {
             guard let api else { return }
             do {
                 let result = try await api.json("/api/images/history", method: "DELETE", timeout: 30)
                 batch = result["batch"] as? String ?? ""
+                count = StudioValue.int(result["count"]) ?? count
             } catch {
                 self.error = (error as? APIError)?.message ?? "Не удалось очистить историю."
                 Haptics.error()
                 return
             }
         }
-        removable.forEach { hidden.insert($0.id) }
         jobs.removeAll { job in removable.contains { $0.id == job.id } }
         selectedID = nil
-        showUndo(.batch(batch, removable.count))
+        showUndo(.batch(batch, count))
     }
 
     var clearableCount: Int {
         jobs.filter { !$0.favorite && ["done", "error", "cancelled"].contains($0.status) }.count
     }
 
+    var historyMayBeTruncated: Bool { jobs.count >= 100 }
+
     func restore() async {
-        guard let undo else { return }
-        self.undo = nil
+        guard let undo, !deleting else { return }
+        deleting = true
+        defer { deleting = false }
         Haptics.tap()
         if isPreview {
-            hidden = []
+            self.undo = nil
             loadPreview()
             return
         }
@@ -541,16 +624,16 @@ final class StudioModel {
             switch undo {
             case .single(let job):
                 let result = try await api.json("/api/images/\(APIClient.pathSafe(job.id))/restore", method: "POST")
-                hidden.remove(job.id)
                 if let raw = result["job"] as? [String: Any], let restored = StudioJob(json: raw) {
+                    jobs.removeAll { $0.id == restored.id }
                     jobs.append(restored)
                     jobs.sort { $0.created > $1.created }
                 }
             case .batch(let batch, _):
-                let result = try await api.json("/api/images/history/\(APIClient.pathSafe(batch))/restore", method: "POST")
-                ((result["restored"] as? [String]) ?? []).forEach { hidden.remove($0) }
+                _ = try await api.json("/api/images/history/\(APIClient.pathSafe(batch))/restore", method: "POST")
                 await refreshJobs()
             }
+            self.undo = nil
         } catch {
             self.error = (error as? APIError)?.message ?? "Не удалось вернуть арт."
         }
@@ -683,6 +766,7 @@ final class StudioModel {
     // MARK: - Снимки для симулятора
 
     func loadPreview() {
+        historyReady = true
         config = StudioConfig()
         config?.online = true
         config?.models = ["anima_baseV10.safetensors", "anima-3.8B-v1.1.safetensors",

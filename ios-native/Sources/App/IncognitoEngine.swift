@@ -40,7 +40,7 @@ extension AppModel {
             activeChatID = id
             return id
         } catch let error as APIError where error.status == 401 {
-            await logout()
+            await logout(forget: false)
             return nil
         } catch {
             sendError = (error as? APIError)?.message ?? "Не удалось начать сессию инкогнито."
@@ -49,8 +49,33 @@ extension AppModel {
         }
     }
 
+    /// Сессия «Инкогнито» с моделью телефона: живёт только в памяти приложения, ПК о ней не знает.
+    func startPhoneTemporary(model: String) {
+        let id = PhoneService.incognito + "phone_" + UUID().uuidString.lowercased()
+        var summary = ChatSummary(id: id, title: "Инкогнито", updatedAt: Date().timeIntervalSince1970 * 1000, modelID: model)
+        summary.temporary = true
+        chats.insert(summary, at: 0)
+        chatMeta[id] = ChatMeta(overrides: draftOverrides, branch: "main")
+        draftOverrides = [:]
+        rawChats[id] = RawChat(messages: [], updatedAt: 0, title: "Инкогнито")
+        thread = []
+        threadChatID = id
+        threadState = .loaded
+        activeChatID = id
+        persistPhone(id, dirty: false)
+    }
+
     /// Закрывает временную сессию на сервере и забывает её на телефоне.
     func closeTemporary(_ id: String) {
+        let here = store.chats[id]?.isTemporary == true
+        if here {
+            stopRun(id)
+            stopIdleWork()
+            phone.forget(id)
+            store.remove(id)
+            rawChats[id] = nil
+            summaryDrafts[id] = nil
+        }
         chats.removeAll { $0.id == id }
         lives[id] = nil
         liveRaw[id] = nil
@@ -61,7 +86,7 @@ extension AppModel {
         contextUsage[id] = nil
         askedHere.remove(id)
         unread.remove(id)
-        guard preview == nil, let api else { return }
+        guard preview == nil, !here, let api else { return }
         Task {
             _ = try? await api.json("/api/temporary-chats/\(APIClient.pathSafe(id))/close", method: "POST", timeout: 45)
         }

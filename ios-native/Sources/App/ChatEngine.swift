@@ -50,6 +50,7 @@ extension AppModel {
             await loadSettings()
             await refreshModels()
             await syncPhoneChats()
+            await refreshPhoneMemory()
         }
         restartEvents()
     }
@@ -123,7 +124,15 @@ extension AppModel {
     }
 
     func selectModel(_ id: String) async {
+        // Модель телефона грузится сразу, пока пишется вопрос; после ухода на другую отсчёт до выгрузки короче.
+        defer { phone.rearm() }
+        phone.preload(id)
         guard id != activeModelID else { return }
+        if let chatID = activeChatID, store.chats[chatID]?.isTemporary == true, !PhoneModelID.isPhone(id) {
+            sendError = "Эта сессия инкогнито есть только на телефоне. Выберите модель телефона или начните новую сессию."
+            Haptics.error()
+            return
+        }
         // Отклик даёт само место выбора (строка списка — `Haptics.selection`): второй подряд не нужен.
         guard let chatID = activeChatID, let index = chats.firstIndex(where: { $0.id == chatID }) else {
             draftModel = id
@@ -132,17 +141,21 @@ extension AppModel {
         }
         let previous = chats[index].modelID
         chats[index].modelID = id
-        if var local = store.chats[chatID] {
-            local.model = id
-            store.put(local)
-        }
         // Без связи модель меняется только в копии на телефоне; на ПК уйдёт со снимком чата.
-        guard preview == nil, !offline, let api else { return }
+        let later = offline
+        store.settle(chatID) { local in
+            local.model = id
+            if later, !local.isTemporary { local.dirty = true }
+        }
+        guard preview == nil, !offline, let api, store.chats[chatID]?.isTemporary != true else { return }
+        // Сессии на ПК ещё нет — модель уйдёт вместе с ней.
+        if let local = store.chats[chatID], local.serverUpdatedAt == 0 { return }
         do {
             _ = try await api.json("/api/chats/\(APIClient.pathSafe(chatID))/metadata", method: "PATCH",
                                    body: ["model_id": id])
         } catch {
             if let position = chats.firstIndex(where: { $0.id == chatID }) { chats[position].modelID = previous }
+            store.settle(chatID) { $0.model = previous }
             sendError = (error as? APIError)?.message ?? "Не удалось сменить модель."
         }
     }
@@ -168,6 +181,10 @@ extension AppModel {
             if let cached = threadCache[id] { thread = cached }
             threadChatID = id
             threadState = .loaded
+            return
+        }
+        if store.chats[id]?.isTemporary == true {
+            showLocal(id)
             return
         }
         if offline {
@@ -208,7 +225,7 @@ extension AppModel {
         } catch is CancellationError {
             return
         } catch let error as APIError where error.status == 401 {
-            await logout()
+            await logout(forget: false)
         } catch {
             // Связь пропала — у чата телефона есть копия на самом телефоне.
             if activeChatID == id, lives[id] == nil, showLocal(id) { return }
@@ -246,7 +263,16 @@ extension AppModel {
 
     /// Принимает чат с сервера: параметры для отправки и сообщения для ленты.
     func apply(chat: [String: Any], to id: String) async {
-        chatMeta[id] = ChatMeta(overrides: ChatConfig.dict(chat["overrides"]),
+        guard ((chat["id"] as? String) ?? id) == id else { return }
+        // Ответ ПК, снятый раньше последней отправки отсюда, ничего нового не несёт.
+        let time = Self.updatedAt(chat)
+        if let local = store.chats[id], !local.dirty, time > 0, time < local.serverUpdatedAt {
+            showLocal(id)
+            return
+        }
+        // Выбор, сделанный без связи, на ПК ещё не ушёл — он главнее.
+        let kept = store.chats[id].flatMap { $0.overridesDirty ? $0.overrides : nil }
+        chatMeta[id] = ChatMeta(overrides: kept ?? ChatConfig.dict(chat["overrides"]),
                                 branch: ChatConfig.text(chat["active_branch_id"]) ?? "main",
                                 branches: ChatBranch.list(chat["branches"]))
         update(summary: id, from: chat)
@@ -257,16 +283,22 @@ extension AppModel {
             return
         }
         // На телефоне есть ответ, которого ПК ещё не видел, — показываем его и досылаем.
-        if let local = store.chats[id], local.dirty, !phoneRuns.contains(id) {
-            showLocal(id)
-            Task { await syncPhoneChats() }
+        if let local = store.chats[id], local.dirty {
+            if phoneRuns.contains(id) {
+                // Модель телефона как раз отвечает: правка и вопрос есть пока только здесь.
+                showMessages(id)
+            } else {
+                showLocal(id)
+                Task { await syncPhoneChats() }
+            }
             return
         }
         if chat["messages"] is [[String: Any]] {
             rawChats[id] = RawChat(messages: raw, updatedAt: Self.updatedAt(chat), title: ChatConfig.text(chat["title"]))
-            // Чаты моделей телефона держим и на телефоне — чтобы открывались без ПК.
-            if let model = ChatConfig.text(chat["model_id"]), PhoneModelID.isPhone(model) {
-                persistPhone(id, model: model, dirty: false)
+            // Чаты моделей телефона держим и на телефоне — чтобы открывались без ПК. Копия обновляется, и если сессию
+            // продолжила другая модель: иначе телефон не узнал бы, какой её знает ПК.
+            if let model = ChatConfig.text(chat["model_id"]), PhoneModelID.isPhone(model) || store.chats[id] != nil {
+                persistPhone(id, dirty: false, model: model)
             }
         }
         // Разбор Markdown длинного чата — вне главного потока, вместе со строчной разметкой последних ответов
@@ -276,6 +308,8 @@ extension AppModel {
             InlineMarkdown.warm(items.suffix(30))
             return items
         }.value
+        // Пока текст разбирался, могли задать вопрос — его в этом ответе ПК ещё нет.
+        if let pending = lives[id]?.pendingUserID, !raw.contains(where: { ($0["id"] as? String) == pending }) { return }
         // Ранние сообщения лента достраивает у верха (`MessageFeed.loadEarlier`): их строчная разметка — тоже заранее,
         // уже после показа и с низким приоритетом.
         let older = items.dropLast(30).suffix(90)
@@ -310,28 +344,24 @@ extension AppModel {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let onPhone = PhoneModelID.isPhone(activeModelID)
         guard !text.isEmpty || !attachments.isEmpty, onPhone || preview == nil else { return false }
-        if onPhone, !attachments.isEmpty {
-            // Картинки модель телефона видит, если рядом с ней скачан проектор зрения (mmproj).
-            let images = attachments.allSatisfy { $0.kind == .image }
-            if !images || phone.visionFile(for: PhoneModelID.file(of: activeModelID)) == nil {
-                sendError = images
-                    ? "Эта модель на телефоне не видит картинки: нет файла зрения. Добавьте его в «Модели на телефоне» (… у модели → «Добавить зрение») или выберите модель на ПК."
-                    : "Модель на телефоне понимает текст и картинки, но не файлы. Уберите файл или выберите модель на ПК."
-                Haptics.error()
-                return false
-            }
+        if onPhone, attachments.contains(where: { $0.kind == .video || $0.kind == .file }) {
+            sendError = "Модель на телефоне не смотрит видео. Уберите его или выберите модель на ПК."
+            Haptics.error()
+            return false
         }
         var isNew = activeChatID == nil
         if isNew, incognito {
-            // «Инкогнито» — временная сессия сервера; модели телефона и работа без ПК её не знают.
-            guard !onPhone, !offline else {
-                sendError = onPhone
-                    ? "Инкогнито работает с моделями компьютера и облака. Выключите режим или выберите другую модель."
-                    : "Инкогнито недоступно без связи с ПК."
-                Haptics.error()
-                return false
+            // «Инкогнито» — временная сессия сервера, а у модели телефона — только в памяти приложения.
+            if onPhone {
+                startPhoneTemporary(model: activeModelID)
+            } else {
+                guard !offline else {
+                    sendError = "Инкогнито недоступно без связи с ПК."
+                    Haptics.error()
+                    return false
+                }
+                guard await startTemporary(model: activeModelID) != nil else { return false }
             }
-            guard await startTemporary(model: activeModelID) != nil else { return false }
             isNew = false
         }
         let id = activeChatID ?? "chat_" + UUID().uuidString.lowercased()
@@ -397,7 +427,7 @@ extension AppModel {
             lives[id] = nil
             liveRaw[id] = nil
             if let failure = error as? APIError, failure.status == 401 {
-                await logout()
+                await logout(forget: false)
                 return false
             }
             sendError = (error as? APIError)?.message ?? "Не удалось отправить сообщение."
@@ -417,7 +447,7 @@ extension AppModel {
     func regenerate(_ message: FeedMessage) async {
         guard let id = activeChatID, lives[id] == nil, preview == nil else { return }
         if PhoneModelID.isPhone(activeModelID) {
-            sendError = "«Ответить заново» для моделей на телефоне появится в следующем обновлении."
+            await regenerateOnPhone(message)
             return
         }
         var live = LiveState()
@@ -435,11 +465,8 @@ extension AppModel {
     func edit(_ message: FeedMessage, text rawText: String) async -> Bool {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let id = activeChatID, lives[id] == nil, preview == nil else { return false }
-        if PhoneModelID.isPhone(activeModelID) {
-            sendError = "Правка сообщений для моделей на телефоне появится в следующем обновлении."
-            return false
-        }
         guard !text.isEmpty || !message.attachments.isEmpty else { return false }
+        if PhoneModelID.isPhone(activeModelID) { return await editOnPhone(message, text: text) }
         var live = LiveState()
         live.sending = true
         lives[id] = live
@@ -487,7 +514,7 @@ extension AppModel {
             lives[id] = nil
             liveRaw[id] = nil
             if let failure = error as? APIError, failure.status == 401 {
-                await logout()
+                await logout(forget: false)
                 return false
             }
             sendError = (error as? APIError)?.message ?? "Не удалось выполнить запрос."
@@ -499,6 +526,12 @@ extension AppModel {
     func stop() async {
         if let id = activeChatID, phoneRuns.contains(id), lives[id]?.stopping != true {
             stopOnPhone(id)
+            return
+        }
+        // Ответ модели телефона уже написан и только дописывается на экране — показать его сразу.
+        if let id = activeChatID, pendingFinish[id]?.here == true {
+            lives[id]?.stopping = true
+            finish(id, chat: nil, error: nil, notify: true, here: true)
             return
         }
         guard let id = activeChatID, lives[id] != nil, lives[id]?.stopping != true, let api else { return }
@@ -553,7 +586,7 @@ extension AppModel {
                         self.handle(event)
                     }
                 } catch let error as APIError where error.status == 401 {
-                    await self?.logout()
+                    await self?.logout(forget: false)
                     return
                 } catch is StreamDeltas.Gap {
                     // Дельта без базы: связь цела, сразу новое соединение — текст придёт целиком.
@@ -582,7 +615,7 @@ extension AppModel {
             eventsConnectedOnce = true
             return
         case "auth_expired":
-            Task { await logout() }
+            Task { await logout(forget: false) }
             return
         case "settings_updated":
             Task { await loadSettings() }
@@ -603,6 +636,7 @@ extension AppModel {
             return
         case "memory_updated":
             memoryRevision += 1
+            Task { await refreshPhoneMemory() }
             return
         case "knowledge_updated":
             knowledgeRevision += 1
@@ -618,7 +652,7 @@ extension AppModel {
         lastEventAt[id] = Date()
         switch type {
         case "chat_deleted":
-            store.remove(id)
+            dropPhoneSession(id)
             unread.remove(id)
             chats.removeAll { $0.id == id }
             lives[id] = nil
@@ -669,11 +703,12 @@ extension AppModel {
     }
 
     /// Ответ закончен или остановлен: убрать живую строку и показать сохранённые сообщения.
-    func finish(_ id: String, chat: [String: Any]?, error: String?, notify: Bool) {
+    /// `here` — сообщения уже записаны на самом телефоне (ответ его модели).
+    func finish(_ id: String, chat: [String: Any]?, error: String?, notify: Bool, here: Bool = false) {
         // Последний кусок текста ещё не допоказан — сначала плавно дописать его, потом закончить.
         if error == nil, id == activeChatID, let live = lives[id], !live.stopping,
            let raw = liveRaw[id], raw.text != live.text {
-            pendingFinish[id] = (chat: chat, notify: notify)
+            pendingFinish[id] = (chat: chat, notify: notify, here: here)
             startReveal()
             return
         }
@@ -699,7 +734,12 @@ extension AppModel {
             chats.insert(item, at: 0)
         }
         // Если сообщение так и не пришло (ошибка, ранний выход), дописанный ответ всё равно уходит.
-        if let chat {
+        if here {
+            Task {
+                await settleMessages(id)
+                dropSettled(id)
+            }
+        } else if let chat {
             Task {
                 await apply(chat: chat, to: id)
                 dropSettled(id)
@@ -814,7 +854,7 @@ extension AppModel {
         }
         for id in ready {
             guard let done = pendingFinish.removeValue(forKey: id), lives[id] != nil else { continue }
-            finish(id, chat: done.chat, error: nil, notify: done.notify)
+            finish(id, chat: done.chat, error: nil, notify: done.notify, here: done.here)
         }
         return more
     }
