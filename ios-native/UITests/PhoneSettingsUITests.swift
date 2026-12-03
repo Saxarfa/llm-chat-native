@@ -47,7 +47,8 @@ final class PhoneSettingsUITests: XCTestCase {
         XCTAssertTrue(actions.waitForExistence(timeout: 10), "у модели есть меню действий")
         sleep(1)
         actions.tap()
-        let settings = app.buttons["Настройки модели"].firstMatch
+        // Так же называется кнопка в шапке сессии за окном — нужна строка меню.
+        let settings = app.buttons.matching(NSPredicate(format: "label == 'Настройки модели' AND identifier != 'chat.parameters'")).firstMatch
         XCTAssertTrue(settings.waitForExistence(timeout: 5))
         settings.tap()
         // Страница модели телефона: имя и фото, промпт, рассуждения, контекст, зрение и MTP.
