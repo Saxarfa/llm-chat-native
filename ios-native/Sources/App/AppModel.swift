@@ -130,6 +130,7 @@ final class AppModel {
     /// Сообщение, удаление которого ждёт подтверждения.
     var pendingDelete: FeedMessage?
     /// Растут с событиями `memory_updated` / `knowledge_updated` — открытые окна перечитывают данные.
+    var presetRevision = 0
     var memoryRevision = 0
     var knowledgeRevision = 0
     /// Базы знаний аккаунта (для выбора в «Параметрах чата»).
@@ -204,6 +205,12 @@ final class AppModel {
     @ObservationIgnored var recentChatIDs: [String] = []
     /// Картинки модели, которые сейчас качаются: одна загрузка на арт, сколько бы мест её ни ждало.
     @ObservationIgnored var artLoads: [String: Task<UIImage?, Never>] = [:]
+    @ObservationIgnored var chatSync = ChatSync()
+    /// Очередь ждёт сверки кэша с сервером после возврата в сессию.
+    var checkingThread: [String: UUID] = [:]
+    @ObservationIgnored var modelRead = UUID()
+    @ObservationIgnored var settingsRead = UUID()
+    @ObservationIgnored var chatsRead = UUID()
     @ObservationIgnored var eventsTask: Task<Void, Never>?
     @ObservationIgnored var eventsConnectedOnce = false
     /// Последний текст потока; в `lives` переносится не чаще нескольких раз в секунду.
@@ -212,7 +219,7 @@ final class AppModel {
     /// Ответ закончен на сервере, но лента ещё дописывает его последний кусок.
     @ObservationIgnored var pendingFinish: [String: (chat: [String: Any]?, notify: Bool, here: Bool)] = [:]
     @ObservationIgnored var lastEventAt: [String: Date] = [:]
-    @ObservationIgnored var watching: Set<String> = []
+    @ObservationIgnored var watching: [String: UUID] = [:]
     /// Сессии, в которых ответ запросили с этого телефона: только их готовый ответ отмечается
     /// непрочитанным (ответы, начатые на сайте, точку не ставят).
     @ObservationIgnored var askedHere: Set<String> = []
@@ -325,6 +332,13 @@ final class AppModel {
         eventsTask?.cancel()
         eventsTask = nil
         eventsConnectedOnce = false
+        chatSync = ChatSync()
+        checkingThread = [:]
+        modelRead = UUID()
+        settingsRead = UUID()
+        chatsRead = UUID()
+        modelsLoading = false
+        chatsLoading = false
         if forget { await api?.logout() }
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -334,7 +348,7 @@ final class AppModel {
         liveRaw = [:]
         pendingFinish = [:]
         lastEventAt = [:]
-        watching = []
+        watching = [:]
         askedHere = []
         incognito = false
         unread = []
@@ -385,10 +399,14 @@ final class AppModel {
 
     func refreshChats() async {
         guard preview == nil, !offline, let api else { return }
+        let read = UUID()
+        chatsRead = read
         chatsLoading = true
-        defer { chatsLoading = false }
+        defer { if chatsRead == read { chatsLoading = false } }
         do {
-            let fresh = mergeLocal(try await api.chats())
+            let result = try await api.chats()
+            guard !Task.isCancelled, chatsRead == read else { return }
+            let fresh = mergeLocal(result)
             // Список мог уйти на сервер раньше, чем только что отправленный вопрос создал чат
             // (например, при возврате в приложение): такой чат не теряем и не закрываем —
             // иначе вопрос исчезал и открывался пустой чат (баг 13.11.2026).
@@ -397,7 +415,7 @@ final class AppModel {
             // Временную сессию («Инкогнито») сервер в списке не отдаёт — она остаётся, пока открыта.
             let creating = chats.filter { chat in
                 !known.contains(chat.id)
-                    && (chat.temporary || lives[chat.id] != nil
+                    && (chat.temporary || lives[chat.id] != nil || queued[chat.id]?.isEmpty == false
                         || (chat.id == activeChatID && now - chat.updatedAt < 120_000))
             }
             chats = creating + fresh
@@ -409,8 +427,9 @@ final class AppModel {
                 activeChatID = nil
             }
         } catch let error as APIError where error.status == 401 {
-            await logout(forget: false)
+            if chatsRead == read, !Task.isCancelled { await logout(forget: false) }
         } catch {
+            guard !Task.isCancelled, chatsRead == read else { return }
             chatsError = (error as? APIError)?.message ?? "Не удалось загрузить сессии."
         }
     }
@@ -454,14 +473,14 @@ final class AppModel {
             user = PreviewScene.user
             chats = PreviewScene.chats
             models = PreviewScene.modelOptions
-            draftModel = "gemma-26b-qat"
+            draftModel = "qwen4-35b-a3b"
             if scene == .parameters {
                 activeChatID = "7"
                 thread = PreviewScene.feed
                 threadState = .loaded
                 threadChatID = "7"
                 chatMeta["7"] = ChatMeta(overrides: [:], branch: "main")
-                settings.modelConfigs["gemma-26b-qat"] = ["temperature": 0.9]
+                settings.modelConfigs["qwen4-35b-a3b"] = ["temperature": 0.9]
             }
             if scene == .nano {
                 draftModel = "aistudio/gemini-3.1-flash-image"
@@ -545,7 +564,7 @@ final class AppModel {
             }
             if scene == .tools {
                 chatMeta["7"]?.overrides["knowledge"] = ["enabled": true, "collections": ["l1"], "strict": false] as [String: Any]
-                settings.modelConfigs["gemma-26b-qat"] = ["thinking": true]
+                settings.modelConfigs["qwen4-35b-a3b"] = ["thinking": true]
             }
             if [.studio, .studioSettings, .studioHistory, .studioArt].contains(scene) {
                 screen = .studio
@@ -573,6 +592,9 @@ final class AppModel {
 /// новые куски перерисовывают только строку живого ответа (`LiveAnswerView`), а не всё, что читает `lives`.
 @Observable
 final class LiveText {
+    var usage: ContextUsage?
+    var sources: [FeedSource] = []
+    var webSteps: [WebStep] = []
     var text = ""
     var blocks: [MarkdownBlock] = []
     var reasoning = ""

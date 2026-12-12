@@ -848,13 +848,17 @@ private struct LiveAnswerView: View {
         VStack(alignment: .leading, spacing: FeedMetrics.partGap) {
             // Шапка: статус до первых рассуждений и сами рассуждения — одна строка на одном месте, без сдвига.
             if headerPhase != nil || !live.reasoning.isEmpty {
-                ReasoningView(text: live.reasoning, modelName: model.activeModelName, spark: working, phase: headerPhase,
+                ReasoningView(text: live.reasoning, modelName: model.activeModelName, modelID: model.activeModelID,
+                              spark: working, phase: headerPhase,
                               memoryKey: model.activeChatID.map(ReasoningOpen.liveKey))
                     .transition(.identity)
             }
             if !live.blocks.isEmpty {
                 // Пока слова выводятся, новые проступают мягким краем; при паузе и в дописанном ответе — обычный текст.
-                MarkdownView(blocks: live.blocks, streaming: !done && !live.stopping && live.content.flowing, live: true)
+                MarkdownView(blocks: live.blocks, sources: live.content.sources, streaming: !done && !live.stopping && live.content.flowing, live: true)
+            }
+            if !live.content.sources.isEmpty || !live.content.webSteps.isEmpty {
+                SourcesButton(sources: live.content.sources, steps: live.content.webSteps)
             }
             ForEach(live.arts) { art in
                 ArtView(art: art)
@@ -1158,18 +1162,18 @@ private struct AssistantMessageView: View {
         VStack(alignment: .leading, spacing: FeedMetrics.partGap) {
             if !message.reasoning.isEmpty {
                 ReasoningView(text: message.reasoning,
-                              modelName: message.model.isEmpty ? nil : ChatConfig.modelName(message.model, profiles: model.settings.modelProfiles),
-                              memoryKey: message.id)
+                              modelName: message.model.isEmpty ? nil : model.settings.modelName(message.model),
+                              modelID: message.model, level: message.contextLevel, memoryKey: message.id)
             }
             if !message.blocks.isEmpty {
-                MarkdownView(blocks: message.blocks)
+                MarkdownView(blocks: message.blocks, sources: message.sources)
                     .modifier(AnswerMenu(message: message, canRegenerate: canRegenerate))
             }
             ForEach(message.arts) { art in
                 ArtView(art: art)
             }
-            if !message.sources.isEmpty {
-                SourcesButton(sources: message.sources)
+            if !message.sources.isEmpty || !message.webSteps.isEmpty {
+                SourcesButton(sources: message.sources, steps: message.webSteps)
             }
             if !message.error.isEmpty {
                 // Ошибка генерации — только здесь (в тексте ответа её больше нет), как `inline-error` на сайте.
@@ -1437,7 +1441,7 @@ private struct AnswerMoreMenu: View {
     var body: some View {
         Menu {
             if !message.model.isEmpty {
-                Text("Ответила: " + ChatConfig.modelName(message.model, profiles: model.settings.modelProfiles))
+                Text("Ответила: " + model.settings.modelName(message.model))
             }
             Button {
                 Task { await model.forkBranch(at: message) }
@@ -1468,6 +1472,8 @@ private struct ReasoningView: View {
     let text: String
     /// Имя ответившей модели; без него подпись — «Размышления».
     var modelName: String?
+    let modelID: String
+    let level: ContextLevel?
     /// Идёт рассуждение: «Атом» живой.
     var spark = false
     /// Начальный этап ответа до первого фрагмента рассуждений.
@@ -1491,8 +1497,11 @@ private struct ReasoningView: View {
     /// Рассуждение закончилось на глазах — итоговая подпись собирается по буквам.
     @State private var celebrate = false
 
-    init(text: String, modelName: String? = nil, spark: Bool = false, phase: String? = nil, memoryKey: String? = nil) {
+    init(text: String, modelName: String? = nil, modelID: String = "", level: ContextLevel? = nil,
+         spark: Bool = false, phase: String? = nil, memoryKey: String? = nil) {
         self.text = text
+        self.modelID = modelID
+        self.level = level
         self.modelName = modelName
         self.spark = spark
         self.phase = phase
@@ -1515,7 +1524,11 @@ private struct ReasoningView: View {
                 }
             } label: {
                 HStack(spacing: FeedMetrics.statusSpacing) {
-                    AtomIndicator(size: FeedMetrics.statusLine, active: phase != nil || spark, orbits: true)
+                    if !modelID.isEmpty, phase == nil, !spark, !thinkingLabel {
+                        ModelPortrait(modelID: modelID, size: FeedMetrics.statusLine, level: level)
+                    } else {
+                        AtomIndicator(size: FeedMetrics.statusLine, active: phase != nil || spark, orbits: true)
+                    }
                     Group {
                         if phase != nil || spark || thinkingLabel {
                             LivePhaseLabel(phase: phase)

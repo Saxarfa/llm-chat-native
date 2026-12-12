@@ -7,9 +7,22 @@ struct ServerSettings {
     var modelConfigs: [String: Any] = [:]
     var modelProfiles: [String: Any] = [:]
 
+    // Метаданные каталога не входят в профиль и никогда не отправляются в /api/settings.
+    var chatGPT: [String: ChatGPTModel] = [:]
+
+    func modelName(_ id: String) -> String {
+        if let name = chatGPT[id]?.name, ChatConfig.text(ChatConfig.dict(modelProfiles[id])["alias"]) == nil { return name }
+        return ChatConfig.modelName(id, profiles: modelProfiles)
+    }
+
+    func reasoning(_ id: String) -> ChatParameters.Reasoning? {
+        ChatParameters.reasoning(id, chatGPT: chatGPT[id])
+    }
+
     init() {}
 
-    init(json: [String: Any]) {
+    init(json: [String: Any], chatGPT: [String: ChatGPTModel] = [:]) {
+        self.chatGPT = chatGPT
         shared = ChatConfig.dict(json["settings"])
         modelConfigs = ChatConfig.dict(json["model_configs"])
         modelProfiles = PhoneProfiles.merged(ChatConfig.dict(json["model_profiles"]))
@@ -78,6 +91,26 @@ struct ChatBranch: Identifiable, Equatable {
     }
 }
 
+/// У разных моделей одной подписки могут быть разные уровни усилий (`/api/providers/hosted`).
+struct ChatGPTModel {
+    let name: String?
+    let levels: [Choice]
+    let fallback: String
+
+    init(_ entry: [String: Any] = [:]) {
+        let title = (entry["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        name = title.isEmpty ? nil : title
+        let known = ChatParameters.claudeLevels
+        var seen = Set<String>()
+        let choices = (entry["efforts"] as? [Any] ?? []).compactMap { raw -> Choice? in
+            guard let value = raw as? String, seen.insert(value).inserted else { return nil }
+            return known.first { $0.value == value }
+        }
+        levels = choices.isEmpty ? known : choices
+        fallback = known.first { $0.value == entry["default_effort"] as? String }?.value ?? "high"
+    }
+}
+
 struct ModelOption: Identifiable, Equatable {
     enum Group: Int, CaseIterable {
         /// `claude` — модели Claude по API (с 0.17): в окне выбора они первые, как у приложения Claude.
@@ -106,7 +139,7 @@ struct ModelOption: Identifiable, Equatable {
 /// `hostedProviders`/`hostedName` в `domain.ts`; модель — `<сервис>/<id каталога>`.
 /// Ключи и выбор моделей настраиваются на сайте; приложение только показывает включённые модели.
 enum HostedService: String, CaseIterable {
-    case nvidia, openrouter, groq, claude, gemini
+    case nvidia, openrouter, groq, claude, chatgpt, gemini
 
     var title: String {
         switch self {
@@ -114,6 +147,7 @@ enum HostedService: String, CaseIterable {
         case .openrouter: return "OpenRouter"
         case .groq: return "Groq"
         case .claude: return "Claude"
+        case .chatgpt: return "ChatGPT"
         case .gemini: return "Google"
         }
     }
@@ -129,6 +163,11 @@ enum HostedService: String, CaseIterable {
         if let slash = id.firstIndex(of: "/") {
             let rest = id[id.index(after: slash)...]
             if rest.hasPrefix("claude-") { return claudeName(String(rest.dropFirst("claude-".count))) }
+            if id.hasPrefix("chatgpt/"), rest.lowercased().hasPrefix("gpt-") {
+                return rest.split(separator: "-").map { part in
+                    part.lowercased() == "gpt" ? "GPT" : part.prefix(1).uppercased() + part.dropFirst()
+                }.joined(separator: "-")
+            }
         }
         let last = id.split(separator: "/").last.map(String.init) ?? id
         var name = String(last.split(separator: ":", maxSplits: 1).first ?? Substring(last))
@@ -181,7 +220,7 @@ enum HostedService: String, CaseIterable {
 /// Перенос логики сайта (`frontend/src/domain.ts`, `store.ts: inferencePayload`):
 /// какие параметры уходят серверу вместе с сообщением. Менять только вместе с сайтом.
 enum ChatConfig {
-    static let fallbackModel = "muse-glimmer-30b"
+    static let fallbackModel = "qwen4-35b-a3b"
 
     static let defaultPrompt = ""
 
@@ -224,10 +263,7 @@ enum ChatConfig {
     ]
 
     private static let localNames: [String: String] = [
-        "qwen-3.6-35b-a3b-mtp": "Qwen 3.6 35B-A3B MTP",
-        "gemma-4-e4b-uncensored": "Gemma 4 E4B Uncensored",
-        "gemma-12b-uncensored": "Gemma 12B Abliterix",
-        "gemma-26b-uncensored": "Gemma 26B Abliterix V6",
+        "qwen4-35b-a3b": "Qwen4 35B-A3B",
     ]
 
     // MARK: - Разбор JSON
@@ -297,8 +333,8 @@ enum ChatConfig {
         if model.hasPrefix("aistudio/") {
             return ["temperature": 1, "top_p": 0.95, "top_k": 64, "thinking": true, "max_tokens": -1]
         }
-        // Сервер не передаёт параметры выборки этим двум сервисам.
-        if model.hasPrefix("claude/") || model.hasPrefix("gemini/") {
+        // Сервер не передаёт параметры выборки этим сервисам.
+        if model.hasPrefix("claude/") || model.hasPrefix("gemini/") || model.hasPrefix("chatgpt/") {
             return ["thinking": true, "max_tokens": -1]
         }
         // Облачные сервисы, как `modelDefaults` в `domain.ts`: Groq — без штрафов (отвергает лишние поля).
@@ -310,27 +346,17 @@ enum ChatConfig {
                     "thinking": true, "max_tokens": -1]
         }
         switch model {
-        case "gemma-12b-uncensored":
-            return ["temperature": 0.7, "top_p": 0.9, "min_p": 0.05, "top_k": 64, "repeat_penalty": 1]
-        case "gemma-26b-uncensored":
-            return ["temperature": 1, "top_p": 0.95, "min_p": 0, "top_k": 64, "repeat_penalty": 1]
-        case "gemma-4-e4b-uncensored":
-            return ["temperature": 1, "top_p": 0.95, "min_p": 0, "top_k": 64, "repeat_penalty": 1,
-                    "presence_penalty": 0, "frequency_penalty": 0, "thinking": true, "max_tokens": -1]
-        case "qwen-3.6-35b-a3b-mtp":
+        // Карточка Qwen4, режим с рассуждениями (без них — `qwenInstruct`), как `modelDefaults` в `domain.ts`.
+        case "qwen4-35b-a3b":
             return ["temperature": 1, "top_p": 0.95, "min_p": 0, "top_k": 20, "repeat_penalty": 1,
-                    "presence_penalty": 1.5, "frequency_penalty": 0, "max_tokens": -1, "thinking": true]
-        // Карточка Qwen 3.8: режим с рассуждениями (без них — `qwen38Instruct`), как `modelDefaults` в `domain.ts`.
-        case "qwen-3.8-27b-it":
-            return ["temperature": 1, "top_p": 0.95, "min_p": 0, "top_k": 20, "repeat_penalty": 1,
-                    "presence_penalty": 0, "frequency_penalty": 0]
+                    "presence_penalty": 0, "frequency_penalty": 0, "max_tokens": -1]
         default:
             return [:]
         }
     }
 
-    /// Qwen 3.8 с выключенными рассуждениями: значения из карточки модели.
-    private static let qwen38Instruct: [String: Any] = [
+    /// Qwen4 с выключенными рассуждениями: значения из карточки модели.
+    private static let qwenInstruct: [String: Any] = [
         "temperature": 0.7, "top_p": 0.8, "min_p": 0, "top_k": 20, "repeat_penalty": 1,
         "presence_penalty": 1.5, "frequency_penalty": 0,
     ]
@@ -366,16 +392,16 @@ enum ChatConfig {
 
     private static let levelOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
-    /// Уровень Gemini API (`reasoningStrength` сайта): при выключенных рассуждениях — самый слабый, иначе выбранный
+    /// Уровень Gemini API и ChatGPT (`reasoningStrength` сайта): при выключенных рассуждениях — самый слабый, иначе выбранный
     /// или ближайший ниже него (самый слабый, если ниже нет); без выбора — уровень модели по умолчанию.
-    private static func geminiStrength(_ gemini: (levels: [Choice], fallback: String), saved: [String: Any]) -> String {
-        let levels = gemini.levels.map(\.value)
-        if (saved["thinking"] as? Bool) == false { return levels.first ?? gemini.fallback }
-        var chosen = text(saved["reasoning_strength"]) ?? gemini.fallback
-        if !levelOrder.contains(chosen) { chosen = gemini.fallback }
+    private static func nearestStrength(_ options: (levels: [Choice], fallback: String), saved: [String: Any]) -> String {
+        let levels = options.levels.map(\.value)
+        if (saved["thinking"] as? Bool) == false { return levels.first ?? options.fallback }
+        var chosen = text(saved["reasoning_strength"]) ?? options.fallback
+        if !levelOrder.contains(chosen) { chosen = options.fallback }
         if levels.contains(chosen) { return chosen }
         let rank = levelOrder.firstIndex(of: chosen) ?? 0
-        return levels.last { (levelOrder.firstIndex(of: $0) ?? 0) < rank } ?? levels.first ?? gemini.fallback
+        return levels.last { (levelOrder.firstIndex(of: $0) ?? 0) < rank } ?? levels.first ?? options.fallback
     }
 
     /// Итоговые параметры модели: общие умолчания ← умолчания модели ← профиль ← параметры чата.
@@ -392,8 +418,8 @@ enum ChatConfig {
         // `null` на сервере — значение сброшено: действует профиль.
         let saved = dict(settings.modelConfigs[model]).merging(dict(overrides[model])) { _, new in new }
             .filter { !($0.value is NSNull) }
-        if model == "qwen-3.8-27b-it", (saved["thinking"] as? Bool) == false {
-            config.merge(qwen38Instruct) { _, new in new }
+        if model == "qwen4-35b-a3b", (saved["thinking"] as? Bool) == false {
+            config.merge(qwenInstruct) { _, new in new }
         }
         config.merge(saved) { _, new in new }
 
@@ -401,8 +427,11 @@ enum ChatConfig {
             config["reasoning_strength"] = reasoningStrength(model, saved: saved)
         } else if model.hasPrefix("claude/") {
             config["reasoning_strength"] = claudeStrength(saved: saved)
+        } else if model.hasPrefix("chatgpt/") {
+            let metadata = settings.chatGPT[model] ?? ChatGPTModel()
+            config["reasoning_strength"] = nearestStrength((metadata.levels, metadata.fallback), saved: saved)
         } else if let gemini = ChatParameters.geminiLevels[model] {
-            config["reasoning_strength"] = geminiStrength(gemini, saved: saved)
+            config["reasoning_strength"] = nearestStrength(gemini, saved: saved)
         }
         // Длина ответа не ограничивается, как на сайте (`configFor` всегда ставит −1): сохранённый предел
         // из прежних версий приложения больше не уходит серверу. Предел есть только у моделей телефона.
@@ -413,7 +442,7 @@ enum ChatConfig {
         } else {
             config.removeValue(forKey: "nano_max_output_tokens")
         }
-        for retired in ["mirostat", "mirostat_tau", "mirostat_eta"] {
+        for retired in ["mirostat", "mirostat_tau", "mirostat_eta", "nano_stop_sequences"] {
             config.removeValue(forKey: retired)
         }
 
@@ -432,6 +461,17 @@ enum ChatConfig {
         return config
     }
 
+    static func connection(_ shared: [String: Any], serverURL: URL?) -> [String: String] {
+        // Адрес самого сайта означает «модель по умолчанию на сервере» — как пустая строка.
+        var endpoint = (shared["endpoint"] as? String) ?? ""
+        let own = (serverURL?.absoluteString ?? "") + "/v1"
+        let normalized = endpoint.hasSuffix("/") ? String(endpoint.dropLast()) : endpoint
+        if normalized == own || normalized == "http://localhost:8000/v1" || normalized == "http://127.0.0.1:8000/v1" {
+            endpoint = ""
+        }
+        return ["endpoint": endpoint, "apiKey": (shared["apiKey"] as? String) ?? ""]
+    }
+
     /// Тело `POST /api/chat/generate`. `overrides == nil` — параметры чата ещё не загружены:
     /// тогда поле не отправляется вовсе, чтобы сервер не затёр сохранённые.
     static func payload(chatID: String, model: String, settings: ServerSettings, overrides: [String: Any]?,
@@ -443,21 +483,15 @@ enum ChatConfig {
         // (`overrides[model]`, их ставит только сайт) не учитываются.
         var values = config(model: model, settings: settings, overrides: [:])
 
-        // Адрес самого сайта означает «модель по умолчанию на сервере» — как пустая строка.
-        var endpoint = (shared["endpoint"] as? String) ?? ""
-        let own = (serverURL?.absoluteString ?? "") + "/v1"
-        let normalized = endpoint.hasSuffix("/") ? String(endpoint.dropLast()) : endpoint
-        if normalized == own || normalized == "http://localhost:8000/v1" || normalized == "http://127.0.0.1:8000/v1" {
-            endpoint = ""
-        }
-        values["endpoint"] = endpoint
-        values["apiKey"] = (shared["apiKey"] as? String) ?? ""
+        values.merge(connection(shared, serverURL: serverURL)) { _, new in new }
 
         let mode = text(over["searchMode"]) ?? text(shared["searchMode"]) ?? "auto"
-        // Как `inferencePayload`: выключатель решает только у моделей с выключателем (`reasoningKind == 'toggle'`);
-        // у моделей с уровнями (AI Studio, Claude, Gemini API) рассуждения включены, глубину задаёт `reasoning_strength`.
+        // Qwen4 сочетает выключатель и уровни; у облачных моделей с уровнями выключателя нет.
         var thinking = true
-        if case .toggle? = ChatParameters.reasoning(model) {
+        if ChatParameters.usesEffort(model) {
+            thinking = (values["thinking"] as? Bool) ?? (over["thinking"] as? Bool) ?? true
+            values["reasoning_effort"] = ChatParameters.effort(values)
+        } else if case .toggle? = settings.reasoning(model) {
             thinking = (values["thinking"] as? Bool) ?? (over["thinking"] as? Bool) ?? true
         }
 
@@ -483,5 +517,20 @@ enum ChatConfig {
         ]
         if let overrides { body["overrides"] = overrides }
         return body
+    }
+}
+
+extension ModelOption {
+    static func refreshed(_ fresh: [Self], previous: [Self], local: Bool, studio: Bool, hosted: Bool) -> [Self] {
+        let freshIDs = Set(fresh.map(\.id))
+        return fresh + previous.filter { item in
+            guard !freshIDs.contains(item.id) else { return false }
+            switch item.group {
+            case .local: return !local
+            case .studio: return !studio
+            case .hosted, .claude: return !hosted
+            case .phone: return false
+            }
+        }
     }
 }

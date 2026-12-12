@@ -105,9 +105,9 @@ enum ChatParameters {
     static func supported(_ model: String, _ key: String) -> Bool {
         if key == "max_tokens" || isNano(model) { return false }
         if model == "aistudio/gemini-4-argon" || model == "aistudio/gemini-4-carbon" { return false }
-        // Облачные сервисы: Groq не принимает штрафы, Claude и Google — без параметров выборки.
+        // Облачные сервисы: Groq не принимает штрафы, Claude, ChatGPT и Google — без параметров выборки.
         if model.hasPrefix("groq/") { return ["temperature", "top_p"].contains(key) }
-        if model.hasPrefix("claude/") || model.hasPrefix("gemini/") { return false }
+        if model.hasPrefix("claude/") || model.hasPrefix("gemini/") || model.hasPrefix("chatgpt/") { return false }
         if HostedService.of(model) != nil {
             return ["temperature", "top_p", "presence_penalty", "frequency_penalty"].contains(key)
         }
@@ -142,10 +142,26 @@ enum ChatParameters {
         "aistudio/gemini-4-carbon": [Choice("low", "Низкий"), Choice("medium", "Средний"), Choice("high", "Высокий")],
     ]
 
-    private static let toggleModels: Set<String> = [
-        "gemma-31b-iq3", "gemma-26b-uncensored", "gemma-26b-qat", "gemma-12b-uncensored",
-        "gemma-4-e4b-uncensored", "qwen-3.8-27b-it", "qwen-3.6-35b-a3b-mtp",
-    ]
+    // У Qwen4 выключение не стирает последний уровень. «off» существует только в интерфейсе.
+    private static let qwenLevels = [Choice("off", "Без рассуждений"), Choice("low", "Лёгкие"),
+                                     Choice("high", "Глубокие"), Choice("xhigh", "Максимальные")]
+
+    static func usesEffort(_ id: String) -> Bool { id == "qwen4-35b-a3b" }
+
+    static func effort(_ config: [String: Any]) -> String {
+        let chosen = config["reasoning_effort"] as? String
+        return qwenLevels.dropFirst().first { $0.value == chosen }?.value ?? "high"
+    }
+
+    static func level(_ id: String, config: [String: Any]) -> String {
+        guard usesEffort(id) else { return ChatConfig.text(config["reasoning_strength"]) ?? "high" }
+        return config["thinking"] as? Bool == false ? "off" : effort(config)
+    }
+
+    static func levelPatch(_ id: String, value: String, config: [String: Any]) -> [String: Any] {
+        guard usesEffort(id) else { return ["thinking": true, "reasoning_strength": value] }
+        return ["thinking": value != "off", "reasoning_effort": value == "off" ? effort(config) : value]
+    }
 
     /// Усилия Claude (`output_config.effort`, `claudeLevels` сайта). Каталог у моделей разный — уровень, которого
     /// у модели нет, сервер опускает до ближайшего ниже, поэтому список один для всех.
@@ -178,14 +194,13 @@ enum ChatParameters {
         return table
     }()
 
-    static func reasoning(_ model: String) -> Reasoning? {
+    static func reasoning(_ model: String, chatGPT: ChatGPTModel? = nil) -> Reasoning? {
+        if usesEffort(model) { return .levels(qwenLevels) }
+        if model.hasPrefix("chatgpt/") { return .levels(chatGPT?.levels ?? claudeLevels) }
         if let levels = studioLevels[model] { return .levels(levels) }
         if model.hasPrefix("claude/") { return .levels(claudeLevels) }
         if let gemini = geminiLevels[model] { return .levels(gemini.levels) }
-        if toggleModels.contains(model) || HostedService.of(model) != nil { return .toggle }
-        if model == "muse-glimmer-30b" {
-            return .levels([Choice("low", "Минимальные"), Choice("medium", "Средние"), Choice("high", "Высокие"), Choice("xhigh", "Максимальные")])
-        }
+        if HostedService.of(model) != nil { return .toggle }
         return nil
     }
 

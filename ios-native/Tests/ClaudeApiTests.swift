@@ -94,8 +94,8 @@ final class ClaudeApiTests: XCTestCase {
 
     func testGenerationSettingsOnlyWhereSupported() {
         // Длины ответа нет ни у одной модели ПК и облака (сайт всегда шлёт −1); у телефона — есть.
-        XCTAssertFalse(ChatParameters.supported("gemma-26b-qat", "max_tokens"))
-        XCTAssertTrue(ChatParameters.supported("gemma-26b-qat", "top_k"))
+        XCTAssertFalse(ChatParameters.supported("qwen4-35b-a3b", "max_tokens"))
+        XCTAssertTrue(ChatParameters.supported("qwen4-35b-a3b", "top_k"))
         XCTAssertTrue(ChatParameters.allSpecs(for: "aistudio/gemini-4-argon", onPhone: false).isEmpty,
                       "у Gemini 4 Argon и Carbon параметров выборки нет")
         XCTAssertEqual(ChatParameters.allSpecs(for: "aistudio/gemini-4-hydrogen", onPhone: false).map(\.key),
@@ -103,8 +103,8 @@ final class ClaudeApiTests: XCTestCase {
         XCTAssertTrue(ChatParameters.allSpecs(for: "phone/model.gguf", onPhone: true).contains { $0.key == "max_tokens" })
 
         var settings = ServerSettings()
-        settings.modelConfigs["gemma-26b-qat"] = ["max_tokens": 512]
-        XCTAssertEqual(ChatParameters.number(ChatConfig.config(model: "gemma-26b-qat", settings: settings,
+        settings.modelConfigs["qwen4-35b-a3b"] = ["max_tokens": 512]
+        XCTAssertEqual(ChatParameters.number(ChatConfig.config(model: "qwen4-35b-a3b", settings: settings,
                                                                overrides: [:])["max_tokens"]), -1,
                        "сохранённый в прежних версиях предел больше не уходит серверу")
         settings.modelConfigs["phone/model.gguf"] = ["max_tokens": 512]
@@ -112,9 +112,9 @@ final class ClaudeApiTests: XCTestCase {
                                                                overrides: [:])["max_tokens"]), 512)
     }
 
-    /// Как `configFor` на сайте: значения карточки Qwen 3.8 для режима с рассуждениями и без них.
-    func testQwen38UsesModelCardValuesForEachMode() {
-        let qwen = "qwen-3.8-27b-it"
+    /// Как `configFor` на сайте: значения карточки Qwen4 для режима с рассуждениями и без них.
+    func testQwen4UsesModelCardValuesForEachMode() {
+        let qwen = "qwen4-35b-a3b"
         let thinking = ChatConfig.config(model: qwen, settings: ServerSettings(), overrides: [:])
         XCTAssertEqual(ChatParameters.number(thinking["temperature"]), 1)
         XCTAssertEqual(ChatParameters.number(thinking["top_k"]), 20)

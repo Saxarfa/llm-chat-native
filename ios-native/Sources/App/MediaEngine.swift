@@ -62,10 +62,17 @@ extension AppModel {
         attachmentsBusy = true
         defer { attachmentsBusy = false }
         let chosen = activeModelID
+        var failures: [String] = []
         for url in urls {
-            guard hasRoomForAttachment() else { break }
-            await addPrepared { try AttachmentPrep.file(at: url, model: chosen) }
+            guard draftAttachments.count < AttachmentPrep.limit else {
+                failures.append("Не больше \(AttachmentPrep.limit) вложений в одном сообщении.")
+                break
+            }
+            if let error = await addPrepared({ try AttachmentPrep.file(at: url, model: chosen) }) {
+                failures.append(urls.count == 1 ? error : "«\(url.lastPathComponent)»: \(error)")
+            }
         }
+        if !failures.isEmpty { sendError = failures.joined(separator: " ") }
     }
 
     func removeAttachment(_ item: DraftAttachment) {
@@ -79,14 +86,18 @@ extension AppModel {
     }
 
     /// Чтение и сжатие — вне главного потока.
-    private func addPrepared(_ make: @escaping @Sendable () throws -> DraftAttachment) async {
+    @discardableResult
+    private func addPrepared(_ make: @escaping @Sendable () throws -> DraftAttachment) async -> String? {
         do {
             let item = try await Task.detached(priority: .userInitiated) { try make() }.value
+            guard hasRoomForAttachment() else { return sendError }
             draftAttachments.append(item)
             Haptics.tap()
+            return nil
         } catch {
             sendError = (error as? AttachmentError)?.message ?? "Не удалось добавить вложение."
             Haptics.error()
+            return sendError
         }
     }
 

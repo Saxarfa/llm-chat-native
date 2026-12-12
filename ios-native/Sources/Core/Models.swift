@@ -87,6 +87,8 @@ struct ChatMessage {
     var variantIndex = 0
     /// Источники веб-поиска и баз знаний (`sources` сообщения, как «Источники ответа» на сайте).
     var sources: [FeedSource] = []
+    var webSteps: [WebStep] = []
+    var contextLevel = ContextLevel.normal
     /// Варианты продолжения разговора (`suggestions`, сервер пишет их последнему ответу).
     var suggestions: [String] = []
     /// Ошибка генерации (`metrics.error`): одна красная строка под ответом, как `inline-error` на сайте.
@@ -129,6 +131,7 @@ struct ChatMessage {
         let chosen = (json["current_variant_index"] as? NSNumber)?.intValue ?? (variants - 1)
         variantIndex = max(0, min(chosen, variants - 1))
         sources = FeedSource.list(json["sources"])
+        webSteps = WebStep.list(json["tool_events"])
         suggestions = ((json["suggestions"] as? [Any]) ?? []).compactMap { item in
             guard let text = (item as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
             return text
@@ -136,6 +139,7 @@ struct ChatMessage {
         let metrics = (json["metrics"] as? [String: Any]) ?? [:]
         error = ((metrics["error"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         truncated = (metrics["stopped_by_limit"] as? Bool) == true
+        contextLevel = ContextLevel(metrics: metrics)
     }
 
     static func attachmentKey(message: String, index: Int) -> String {
@@ -158,6 +162,8 @@ struct FeedMessage: Identifiable, Equatable {
     var variantCount = 0
     var variantIndex = 0
     var sources: [FeedSource] = []
+    var webSteps: [WebStep] = []
+    var contextLevel = ContextLevel.normal
     var suggestions: [String] = []
     var error = ""
     var truncated = false
@@ -181,6 +187,8 @@ struct FeedMessage: Identifiable, Equatable {
                 variantCount: message.variantCount,
                 variantIndex: message.variantIndex,
                 sources: isUser ? [] : message.sources,
+                webSteps: isUser ? [] : message.webSteps,
+                contextLevel: message.contextLevel,
                 suggestions: isUser ? [] : message.suggestions,
                 error: isUser ? "" : message.error,
                 truncated: !isUser && message.truncated
@@ -203,7 +211,8 @@ struct FeedSource: Identifiable, Equatable {
     private static let googleRedirect = "vertexaisearch.cloud.google.com"
 
     static func list(_ value: Any?) -> [FeedSource] {
-        ((value as? [[String: Any]]) ?? []).enumerated().compactMap { index, raw in
+        ((value as? [Any]) ?? []).enumerated().compactMap { index, item in
+            guard let raw = item as? [String: Any] else { return nil }
             let knowledge = (raw["kind"] as? String) == "knowledge"
             let link = web(raw["resolved_url"]).flatMap { isRedirect($0) ? nil : $0 } ?? web(raw["url"])
             let siteName = ((raw["site_name"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
@@ -211,21 +220,24 @@ struct FeedSource: Identifiable, Equatable {
             var host = ""
             if knowledge {
                 host = siteName
-            } else if let link, !isRedirect(link), let name = link.host {
-                host = bare(name)
             } else {
-                // Ссылка Google Search ведёт на переадресацию: сайт известен только по названию.
-                host = [title, siteName].map(bare).first(where: domainLike) ?? ""
+                let resolved = bare(raw["resolved_host"] as? String ?? "")
+                let direct = link.flatMap { isRedirect($0) ? nil : $0.host }.map(bare)
+                host = [resolved, direct ?? "", bare(title), bare(siteName)].first(where: domainLike) ?? ""
             }
-            guard knowledge || link != nil || !title.isEmpty else { return nil }
+            let resolved = (raw["resolved_title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let display = knowledge || resolved.isEmpty ? title : resolved
+            guard knowledge || link != nil || !display.isEmpty else { return nil }
             var note: String?
             if knowledge {
                 let heading = ((raw["heading"] as? String) ?? "").trimmingCharacters(in: .whitespaces)
                 let page = (raw["page"] as? NSNumber).map { "стр. \($0.intValue)" }
                 let parts = [heading.isEmpty ? nil : heading, page].compactMap { $0 }
                 note = parts.isEmpty ? nil : parts.joined(separator: " · ")
+            } else {
+                note = ChatConfig.text(raw["published_date"])
             }
-            return FeedSource(id: index, title: title.isEmpty ? (host.isEmpty ? "Источник" : host) : title,
+            return FeedSource(id: index, title: display.isEmpty ? (host.isEmpty ? "Источник" : host) : display,
                               host: host, url: knowledge ? nil : link, note: note, knowledge: knowledge)
         }
     }
@@ -239,7 +251,7 @@ struct FeedSource: Identifiable, Equatable {
         return URL(string: "https://\(host)/favicon.ico")
     }
 
-    private static func web(_ value: Any?) -> URL? {
+    static func web(_ value: Any?) -> URL? {
         guard let text = value as? String, let url = URL(string: text.trimmingCharacters(in: .whitespaces)),
               let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http", url.host != nil else { return nil }
         return url

@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// Шторка «Выбор модели», как в приложении Claude: главная карточка с моделями (название,
-/// описание, синяя галочка у выбранной, без аватарок), под ней строка «Рассуждения» с уровнем
-/// (переход на список уровней) и «Другие модели» — модели телефона и модели картинок.
+/// «Выбор модели»: избранное и поиск по всему каталогу, с настройками видимости с сайта.
 struct ModelPickerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var path: [Page] = []
+    @State private var query = ""
+    @State private var savingFavorite = false
     @State private var showPhone = false
     @State private var showSettings = false
 
@@ -17,33 +17,16 @@ struct ModelPickerSheet: View {
         ChatParameters.isNano(id) || id.localizedCaseInsensitiveContains("omni")
     }
 
-    /// Главная карточка: сначала Claude (как в приложении Claude: Fable, Opus, Sonnet, Haiku, новые выше),
-    /// затем AI Studio, затем модели ПК; внутри группы — порядок сервера.
-    private var mainModels: [ModelOption] {
-        let list = model.models.filter { [.claude, .studio, .local].contains($0.group) && !Self.isImageModel($0.id) }
-        return list.enumerated().sorted { left, right in
-            let a = Self.rank(left.element.group), b = Self.rank(right.element.group)
-            if a != b { return a < b }
-            if left.element.group == .claude {
-                let x = HostedService.claudeOrder(left.element.id), y = HostedService.claudeOrder(right.element.id)
-                if x.family != y.family { return x.family < y.family }
-                if x.version != y.version { return y.version.lexicographicallyPrecedes(x.version) }
-            }
-            return left.offset < right.offset
-        }.map(\.element)
+    private var preferences: ModelPickerPreferences {
+        ModelPickerPreferences(model.settings.shared["modelPicker"])
     }
 
-    private static func rank(_ group: ModelOption.Group) -> Int {
-        switch group {
-        case .claude: return 0
-        case .studio: return 1
-        default: return 2
-        }
+    private func inMain(_ item: ModelOption, _ prefs: ModelPickerPreferences) -> Bool {
+        prefs.unified || prefs.favorite(item.id) || !isOther(item)
     }
 
-    /// Модели телефона, картинок и облачных сервисов (NVIDIA, OpenRouter, Groq).
-    private var otherModels: [ModelOption] {
-        model.allModels.filter { $0.group == .phone || $0.group == .hosted || Self.isImageModel($0.id) }
+    private func isOther(_ item: ModelOption) -> Bool {
+        item.group == .phone || item.group == .hosted || (item.group == .studio && Self.isImageModel(item.id))
     }
 
     var body: some View {
@@ -62,6 +45,7 @@ struct ModelPickerSheet: View {
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(28)
         .task { await model.refreshModels() }
+        .settingsNotice()
         .sheet(isPresented: $showSettings) {
             ModelSettingsSheet()
         }
@@ -82,7 +66,12 @@ struct ModelPickerSheet: View {
     }
 
     private var main: some View {
-        VStack(spacing: 0) {
+        let prefs = preferences
+        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let all = model.allModels
+        let visible = prefs.visible(all, query: query)
+        let items = visible.filter { searching || inMain($0, prefs) }
+        return VStack(spacing: 0) {
             SheetBar(title: "Выбор модели", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
                 if model.modelsLoading {
                     ProgressView().controlSize(.small).tint(Theme.muted)
@@ -91,16 +80,15 @@ struct ModelPickerSheet: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if model.models.isEmpty {
-                        emptyState
-                            .padding(.vertical, 24)
-                    } else {
-                        SettingsCard {
-                            ForEach(Array(mainModels.enumerated()), id: \.element.id) { index, item in
-                                if index > 0 { CardDivider() }
-                                row(item)
-                            }
-                        }
+                    if !all.isEmpty {
+                        searchField
+                    }
+                    if all.isEmpty {
+                        emptyState.padding(.vertical, 24)
+                    } else if searching && items.isEmpty {
+                        Text("Модели не найдены").foregroundStyle(Theme.muted).padding(12)
+                    } else if !items.isEmpty {
+                        modelCard(items, preferences: prefs)
                     }
                     if let reasoning = reasoningSummary {
                         SettingsCard {
@@ -110,9 +98,13 @@ struct ModelPickerSheet: View {
                         }
                     }
                     SettingsCard {
-                        let current = otherModels.first { $0.id == model.activeModelID }
-                        navRow(title: "Другие модели", value: current?.name, identifier: "picker.other") {
-                            path.append(.other)
+                        if prefs.unified {
+                            managePhone
+                        } else {
+                            let current = visible.first { isOther($0) && $0.id == model.activeModelID }
+                            navRow(title: "Другие модели", value: current?.name, identifier: "picker.other") {
+                                path.append(.other)
+                            }
                         }
                     }
                     // Параметры ответа выбранной модели (то же окно, что «⋯ → Настройки модели»):
@@ -128,8 +120,27 @@ struct ModelPickerSheet: View {
                 .padding(.bottom, 24)
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Theme.sheet.ignoresSafeArea())
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.subtle)
+            TextField("Поиск моделей", text: $query)
+                .foregroundStyle(Theme.ink)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 44, height: 44)
+                }
+            }
+        }
+        .padding(.leading, 14)
+        .frame(minHeight: 44)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     /// Что стоит в строке «Рассуждения»: уровень, «Вкл.»/«Выкл.» или ничего (модель не рассуждает).
@@ -140,11 +151,11 @@ struct ModelPickerSheet: View {
             guard model.phone.infos[PhoneModelID.file(of: id)]?.thinking.canToggle == true else { return nil }
             return (config["thinking"] as? Bool) == true ? "Вкл." : "Выкл."
         }
-        switch ChatParameters.reasoning(id) {
+        switch model.settings.reasoning(id) {
         case .toggle:
             return (config["thinking"] as? Bool) ?? true ? "Вкл." : "Выкл."
         case .levels(let levels):
-            let value = ChatConfig.text(config["reasoning_strength"]) ?? "high"
+            let value = ChatParameters.level(id, config: config)
             return levels.first { $0.value == value }?.label ?? value
         case nil:
             return nil
@@ -152,7 +163,9 @@ struct ModelPickerSheet: View {
     }
 
     private var otherPage: some View {
-        VStack(spacing: 0) {
+        let prefs = preferences
+        let otherModels = prefs.visible(model.allModels, query: "").filter(isOther)
+        return VStack(spacing: 0) {
             SheetBar(title: "Другие модели", symbol: "chevron.left", label: "Назад", action: { path.removeLast() })
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
@@ -161,21 +174,16 @@ struct ModelPickerSheet: View {
                         let phone = otherModels.filter { $0.group == .phone }
                         ForEach(Array(phone.enumerated()), id: \.element.id) { index, item in
                             if index > 0 { CardDivider() }
-                            row(item)
+                            row(item, favorite: false)
                         }
                         if !phone.isEmpty { CardDivider() }
                         managePhone
                     }
-                    let images = otherModels.filter { Self.isImageModel($0.id) }
+                    let images = otherModels.filter { $0.group == .studio && Self.isImageModel($0.id) }
                     if !images.isEmpty {
                         SectionLabel("Картинки")
                             .padding(.top, 10)
-                        SettingsCard {
-                            ForEach(Array(images.enumerated()), id: \.element.id) { index, item in
-                                if index > 0 { CardDivider() }
-                                row(item)
-                            }
-                        }
+                        modelCard(images, preferences: prefs)
                     }
                     // Облачные сервисы — по разделу на каждый, как вкладка «API» на сайте.
                     ForEach(HostedService.allCases, id: \.self) { service in
@@ -183,12 +191,7 @@ struct ModelPickerSheet: View {
                         if !list.isEmpty {
                             SectionLabel(service.title)
                                 .padding(.top, 10)
-                            SettingsCard {
-                                ForEach(Array(list.enumerated()), id: \.element.id) { index, item in
-                                    if index > 0 { CardDivider() }
-                                    row(item)
-                                }
-                            }
+                            modelCard(list, preferences: prefs)
                         }
                     }
                 }
@@ -293,17 +296,30 @@ struct ModelPickerSheet: View {
         case .phone: return "На телефоне"
         case .studio: return Self.isImageModel(item.id) ? "AI Studio · создаёт изображения" : "AI Studio"
         case .hosted:
+            if HostedService.of(item.id) == .chatgpt { return "ChatGPT" }
             if HostedService.of(item.id) == .gemini { return "Google · API" }
             return "\(HostedService.of(item.id)?.title ?? "API") · бесплатный API"
         case .claude: return "Claude API"
         }
     }
 
-    /// Строка модели, как у Claude (замер 16.11.2026): шаг 71 pt, название 17, описание 15, текст в 20 pt
-    /// от края карточки, синяя галочка у выбранной.
+    /// Облачный каталог бывает длинным: не создаём портреты всех моделей при открытии окна.
+    private func modelCard(_ items: [ModelOption], preferences: ModelPickerPreferences) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(items) { item in
+                VStack(spacing: 0) {
+                    if item.id != items.first?.id { CardDivider() }
+                    row(item, favorite: preferences.favorite(item.id))
+                }
+            }
+        }
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: RowMetrics.cardRadius, style: .continuous))
+    }
+
+
     /// Выбор сразу закрывает окно (просьба пользователя 23.11.2026): смену видно в чипе капсулы,
     /// а не в списке. Окно не ждёт ответа сервера: модель в чате меняется сразу, ещё до запроса.
-    private func row(_ item: ModelOption) -> some View {
+    private func row(_ item: ModelOption, favorite: Bool) -> some View {
         let selected = item.id == model.activeModelID
         return Button {
             if !selected {
@@ -313,7 +329,7 @@ struct ModelPickerSheet: View {
             dismiss()
         } label: {
             HStack(spacing: 12) {
-                // Как у Claude: название и описание без аватарки (фото модели видно на её странице в настройках).
+                ModelPortrait(modelID: item.id, size: 34)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.name)
                         .font(.system(size: 17))
@@ -325,6 +341,9 @@ struct ModelPickerSheet: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
+                if favorite {
+                    Image(systemName: "star.fill").font(.system(size: 14)).foregroundStyle(Theme.muted)
+                }
                 if selected {
                     Image(systemName: "checkmark")
                         .font(.system(size: 19, weight: .semibold))
@@ -337,6 +356,21 @@ struct ModelPickerSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
+        .contextMenu {
+            if item.group != .phone {
+                Button {
+                    guard !savingFavorite else { return }
+                    savingFavorite = true
+                    Task {
+                        _ = await model.saveShared(["modelPicker": preferences.togglingFavorite(item.id)])
+                        savingFavorite = false
+                    }
+                } label: {
+                    Label(favorite ? "Убрать из избранного" : "В избранное", systemImage: favorite ? "star.slash" : "star")
+                }
+                .disabled(savingFavorite)
+            }
+        }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -391,7 +425,7 @@ private struct ReasoningPage: View {
                     SettingsCard {
                         switch reasoning {
                         case .levels(let levels)?:
-                            let value = picked ?? ChatConfig.text(config["reasoning_strength"]) ?? "high"
+                            let value = picked ?? ChatParameters.level(modelID, config: config)
                             ForEach(Array(levels.enumerated()), id: \.element.id) { index, level in
                                 if index > 0 { CardDivider() }
                                 levelRow(level, selected: level.value == value)
@@ -415,7 +449,7 @@ private struct ReasoningPage: View {
     }
 
     private var reasoning: ChatParameters.Reasoning? {
-        PhoneModelID.isPhone(modelID) ? .toggle : ChatParameters.reasoning(modelID)
+        PhoneModelID.isPhone(modelID) ? .toggle : model.settings.reasoning(modelID)
     }
 
     private func levelRow(_ level: Choice, selected: Bool) -> some View {

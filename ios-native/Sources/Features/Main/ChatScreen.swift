@@ -64,7 +64,7 @@ struct ChatScreen: View {
             }
         }
         .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: model.activeChatID != nil) {
-            ComposerBar(text: $draft, focused: $composerFocused)
+            ComposerBar(text: $draft, focused: $composerFocused, onCost: { costChat = CostChat(id: $0) })
                 // В новом чате капсула проявляется после логотипа; в открытом чате стоит всегда.
                 // (только при запуске: при переходе из открытого чата капсула уже на экране и не мигает).
                 .opacity(capsuleArrived ? 1 : 0)
@@ -371,6 +371,7 @@ struct ComposerBar: View {
     @Environment(AppModel.self) private var model
     @Binding var text: String
     @Binding var focused: Bool
+    let onCost: (String) -> Void
     @State private var showModels = false
     @State private var showPhotos = false
     @State private var showCamera = false
@@ -410,20 +411,25 @@ struct ComposerBar: View {
         return types
     }()
 
-    private static let fileTypes: [UTType] = {
-        var types: [UTType] = [.pdf, .png, .jpeg, .webP, .heic, .mpeg4Movie]
-        for kind in ["md", "markdown"] {
-            if let type = UTType(filenameExtension: kind) { types.append(type) }
-        }
-        return types
-    }()
+    private var fileTypes: [UTType] {
+        let id = model.activeModelID
+        if PhoneModelID.isPhone(id) { return Self.phoneTypes }
+        // UTType для редких расширений создаём только при открытии «Файлов», а не при каждом вводе.
+        guard showFiles else { return [.data] }
+        return [.text, .sourceCode, .json, .xml] + AttachmentPrep.extensions(for: id).sorted().compactMap { UTType(filenameExtension: $0) }
+    }
+
+    private var attachmentProblem: String? {
+        model.editing == nil ? AttachmentPrep.problem(model.draftAttachments, model: model.activeModelID) : nil
+    }
 
     private var hasText: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var canSend: Bool {
-        if model.attachmentsBusy { return false }
+        if model.attachmentsBusy || attachmentProblem != nil || model.branchBusy { return false }
+        if let id = model.activeChatID, model.threadChatID != id || model.threadState == .loading { return false }
         if let editing = model.editing { return hasText || !editing.attachments.isEmpty }
         return hasText || !model.draftAttachments.isEmpty
     }
@@ -441,7 +447,7 @@ struct ComposerBar: View {
     private var liveChip: ChipLabel {
         let id = model.activeModelID
         let thinking = reasoning
-        var label = ChipLabel(name: model.activeModelName, short: model.activeModelName, level: thinking.text, bulb: thinking.toggle)
+        var label = ChipLabel(modelID: id, name: model.activeModelName, short: model.activeModelName, level: thinking.text, bulb: thinking.toggle)
         guard PhoneModelID.isPhone(id) else { return label }
         let file = PhoneModelID.file(of: id)
         if label.name == PhoneModelNames.display(id) { label.short = PhoneModelNames.title(file) }
@@ -455,7 +461,8 @@ struct ComposerBar: View {
 
     /// От чего зависит занятость контекста: поменялось — кружок пересчитывается.
     private var contextKey: [String] {
-        [model.activeChatID ?? "", model.activeModelID, String(model.thread.count), model.activeLive == nil ? "" : "live",
+        [model.activeChatID ?? "", model.activeModelID, model.activeBranchID, String(model.summaryRevision),
+         String(model.thread.count), model.activeLive == nil ? "" : "live",
          model.threadState == .loaded ? "loaded" : "", model.phone.loadedFile ?? "", String(model.phone.contextSize)]
     }
 
@@ -474,7 +481,12 @@ struct ComposerBar: View {
         // Низ строки-капсулы — ровно по безопасной зоне, как у Claude (замер: 34 pt от низа экрана).
         let resting: CGFloat = Screen.bottomInset > 0 ? 0 : 8
         VStack(spacing: 8) {
-            if let error = model.sendError {
+            if let problem = attachmentProblem {
+                Text(problem)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let error = model.sendError {
                 errorBanner(error, onRetry: canRetry(error) ? submit : nil)
             }
             if let problem = dictation.problem {
@@ -483,7 +495,13 @@ struct ComposerBar: View {
             ForEach(model.activeQueue) { item in
                 queuedRow(item)
             }
-            card(live: live, expanded: expanded)
+            VStack(spacing: 0) {
+                card(live: live, expanded: expanded)
+                if let chat = model.activeChat, !chat.temporary, !model.offline {
+                    SessionCostBadge(chat: chat, open: onCost)
+                        .id(chat.id)
+                }
+            }
         }
         .padding(.horizontal, expanded ? 8 : 15)
         .padding(.top, 6)
@@ -540,17 +558,16 @@ struct ComposerBar: View {
         .photosPicker(isPresented: $showPhotos, selection: $picked, maxSelectionCount: AttachmentPrep.limit,
                       matching: .images)
         .fileImporter(isPresented: $showFiles,
-                      allowedContentTypes: PhoneModelID.isPhone(model.activeModelID) ? Self.phoneTypes : Self.fileTypes,
+                      allowedContentTypes: fileTypes,
                       allowsMultipleSelection: true) { result in
             if case .success(let urls) = result {
                 Task { await model.addFiles(urls) }
             }
         }
         // Модель дописала ответ (или открыт другой чат) — уходит следующий вопрос из очереди.
-        .onChange(of: model.activeLive == nil) { _, idle in
-            if idle { model.runQueue() }
+        .onChange(of: model.queueDestination, initial: true) { _, ready in
+            if ready != nil { model.runQueue() }
         }
-        .onChange(of: model.activeChatID) { _, _ in model.runQueue() }
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { image in
                 showCamera = false
@@ -663,7 +680,7 @@ struct ComposerBar: View {
                             active: live?.stopping != true) {
                     Task { await model.stop() }
                 }
-                if model.editing == nil && hasText {
+                if model.editing == nil && (hasText || !model.draftAttachments.isEmpty) {
                     roundAction(symbol: "arrow.up", label: "Добавить в очередь", style: .send,
                                 active: canSend, action: submit)
                         .transition(.scale.combined(with: .opacity))
@@ -797,15 +814,29 @@ struct ComposerBar: View {
 
     /// Вопрос в очереди над полем ввода: отменить или (если не ушёл) повторить.
     private func queuedRow(_ item: QueuedMessage) -> some View {
-        HStack(spacing: 8) {
+        let title = item.text.isEmpty ? item.attachments.first?.name ?? "Вложение" : item.text
+        let sameBranch = model.activeBranchID == item.branch
+        let label = !sameBranch ? "В другой ветке" : item.failed ? "Не ушло" : "В очереди"
+        return HStack(spacing: 8) {
             Image(systemName: item.failed ? "exclamationmark.circle" : "clock")
                 .font(.system(size: 13, weight: .medium))
-            Text(item.failed ? "Не ушло: «\(item.text)»" : "В очереди: «\(item.text)»")
+            Text("\(label): «\(title)»")
                 .font(.system(size: 14))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if item.failed {
+                Button {
+                    guard text.isEmpty, model.draftAttachments.isEmpty, model.editing == nil else { return }
+                    model.cancelQueued(item)
+                    model.sendError = nil
+                    text = item.text
+                    model.draftAttachments = item.attachments
+                    focused = true
+                } label: {
+                    Image(systemName: "pencil").frame(width: 38, height: 40).contentShape(Rectangle())
+                }
+                .disabled(!text.isEmpty || !model.draftAttachments.isEmpty || model.editing != nil || model.attachmentsBusy)
                 Button {
                     model.retryQueued(item)
                 } label: {
@@ -814,6 +845,7 @@ struct ComposerBar: View {
                         .frame(width: 44, height: 40)
                         .contentShape(Rectangle())
                 }
+                .disabled(!sameBranch)
                 .accessibilityLabel("Повторить")
             }
             Button {
@@ -851,11 +883,11 @@ struct ComposerBar: View {
         if PhoneModelID.isPhone(id) {
             return (config["thinking"] as? Bool) == true ? ("Рассуждения", true) : (nil, false)
         }
-        switch ChatParameters.reasoning(id) {
+        switch model.settings.reasoning(id) {
         case .toggle:
             return (config["thinking"] as? Bool) ?? true ? ("Рассуждения", true) : (nil, false)
         case .levels(let levels):
-            let value = ChatConfig.text(config["reasoning_strength"]) ?? "high"
+            let value = ChatParameters.level(id, config: config)
             return (levels.first { $0.value == value }?.label, false)
         case nil:
             return (nil, false)
@@ -1013,7 +1045,10 @@ struct ComposerBar: View {
         focused = false
         Keyboard.hide()
         let message = text
-        if model.activeLive != nil, model.editing == nil {
+        let session = model.activeChatID
+        let branch = model.activeBranchID
+        let selectedModel = model.activeModelID
+        if model.activeLive != nil || model.activeSettling != nil, model.editing == nil {
             // Модель ещё отвечает: вопрос уйдёт сразу после ответа.
             model.enqueue(message.trimmingCharacters(in: .whitespacesAndNewlines), attachments: model.draftAttachments)
             text = ""
@@ -1024,16 +1059,20 @@ struct ComposerBar: View {
             // Сначала закрываем правку (в поле вернётся отложенный черновик), потом отправляем.
             model.editing = nil
             Task {
+                guard model.activeChatID == session, model.activeBranchID == branch, model.activeModelID == selectedModel else { return }
                 let sent = await model.edit(editing, text: message)
-                if !sent, text.isEmpty { text = message }
+                if !sent, text.isEmpty, model.activeChatID == session { text = message }
             }
             return
         }
         let files = model.draftAttachments
-        text = ""
-        model.draftAttachments = []
-        retryError = nil
+        let incognito = model.incognitoMode
         Task {
+            guard model.activeChatID == session, model.activeBranchID == branch, model.activeModelID == selectedModel,
+                  model.incognitoMode == incognito, text == message, model.draftAttachments == files else { return }
+            text = ""
+            model.draftAttachments = []
+            retryError = nil
             // Не ушло — текст и вложения возвращаются в поле, вместе с тем, что успели написать.
             let sent = await model.send(message, attachments: files)
             if !sent {
@@ -1070,6 +1109,7 @@ private struct ChipLabel: Equatable {
         case none, away, loading, ready
     }
 
+    let modelID: String
     var name: String
     /// Название без квантования — когда полное не помещается.
     var short: String
@@ -1089,9 +1129,10 @@ private struct ModelChip: View {
         let loading = label.memory == .loading
         let progress = loading ? model.phone.loadProgress : 0
         HStack(spacing: 7) {
-            if label.memory != .none {
-                dot
-            }
+            ModelPortrait(modelID: label.modelID, size: 20)
+                .overlay(alignment: .bottomTrailing) {
+                    if label.memory != .none { dot }
+                }
             Text(name)
                 .fontWeight(.medium)
                 .foregroundStyle(Theme.ink)

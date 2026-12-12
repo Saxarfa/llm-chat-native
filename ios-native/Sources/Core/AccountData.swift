@@ -152,3 +152,66 @@ enum Plural {
         return "\(count) \(form)"
     }
 }
+
+extension MemorySnapshot {
+    func scopes(presets: [Choice], selected: String) -> [Choice] {
+        var options = [Choice("", "Личная память")]
+        var seen: Set<String> = [""]
+        for item in presets where seen.insert(item.id).inserted { options.append(item) }
+        for id in facts.map(\.scope) + [selected] where seen.insert(id).inserted {
+            options.append(Choice(id, "Удалённый пресет"))
+        }
+        return options
+    }
+
+    func matching(scope: String, query: String) -> [MemoryFact] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return facts.filter { $0.scope == scope && (term.isEmpty || $0.text.localizedCaseInsensitiveContains(term)) }
+    }
+}
+
+/// Одинаковый формат фрагмента в поиске и на странице документа.
+struct KnowledgeExcerpt: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let text: String
+    let heading: String
+    let page: Int?
+    let ordinal: Int?
+
+    init?(json: [String: Any]) {
+        guard let key = json["id"] as? String, !key.isEmpty, let content = json["text"] as? String else { return nil }
+        id = key
+        title = json["title"] as? String ?? ""
+        text = content
+        heading = json["heading"] as? String ?? ""
+        page = json["page"] as? Int
+        ordinal = json["ordinal"] as? Int
+    }
+
+    var caption: String {
+        var parts: [String] = []
+        if !heading.isEmpty { parts.append(heading) }
+        else if let ordinal { parts.append("Фрагмент \(ordinal + 1)") }
+        if let page, page > 0 { parts.append("Страница \(page)") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func list(_ raw: Any?) -> [Self] {
+        (raw as? [[String: Any]] ?? []).compactMap(Self.init(json:))
+    }
+}
+
+struct KnowledgePage {
+    let document: KnowledgeDocument
+    let excerpts: [KnowledgeExcerpt]
+    let next: Int?
+
+    init?(json: [String: Any], for expected: KnowledgeDocument, offset: Int) {
+        guard let raw = json["document"] as? [String: Any], let current = KnowledgeDocument(json: raw),
+              current.id == expected.id, offset == 0 || current.version == expected.version else { return nil }
+        document = current
+        excerpts = KnowledgeExcerpt.list(json["chunks"])
+        if let more = json["next_offset"] as? Int, more > offset { next = more } else { next = nil }
+    }
+}

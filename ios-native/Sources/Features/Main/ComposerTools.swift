@@ -53,7 +53,7 @@ struct ComposerToolsSheet: View {
                             knowledgeRow
                         }
                         SettingsCard {
-                            if let reasoning = ChatParameters.reasoning(id) {
+                            if let reasoning = model.settings.reasoning(id) {
                                 ReasoningRow(modelID: id, reasoning: reasoning)
                                 CardDivider(inset: RowMetrics.textInset)
                             }
@@ -401,7 +401,7 @@ private struct ReasoningRow: View {
             }
         case .levels(let levels):
             ChoiceRow(title: "Рассуждения", choices: levels,
-                      selected: ChatConfig.text(config["reasoning_strength"]) ?? "high") { value in
+                      selected: ChatParameters.level(modelID, config: config)) { value in
                 Task { await model.setModelValue("reasoning_strength", value, model: modelID) }
             }
         }

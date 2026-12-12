@@ -22,30 +22,27 @@ struct ContextUsage: Equatable {
     }
 }
 
-/// Вопрос, отправленный, пока модель ещё отвечала: уйдёт сразу после ответа.
-struct QueuedMessage: Identifiable, Equatable {
-    let id = UUID()
-    let text: String
-    let attachments: [DraftAttachment]
-    /// Отправка не удалась: ждёт повтора.
-    var failed = false
-}
-
 /// Капсула ввода: контекст модели и очередь вопросов (`ContextIndicator.tsx`, `runQueue` в `store.ts`).
 extension AppModel {
     // MARK: - Контекст
 
     var activeContext: ContextUsage? {
         guard let id = activeChatID else { return nil }
-        return contextUsage[id]
+        return lives[id]?.content.usage ?? contextUsage[id]
     }
 
     /// Пересчитывает контекст открытого чата для кружка в капсуле. Сервер считает токенизатором модели
     /// (`POST /api/chats/{id}/context/usage`, без поиска и загрузки модели); модель телефона — своим словарём,
     /// а пока она не в памяти — по длине переписки.
     func measureContext() async {
-        guard let id = activeChatID, lives[id] == nil else { return }
+        guard let id = activeChatID, lives[id] == nil, threadChatID == id else { return }
         let model = activeModelID
+        let branch = activeBranchID
+        let revision = summaryRevision
+        func current() -> Bool {
+            !Task.isCancelled && activeChatID == id && activeBranchID == branch && activeModelID == model
+                && summaryRevision == revision && lives[id] == nil
+        }
         // В режиме снимков занятость задаёт сама сцена.
         if preview != nil { return }
         if PhoneModelID.isPhone(model) {
@@ -57,7 +54,7 @@ extension AppModel {
             let exact = await phone.count(file, messages: request.messages, thinking: thinking)
             let parts = [request.instruction, request.head]
             let counted = exact == nil ? nil : await phone.count(file, texts: parts)
-            guard lives[id] == nil, activeChatID == id, activeModelID == model else { return }
+            guard current() else { return }
             let sizes = counted ?? parts.map { PhoneContext.tokens($0) }
             contextUsage[id] = ContextUsage(used: exact ?? PhoneContext.tokens(request.messages.map { $0.content }.joined()),
                                             capacity: phone.plan(file).context, estimated: exact == nil,
@@ -72,7 +69,7 @@ extension AppModel {
                                              body: body, timeout: 20),
               let used = (json["used"] as? NSNumber)?.intValue, used >= 0 else { return }
         var capacity = (json["capacity"] as? NSNumber)?.intValue
-        if capacity == nil || capacity == 0 {
+        if ChatConfig.group(of: model) == .local, capacity == nil || capacity == 0, current() {
             let settingsBody = ChatConfig.dict(body["settings"])
             let probe = try? await api.json("/api/inference/probe", method: "POST", body: [
                 "kind": "props", "model": model,
@@ -81,7 +78,7 @@ extension AppModel {
             capacity = (probe?["n_ctx"] as? NSNumber)?.intValue
         }
         // Пока шёл запрос, пользователь мог открыть другой чат, сменить модель или начать новый ответ.
-        guard lives[id] == nil, activeModelID == model || activeChatID != id else { return }
+        guard current() else { return }
         contextUsage[id] = ContextUsage(used: used, capacity: capacity.flatMap { $0 > 0 ? $0 : nil },
                                         estimated: (json["estimated"] as? Bool) == true)
     }
@@ -93,10 +90,19 @@ extension AppModel {
         return queued[id] ?? []
     }
 
-    /// Вопрос в очередь открытого чата: уйдёт, когда модель допишет ответ.
+    /// Не запускать очередь на предыдущей ленте или пока новый ответ ещё заменяется сохранённым.
+    var queueDestination: String? {
+        guard let id = activeChatID, threadChatID == id, threadState == .loaded, !branchBusy,
+              checkingThread[id] == nil, settling[id] == nil, lives[id] == nil,
+              !phoneRuns.contains(id), chatMeta[id] != nil,
+              !offline || PhoneModelID.isPhone(activeModelID) else { return nil }
+        return id
+    }
+
     func enqueue(_ text: String, attachments: [DraftAttachment]) {
         guard let id = activeChatID else { return }
-        queued[id, default: []].append(QueuedMessage(text: text, attachments: attachments))
+        queued[id, default: []].append(QueuedMessage(text: text, attachments: attachments,
+                                                     branch: activeBranchID, model: activeModelID))
         Haptics.tap()
     }
 
@@ -104,23 +110,31 @@ extension AppModel {
         guard let id = activeChatID else { return }
         queued[id]?.removeAll { $0.id == item.id }
         if queued[id]?.isEmpty == true { queued[id] = nil }
-    }
-
-    func retryQueued(_ item: QueuedMessage) {
-        guard let id = activeChatID, let index = queued[id]?.firstIndex(where: { $0.id == item.id }) else { return }
-        queued[id]?[index].failed = false
         runQueue()
     }
 
-    /// Отправляет следующий вопрос открытого чата, если модель свободна.
+    func retryQueued(_ item: QueuedMessage) {
+        guard let id = activeChatID, item.branch == activeBranchID,
+              let index = queued[id]?.firstIndex(where: { $0.id == item.id }) else { return }
+        queued[id]?[index].failed = false
+        queued[id]?[index].model = activeModelID
+        runQueue()
+    }
+
+    /// Между созданием Task и её стартом могли сменить чат, начать ответ или отменить вопрос.
+    /// Снимаем с очереди только внутри самой задачи, непосредственно перед send на MainActor.
     func runQueue() {
-        guard let id = activeChatID, lives[id] == nil, var list = queued[id],
-              let next = list.first, !next.failed else { return }
-        list.removeFirst()
-        queued[id] = list.isEmpty ? nil : list
+        guard let id = queueDestination, let first = queued[id]?.first, !first.failed else { return }
         Task {
-            let sent = await send(next.text, attachments: next.attachments)
-            if !sent {
+            guard queueDestination == id, let next = queued[id]?.first, next.id == first.id, !next.failed else { return }
+            if next.branch != activeBranchID || next.model != activeModelID {
+                queued[id]?[0].failed = true
+                return
+            }
+            queued[id]?.removeFirst()
+            if queued[id]?.isEmpty == true { queued[id] = nil }
+            let sent = await send(next.text, attachments: next.attachments, queuedItem: next)
+            if !sent, chats.contains(where: { $0.id == id }) {
                 var failed = next
                 failed.failed = true
                 queued[id, default: []].insert(failed, at: 0)

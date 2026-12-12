@@ -10,7 +10,7 @@ final class ClaudeParityTests: XCTestCase {
         XCTAssertEqual(HostedService.name("nvidia/qwen/qwen3.5-122b-a10b"), "Qwen3.5 122B A10B")
         XCTAssertEqual(HostedService.name("groq/openai/gpt-oss-120b"), "GPT OSS 120B")
         XCTAssertEqual(HostedService.of("groq/openai/gpt-oss-120b"), .groq)
-        XCTAssertNil(HostedService.of("gemma-26b-qat"))
+        XCTAssertNil(HostedService.of("qwen4-35b-a3b"))
         XCTAssertEqual(ChatConfig.group(of: "nvidia/qwen/qwen3.5-122b-a10b"), .hosted)
         XCTAssertEqual(ChatConfig.modelName("groq/openai/gpt-oss-120b", profiles: [:]), "GPT OSS 120B")
     }

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// Данные студии картинок — те же, что у сайта (`studioTypes.ts`, `useImageDraft.ts`,
 /// `imageModels.tsx`, `imageLoras.ts`). Менять вместе с сайтом.
@@ -392,5 +393,73 @@ struct StudioPreset: Identifiable, Equatable {
     /// Пресет, совпадающий с черновиком; `nil` — «Свои».
     static func match(_ draft: StudioDraft) -> StudioPreset? {
         list(for: draft.model).first { $0.steps == draft.steps }
+    }
+}
+
+extension StudioDraft {
+    mutating func reuse(_ job: StudioJob, keepSeed: Bool) {
+        prompt = job.prompt
+        guard !job.isCloud else { return }
+        if !job.model.isEmpty { model = job.model }
+        size = "custom"
+        width = String(job.sourceWidth ?? job.width)
+        height = String(job.sourceHeight ?? job.height)
+        steps = job.steps ?? steps
+        cfg = job.cfg ?? cfg
+        if let value = job.sampler, !value.isEmpty { sampler = value }
+        negative = job.negative ?? negative
+        if let value = job.scheduler, !value.isEmpty { scheduler = value }
+        denoise = job.denoise ?? 1
+        let anima = StudioModels.engine(model) == "anima" && model != "MiaoMiao_Harem_Anima_v1.6.safetensors"
+        loras = job.loras ?? (anima ? [StudioLora(name: "silvana-style-AB10-01.safetensors")] : [])
+        seed = keepSeed ? String(job.seed ?? -1) : "-1"
+    }
+}
+
+/// Вся история (`StudioHistory.tsx`), отдельно от недавних артов в очереди.
+struct StudioHistoryFilter: Equatable {
+    static let limit = 40
+    var query = ""
+    var favorites = false
+    var model = ""
+    var kind = "all"
+    var days = 0
+    var oldest = false
+    var page = 0
+
+    func parameters(now: Date = Date(), calendar: Calendar = .current) -> [String: Any] {
+        var result: [String: Any] = ["q": query.trimmingCharacters(in: .whitespacesAndNewlines), "favorite": favorites,
+                                     "model": model, "kind": kind, "order": oldest ? "oldest" : "newest",
+                                     "offset": page * Self.limit, "limit": Self.limit]
+        if days > 0, let start = calendar.date(byAdding: .day, value: 1 - days, to: calendar.startOfDay(for: now)) {
+            result["after"] = start.timeIntervalSince1970
+        }
+        return result
+    }
+}
+
+struct StudioHistoryPage {
+    let jobs: [StudioJob]
+    let total: Int
+    let models: [String]
+    var lastPage: Int { max(0, total - 1) / StudioHistoryFilter.limit }
+
+    init(json: [String: Any]) {
+        jobs = (json["jobs"] as? [[String: Any]] ?? []).compactMap(StudioJob.init(json:))
+        total = StudioValue.int(json["total"]) ?? jobs.count
+        models = (json["models"] as? [String]) ?? []
+    }
+
+    init(preview: [StudioJob], filter: StudioHistoryFilter) {
+        let after = filter.parameters()["after"] as? Double ?? 0
+        let matches = preview.filter { job in
+            (!filter.favorites || job.favorite) && (filter.model.isEmpty || filter.model == job.model)
+                && (filter.query.isEmpty || job.prompt.localizedCaseInsensitiveContains(filter.query))
+                && (filter.kind == "all" || (filter.kind == "upscale") == (job.operation == "upscale"))
+                && job.created >= after
+        }
+        jobs = filter.oldest ? Array(matches.reversed()) : matches
+        total = jobs.count
+        models = Array(Set(preview.map(\.model))).sorted()
     }
 }

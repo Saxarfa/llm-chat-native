@@ -457,7 +457,7 @@ struct DraftAttachmentStrip: View {
                     .frame(width: 64, height: 64)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Image(systemName: FeedAttachment(id: "", name: "", kind: item.kind).symbol)
+                    Image(systemName: FeedAttachment(id: "", name: item.name, kind: item.kind).symbol)
                         .font(.system(size: 16))
                         .foregroundStyle(Theme.muted)
                     Text(item.name)
@@ -565,7 +565,7 @@ struct ImageViewer: View {
     /// Листать можно только арты студии.
     private var pageable: Bool {
         guard followsStudio, settled, let shownArt else { return false }
-        return model.studio.completed.contains { $0.id == shownArt }
+        return model.studio.sceneJobs.contains { $0.id == shownArt }
     }
 
     /// Закрывать «в миниатюру» можно, пока показан тот же арт, из которого открыли.
@@ -609,7 +609,7 @@ struct ImageViewer: View {
         .onDisappear { DrawerSwipe.viewerOpen = false }
         .onChange(of: model.studio.completed.first?.id) { previous, newest in
             // Смотрели последний арт — готовый новый встаёт на его место; листали старые — не мешаем.
-            guard followsStudio, settled, let newest, newest != shownArt, !closing,
+            guard followsStudio, model.studio.followingRecent, settled, let newest, newest != shownArt, !closing,
                   shownArt == nil || shownArt == previous else { return }
             Task { await show(art: newest) }
         }
@@ -797,7 +797,7 @@ struct ImageViewer: View {
 
     /// Соседний арт в ленте студии: +1 — более старый, −1 — более новый (как свайп по сцене).
     private func neighborID(_ delta: Int) -> String? {
-        let done = model.studio.completed
+        let done = model.studio.sceneJobs
         guard let shownArt, let index = done.firstIndex(where: { $0.id == shownArt }),
               done.indices.contains(index + delta) else { return nil }
         return done[index + delta].id
@@ -851,8 +851,8 @@ struct ImageViewer: View {
             neighbor = nil
             pageX = 0
         }
-        if let job = model.studio.completed.first(where: { $0.id == next.id }) {
-            model.studio.select(job)
+        if let job = model.studio.sceneJobs.first(where: { $0.id == next.id }) {
+            model.studio.selectNeighbor(job)
         }
         Task { await upgrade(next.id, fallbackNote: false) }
     }

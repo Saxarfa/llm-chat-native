@@ -18,15 +18,25 @@ extension AppModel {
         return MemorySnapshot(json: json)
     }
 
-    func addMemory(_ text: String) async throws {
+    func memoryPresets() async throws -> [Choice] {
+        if preview != nil { return [] }
         guard let api else { throw APIError.unreachable }
-        _ = try await api.json("/api/memory", method: "POST", body: ["text": text, "scope": ""])
+        let result = try await api.json("/api/workspace/presets")
+        return (result["presets"] as? [[String: Any]] ?? []).compactMap { raw in
+            guard let id = raw["id"] as? String, let name = raw["name"] as? String else { return nil }
+            return Choice(id, name)
+        }
     }
 
-    func updateMemory(_ fact: MemoryFact, text: String) async throws {
+    func addMemory(_ text: String, scope: String) async throws {
+        guard let api else { throw APIError.unreachable }
+        _ = try await api.json("/api/memory", method: "POST", body: ["text": text, "scope": scope])
+    }
+
+    func updateMemory(_ fact: MemoryFact, text: String, scope: String) async throws {
         guard let api else { throw APIError.unreachable }
         _ = try await api.json("/api/memory/\(APIClient.pathSafe(fact.id))", method: "PUT",
-                               body: ["text": text, "scope": fact.scope, "version": fact.version])
+                               body: ["text": text, "scope": scope, "version": fact.version])
     }
 
     func deleteMemory(_ fact: MemoryFact) async throws {
@@ -75,6 +85,36 @@ extension AppModel {
         return ((json["documents"] as? [[String: Any]]) ?? []).compactMap(KnowledgeDocument.init(json:))
     }
 
+    func findExcerpts(_ query: String, in library: KnowledgeLibrary) async throws -> [KnowledgeExcerpt] {
+        guard let api else { throw APIError.unreachable }
+        let body: [String: Any] = ["query": query, "collections": [library.id]]
+        let json = try await api.json("/api/knowledge/search", method: "POST", body: body, timeout: 120)
+        return KnowledgeExcerpt.list(json["results"])
+    }
+
+    func documentPage(_ document: KnowledgeDocument, offset: Int) async throws -> KnowledgePage {
+        guard let api else { throw APIError.unreachable }
+        let json = try await api.json("/api/knowledge/documents/\(APIClient.pathSafe(document.id))?offset=\(offset)")
+        guard let page = KnowledgePage(json: json, for: document, offset: offset) else {
+            throw APIError(status: 409, message: "Документ изменился. Откройте его заново.")
+        }
+        return page
+    }
+
+    func documentText(_ document: KnowledgeDocument) async throws -> String {
+        guard let api else { throw APIError.unreachable }
+        let json = try await api.json("/api/knowledge/documents/\(APIClient.pathSafe(document.id))/text")
+        guard let text = json["text"] as? String else { throw APIError(status: 0, message: "Не удалось прочитать документ.") }
+        return text
+    }
+
+    func updateDocument(_ document: KnowledgeDocument, title: String, text: String) async throws {
+        guard let api else { throw APIError.unreachable }
+        _ = try await api.json("/api/knowledge/documents/\(APIClient.pathSafe(document.id))", method: "PUT",
+                               body: ["title": title, "text": text, "version": document.version])
+        await loadLibraries()
+    }
+
     /// Загружает файл из «Файлов» (PDF, DOCX, TXT, Markdown, до 20 МБ). `true` — такой файл уже был в базе.
     func uploadDocument(_ url: URL, to library: KnowledgeLibrary) async throws -> Bool {
         guard let api else { throw APIError.unreachable }
@@ -121,5 +161,25 @@ extension AppModel {
         var all = activeOverrides
         all["knowledge"] = selection.json
         await saveOverrides(all)
+    }
+}
+
+struct KnowledgeText: Identifiable {
+    let document: KnowledgeDocument
+    let text: String
+    var id: String { document.id }
+}
+
+extension AppModel {
+    /// /text не отдаёт номер версии. Запрашиваем его по обе стороны чтения, как currentNoteVersion сайта.
+    func currentKnowledgeText(_ document: KnowledgeDocument) async throws -> KnowledgeText {
+        let current = try await documentPage(document, offset: 0).document
+        guard !current.working else { throw APIError(status: 409, message: "Дождитесь обработки документа.") }
+        let text = try await documentText(current)
+        let latest = try await documentPage(current, offset: 0).document
+        guard latest.version == current.version, !latest.working else {
+            throw APIError(status: 409, message: "Документ снова изменился. Загрузите текущую версию ещё раз.")
+        }
+        return KnowledgeText(document: latest, text: text)
     }
 }

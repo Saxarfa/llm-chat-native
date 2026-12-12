@@ -35,6 +35,7 @@ extension AppModel {
             draftOverrides = value
             return
         }
+        chatSync.metadataChanged(id)
         let previous = chatMeta[id]
         chatMeta[id] = ChatMeta(overrides: value, branch: previous?.branch ?? "main",
                                 branches: previous?.branches ?? [])
@@ -50,7 +51,8 @@ extension AppModel {
             _ = try await api.json("/api/chats/\(APIClient.pathSafe(id))/overrides", method: "PUT",
                                    body: ["overrides": value])
         } catch {
-            if let previous { chatMeta[id] = previous } else { chatMeta[id] = nil }
+            guard self.api === api, let current = chatMeta[id], NSDictionary(dictionary: current.overrides).isEqual(to: value) else { return }
+            if let previous { chatMeta[id]?.overrides = previous.overrides } else { chatMeta[id] = nil }
             settingsNotice = (error as? APIError)?.message ?? "Не удалось сохранить параметры чата."
             Haptics.error()
         }
@@ -60,10 +62,8 @@ extension AppModel {
     func setModelValue(_ key: String, _ value: Any?, model chosen: String? = nil) async {
         let model = chosen ?? activeModelID
         var patch: [String: Any] = [key: value ?? NSNull()]
-        // У AI Studio, Claude и Gemini API с уровнями выбор уровня включает рассуждения (`levelEnablesThinking` сайта).
-        if value != nil, model.hasPrefix("aistudio/") || model.hasPrefix("claude/") || ChatParameters.geminiLevels[model] != nil,
-           key == "reasoning_strength" {
-            patch["thinking"] = true
+        if key == "reasoning_strength", let level = value as? String, case .levels? = settings.reasoning(model) {
+            patch = ChatParameters.levelPatch(model, value: level, config: modelConfig(model))
         }
         await saveModelConfig(model: model, patch: patch)
         await dropChatValues(Array(patch.keys), model: model)

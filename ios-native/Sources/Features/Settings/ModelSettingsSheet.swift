@@ -11,7 +11,7 @@ struct ModelSettingsSheet: View {
     var body: some View {
         let id = modelID ?? model.activeModelID
         VStack(spacing: 0) {
-            SheetHeader(title: "Настройки модели", subtitle: ChatConfig.modelName(id, profiles: model.settings.modelProfiles))
+            SheetHeader(title: "Настройки модели", subtitle: model.settings.modelName(id))
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ModelParameters(modelID: id)
@@ -121,7 +121,7 @@ private struct TextParameters: View {
             .task { await model.phone.loadInfo(file) }
             PhoneContextSection(modelID: modelID)
             PhoneAbilitiesSection(modelID: modelID)
-        } else if let reasoning = ChatParameters.reasoning(modelID) {
+        } else if let reasoning = model.settings.reasoning(modelID) {
             SectionCaption(text: "Рассуждения")
             SettingsCard {
                 switch reasoning {
@@ -132,7 +132,7 @@ private struct TextParameters: View {
                     }
                 case .levels(let levels):
                     ChoiceRow(title: "Рассуждения", choices: levels,
-                              selected: ChatConfig.text(config["reasoning_strength"]) ?? "high") { value in
+                              selected: ChatParameters.level(modelID, config: config)) { value in
                         set("reasoning_strength", value)
                     }
                 }

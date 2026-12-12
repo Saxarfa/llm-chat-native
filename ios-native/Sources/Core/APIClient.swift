@@ -146,8 +146,10 @@ final class APIClient: @unchecked Sendable {
         _ = try? await raw("/api/auth/logout", method: "POST", json: nil)
     }
 
+    /// Список без переписки (`summary=1`): строке нужны только название, дата, модель и закрепление.
+    /// Полный список весил десятки мегабайт; сервер без этого параметра отвечает полностью, и это тоже читается.
     func chats() async throws -> [ChatSummary] {
-        let response: ChatListResponse = try await send("/api/chats")
+        let response: ChatListResponse = try await send("/api/chats?summary=1")
         return response.chats
     }
 

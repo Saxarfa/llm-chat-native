@@ -19,7 +19,7 @@ final class PhoneModelDataTests: XCTestCase {
         XCTAssertTrue(PhoneModelID.isPhone(id))
         XCTAssertEqual(PhoneModelID.file(of: id), "a-Q4_K_M.gguf")
         XCTAssertEqual(ChatConfig.group(of: id), .phone)
-        XCTAssertEqual(ChatConfig.group(of: "gemma-26b-qat"), .local)
+        XCTAssertEqual(ChatConfig.group(of: "qwen4-35b-a3b"), .local)
     }
 
     func testOnlyWholeGGUFFilesAreOffered() {
@@ -239,7 +239,7 @@ final class PhoneModelDataTests: XCTestCase {
         }
         XCTAssertTrue(latin)
         // У моделей на ПК остаются только параметры, которые знает сервер.
-        let pc = ChatParameters.allSpecs(for: "gemma-26b-qat", onPhone: false).map(\.key)
+        let pc = ChatParameters.allSpecs(for: "qwen4-35b-a3b", onPhone: false).map(\.key)
         XCTAssertFalse(pc.contains("typical_p"))
     }
 

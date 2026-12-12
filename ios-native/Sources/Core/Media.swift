@@ -2,35 +2,6 @@ import CoreImage
 import ImageIO
 import UIKit
 
-/// Вложение сообщения в ленте. Сами байты картинки лежат в `ImageStore` под ключом `id`.
-struct FeedAttachment: Identifiable, Equatable {
-    enum Kind: Equatable {
-        case image, pdf, markdown, video, file
-    }
-
-    let id: String
-    let name: String
-    let kind: Kind
-
-    var symbol: String {
-        switch kind {
-        case .image: return "photo"
-        case .pdf: return "doc.richtext"
-        case .markdown: return "doc.text"
-        case .video: return "film"
-        case .file: return "paperclip"
-        }
-    }
-
-    static func kind(ofDataURL url: String) -> Kind {
-        if url.hasPrefix("data:image/") { return .image }
-        if url.hasPrefix("data:application/pdf") { return .pdf }
-        if url.hasPrefix("data:text/markdown") { return .markdown }
-        if url.hasPrefix("data:video/") { return .video }
-        return .file
-    }
-}
-
 /// Картинка или видео, созданные моделью (`generated_images` сообщения).
 /// Сам файл сервер отдаёт отдельно: `/api/images/{id}/image/0`.
 struct FeedArt: Identifiable, Equatable {
@@ -151,21 +122,6 @@ struct ViewerOrigin: Equatable {
     }
 }
 
-/// Вложение, выбранное для ещё не отправленного сообщения.
-struct DraftAttachment: Identifiable, Equatable {
-    let id = UUID()
-    let name: String
-    /// Как ждёт сервер: `data:<тип>;base64,<данные>`.
-    let dataURL: String
-    let kind: FeedAttachment.Kind
-    /// Сколько контекста займёт текст файла (у моделей телефона).
-    var tokens: Int?
-    /// Ключ миниатюры в `ImageStore` (только у картинок).
-    var storeKey: String { "draft:\(id.uuidString)" }
-
-    static func == (left: DraftAttachment, right: DraftAttachment) -> Bool { left.id == right.id }
-}
-
 /// Память картинок: исходные байты вложений и уже раскодированные изображения.
 /// Обе части сами освобождаются при нехватке памяти.
 enum ImageStore {
@@ -249,21 +205,7 @@ enum ImageStore {
     }
 }
 
-struct AttachmentError: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
-}
-
-/// Подготовка вложений так же, как на сайте (`frontend/src/chatAttachments.ts`):
-/// картинки ужимаются до 1600 px и JPEG, PDF и Markdown уходят как есть.
-enum AttachmentPrep {
-    static let limit = 8
-
-    private static let pdfModels: Set<String> = [
-        "aistudio/gemini-4-neon", "aistudio/gemini-4-carbon", "aistudio/gemini-4-argon",
-        "aistudio/gemini-4-hydrogen", "aistudio/gemini-3.5-flash-lite",
-    ]
-
+extension AttachmentPrep {
     static func image(data: Data, name: String) throws -> DraftAttachment {
         guard let source = ImageStore.downsample(data, maxPixel: 1600) else {
             throw AttachmentError(message: "Не удалось прочитать изображение.")
@@ -305,53 +247,21 @@ enum AttachmentPrep {
                                kind: .markdown, tokens: PhoneContext.tokens(text))
     }
 
-    /// Файл из «Файлов»: Markdown, PDF или картинка.
     static func file(at url: URL, model: String) throws -> DraftAttachment {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let name = url.lastPathComponent
-        let kind = url.pathExtension.lowercased()
-        guard let data = try? Data(contentsOf: url) else {
+        let kind = fileKind(name)
+        let phone = PhoneModelID.isPhone(model)
+        if !images.contains(kind) {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            if !phone { try check(kind, size: size, model: model) }
+            else if size > PhoneFiles.maxBytes { throw AttachmentError(message: "Выберите файл размером до 20 МБ.") }
+        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
             throw AttachmentError(message: "Не удалось прочитать файл.")
         }
-        if PhoneModelID.isPhone(model), !["png", "jpg", "jpeg", "webp", "heic", "heif"].contains(kind) {
-            return try phoneFile(data, name: name)
-        }
-        switch kind {
-        case "md", "markdown":
-            guard String(data: data, encoding: .utf8) != nil else {
-                throw AttachmentError(message: "Не удалось прочитать Markdown: сохраните файл в UTF-8.")
-            }
-            return DraftAttachment(name: name, dataURL: "data:text/markdown;base64," + data.base64EncodedString(),
-                                   kind: .markdown)
-        case "pdf":
-            guard pdfModels.contains(model) else {
-                throw AttachmentError(message: "Для PDF выберите Gemini через AI Studio: Carbon, Argon, Flash или Flash-Lite.")
-            }
-            guard data.starts(with: Data("%PDF-".utf8)) else {
-                throw AttachmentError(message: "Не удалось прочитать PDF: неверный заголовок файла.")
-            }
-            return DraftAttachment(name: name, dataURL: "data:application/pdf;base64," + data.base64EncodedString(),
-                                   kind: .pdf)
-        case "png", "jpg", "jpeg", "webp", "heic", "heif":
-            return try image(data: data, name: name)
-        case "mp4":
-            // Как `prepareChatAttachment` на сайте: MP4 до 24 МБ только для Omni.
-            guard ChatParameters.isOmni(model) else {
-                throw AttachmentError(message: "Для видео MP4 выберите Omni.")
-            }
-            guard data.count <= 24 * 1024 * 1024 else {
-                throw AttachmentError(message: "Выберите видео MP4 размером до 24 МБ.")
-            }
-            guard data.count > 8, data.subdata(in: 4..<8) == Data("ftyp".utf8) else {
-                throw AttachmentError(message: "Не удалось прочитать MP4. Выберите другой файл.")
-            }
-            return DraftAttachment(name: name, dataURL: "data:video/mp4;base64," + data.base64EncodedString(),
-                                   kind: .video)
-        default:
-            throw AttachmentError(message: ChatParameters.isOmni(model)
-                                  ? "Выберите MP4, Markdown (.md), PNG, JPEG или WebP."
-                                  : "Выберите Markdown (.md), PDF, PNG, JPEG или WebP.")
-        }
+        if images.contains(kind) { return try image(data: data, name: name) }
+        return try phone ? phoneFile(data, name: name) : document(data, name: name, model: model)
     }
 }

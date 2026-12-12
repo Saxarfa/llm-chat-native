@@ -81,8 +81,8 @@ final class ClaudeLookTests: XCTestCase {
         XCTAssertFalse(app.profileModels.contains("old-model"), "файла на ПК уже нет")
         XCTAssertFalse(app.profileModels.contains("phone/deleted.gguf"), "на телефоне не скачана")
         XCTAssertTrue(app.profileModels.contains("aistudio/gemini-9-test"))
-        XCTAssertEqual(app.profileModels.filter { $0 == "gemma-26b-qat" }.count, 1, "без повторов")
-        await app.saveModelProfile("gemma-26b-qat", ["tagline": "Для кода"])
-        XCTAssertEqual(ChatConfig.text(ChatConfig.dict(app.settings.modelProfiles["gemma-26b-qat"])["tagline"]), "Для кода")
+        XCTAssertEqual(app.profileModels.filter { $0 == "qwen4-35b-a3b" }.count, 1, "без повторов")
+        await app.saveModelProfile("qwen4-35b-a3b", ["tagline": "Для кода"])
+        XCTAssertEqual(ChatConfig.text(ChatConfig.dict(app.settings.modelProfiles["qwen4-35b-a3b"])["tagline"]), "Для кода")
     }
 }

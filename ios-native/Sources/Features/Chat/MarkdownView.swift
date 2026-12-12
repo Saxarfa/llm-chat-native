@@ -1,4 +1,21 @@
 import SwiftUI
+
+private enum MathFragment: AttributedStringKey {
+    typealias Value = Bool
+    static let name = "llmchat.math"
+}
+
+private struct CitationSources: EnvironmentKey {
+    static let defaultValue: [FeedSource] = []
+}
+
+private extension EnvironmentValues {
+    var citationSources: [FeedSource] {
+        get { self[CitationSources.self] }
+        set { self[CitationSources.self] = newValue }
+    }
+}
+
 import UIKit
 
 /// Строчная разметка (жирный, курсив, `код`, ссылки, зачёркивание) средствами системы.
@@ -25,6 +42,25 @@ enum InlineMarkdown {
         if let ready = cache.object(forKey: key) { return ready.value }
         let result = make(text, size: size, design: design, weight: weight)
         cache.setObject(Rendered(result), forKey: key)
+        return result
+    }
+
+    /// Ссылки принадлежат конкретному ответу: не сохраняем их в общем кэше разметки абзацев.
+    static func citing(_ text: AttributedString, sources: [FeedSource]) -> AttributedString {
+        guard !sources.isEmpty, text.characters.contains("[") else { return text }
+        let plain = String(text.characters)
+        var result = text
+        for (range, url) in Citations.links(in: plain, sources: sources) {
+            guard let start = AttributedString.Index(range.lowerBound, within: result),
+                  let end = AttributedString.Index(range.upperBound, within: result) else { continue }
+            let span = start..<end
+            guard result[span].runs.allSatisfy({ run in
+                run.link == nil && run.inlinePresentationIntent?.contains(.code) != true && run[MathFragment.self] != true
+            }) else { continue }
+            result[span].link = url
+            result[span].swiftUI.foregroundColor = Theme.muted
+            result[span].swiftUI.underlineStyle = Text.LineStyle(pattern: .solid, color: Theme.subtle)
+        }
         return result
     }
 
@@ -69,7 +105,9 @@ enum InlineMarkdown {
             guard let range = result.range(of: mark(number)) else { continue }
             let around = result[range].runs.first?.attributes ?? AttributeContainer()
             let formula = MathText.runs(MathCache.nodes(span.tex))
-            result.replaceSubrange(range, with: attributed(formula, size: size, design: design, weight: weight, around: around))
+            var fragment = attributed(formula, size: size, design: design, weight: weight, around: around)
+            fragment[MathFragment.self] = true
+            result.replaceSubrange(range, with: fragment)
         }
 
         var codeRanges: [Range<AttributedString.Index>] = []
@@ -205,6 +243,7 @@ struct DrawerFreeZone: ViewModifier {
 /// Ответ модели: блоки Markdown один под другим.
 struct MarkdownView: View {
     let blocks: [MarkdownBlock]
+    var sources: [FeedSource] = []
     /// Ответ ещё пишется: новые слова последнего абзаца проступают из прозрачности (`StreamTail`).
     var streaming = false
     /// Живой ответ (`LiveAnswerView`): только у его абзацев есть проявление (`StreamTail`). У сохранённых его нет вовсе —
@@ -223,11 +262,13 @@ struct MarkdownView: View {
                 MarkdownBlockView(block: block, style: style, live: live, tail: streaming && block.id == last)
             }
         }
+        .environment(\.citationSources, sources)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 private struct MarkdownBlockView: View {
+    @Environment(\.citationSources) private var sources
     let block: MarkdownBlock
     let style: AnswerStyle
     /// Блок живого ответа (`MarkdownView.live`).
@@ -238,7 +279,7 @@ private struct MarkdownBlockView: View {
     var body: some View {
         switch block.kind {
         case .heading(let level, let text):
-            Text(InlineMarkdown.render(text, size: style.heading(level), design: style.design, weight: .semibold))
+            Text(InlineMarkdown.citing(InlineMarkdown.render(text, size: style.heading(level), design: style.design, weight: .semibold), sources: sources))
                 .font(.system(size: style.heading(level), weight: .semibold, design: style.design))
                 .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)
@@ -289,7 +330,7 @@ private struct BodyText: View {
     var body: some View {
         // Текст ответа — шрифтом из настроек; по умолчанию с засечками, как в приложении Claude.
         let points = style.textSize
-        let rendered = InlineMarkdown.render(text, size: points, design: style.design)
+        let rendered = InlineMarkdown.citing(InlineMarkdown.render(text, size: points, design: style.design), sources: sources)
         let paragraph = Text(rendered)
             .font(.system(size: points, design: style.design))
             .foregroundStyle(color)
@@ -681,6 +722,7 @@ private struct TableLine: View {
 }
 
 private struct TableCell: View {
+    @Environment(\.citationSources) private var sources
     let text: String
     let isHeader: Bool
 
@@ -693,7 +735,7 @@ private struct TableCell: View {
     }
 
     var body: some View {
-        Text(InlineMarkdown.render(Self.clean(text), size: 15))
+        Text(InlineMarkdown.citing(InlineMarkdown.render(Self.clean(text), size: 15), sources: sources))
             .font(.system(size: 15, weight: isHeader ? .semibold : .regular))
             .foregroundStyle(isHeader ? Theme.ink : Theme.ink.opacity(0.92))
             .lineSpacing(3)

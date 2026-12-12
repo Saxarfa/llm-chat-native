@@ -17,6 +17,7 @@ struct StudioPanelSheet: View {
             case .model: StudioModelPanel(done: { dismiss() })
             case .format: StudioFormatPanel(done: { dismiss() })
             case .settings: StudioSettingsPanel()
+            case .translation: StudioTranslationPanel()
             case .loras: StudioLoraPanel()
             case .history: StudioHistoryPanel(onOpenArt: onOpenArt, done: { dismiss() })
             case .details: StudioDetailsPanel(onOpenArt: onOpenArt, done: { dismiss() })
@@ -573,103 +574,6 @@ private struct LoraStrengthRow: View {
 
 // MARK: - История
 
-private struct StudioHistoryPanel: View {
-    @Environment(AppModel.self) private var model
-    let onOpenArt: (String) -> Void
-    let done: () -> Void
-    @State private var confirmClear = false
-
-    var body: some View {
-        let studio = model.studio
-        let jobs = studio.completed
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                SheetHeader(title: "История артов", subtitle: jobs.isEmpty ? nil : "Всего \(jobs.count)")
-                HStack {
-                    Spacer()
-                    Button(role: .destructive) {
-                        confirmClear = true
-                    } label: {
-                        Label("Очистить", systemImage: "trash")
-                            .font(.system(size: 14, weight: .medium))
-                            .frame(minHeight: 40)
-                    }
-                    .foregroundStyle(Theme.danger)
-                    .disabled(studio.deleting || (studio.clearableCount == 0 && !studio.historyMayBeTruncated))
-                }
-                .padding(.horizontal, 16)
-                if jobs.isEmpty {
-                    SettingsNote(text: "Артов пока нет.")
-                        .padding(.horizontal, 16)
-                } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                        ForEach(jobs) { job in
-                            cell(job)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                }
-            }
-            .padding(.bottom, 32)
-        }
-        .confirmationDialog("Очистить историю артов?", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("Очистить историю", role: .destructive) {
-                Task { await studio.clearHistory() }
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            if studio.historyMayBeTruncated {
-                Text("Будут удалены все завершённые задания, кроме избранного.")
-            } else {
-                Text("Будет удалено артов: \(studio.clearableCount). Избранное останется.")
-            }
-        }
-    }
-
-    private func cell(_ job: StudioJob) -> some View {
-        let studio = model.studio
-        return Button {
-            studio.select(job)
-            done()
-        } label: {
-            StudioThumb(id: job.id)
-                .aspectRatio(1, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(alignment: .topTrailing) {
-                    if job.favorite {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.white)
-                            .padding(5)
-                            .background(.black.opacity(0.45), in: Circle())
-                            .padding(5)
-                    }
-                }
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(job.id == studio.selected?.id ? Theme.ink : Color.clear, lineWidth: 2)
-                )
-        }
-        .buttonStyle(PressScaleStyle())
-        .accessibilityLabel("Арт: \(job.prompt.prefix(60))")
-        .accessibilityIdentifier("studio.history.cell")
-        .contextMenu {
-            Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") { onOpenArt(job.id) }
-            Button(job.favorite ? "Убрать из избранного" : "В избранное", systemImage: job.favorite ? "star.slash" : "star") {
-                Task { await studio.toggleFavorite(job) }
-            }
-            Button("Повторить настройки", systemImage: "repeat") {
-                studio.reuse(job)
-                done()
-            }
-            .disabled(studio.busy || studio.pendingJob != nil || studio.loop)
-            Button("Удалить", systemImage: "trash", role: .destructive) {
-                Task { await studio.delete(job) }
-            }
-        }
-    }
-}
-
 // MARK: - Об арте
 
 private struct StudioDetailsPanel: View {
@@ -738,7 +642,7 @@ private struct StudioDetailsPanel: View {
                             studio.reuse(job)
                             done()
                         }
-                        .disabled(studio.busy || studio.loop)
+                        .disabled(!studio.canReuse)
                         Button(role: .destructive) {
                             Task {
                                 await studio.delete(job)

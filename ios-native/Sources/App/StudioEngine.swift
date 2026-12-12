@@ -6,12 +6,13 @@ import UIKit
 
 /// Студия картинок (ComfyUI) — перенос `ImageStudio.tsx`/`useImageDraft.ts` для телефона.
 /// Черновик настроек общий для аккаунта: правки уходят на сервер пачками, ответ сервера —
-/// источник правды. Ход генерации сервер не рассылает событиями, поэтому, пока студия
-/// открыта, список заданий опрашивается, как на сайте.
+/// источник правды. Открытая студия обновляет задания по событию завершения.
+/// Опрос показывает прогресс и восстанавливает пропущенные события.
 @MainActor
 @Observable
 final class StudioModel {
     enum Undo: Equatable {
+        case settings(StudioDraft)
         case single(StudioJob)
         case batch(String, Int)
     }
@@ -21,6 +22,7 @@ final class StudioModel {
     var ready = false
     var switching = false
     var syncError: String?
+    private var configCheckFailed = false
     var config: StudioConfig?
     var jobs: [StudioJob] = [] {
         didSet {
@@ -28,7 +30,15 @@ final class StudioModel {
             // Готовые и очередь считаются один раз на изменение заданий, а не при каждом обращении:
             // виды студии и шторка зовут их по многу раз за перерисовку (аудит 20.11.2026).
             let done = jobs.filter(\.isDone)
-            if done != completed { completed = done }
+            if done != completed {
+                completed = done
+                historyVersion += 1
+                if let page = historySelection {
+                    let fresh = Dictionary(done.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    let next = page.map { fresh[$0.id] ?? $0 }
+                    if next != page { historySelection = next }
+                }
+            }
             let active = jobs.filter(\.isActive).sorted { $0.created < $1.created }
             if active != activeJobs { activeJobs = active }
         }
@@ -43,7 +53,15 @@ final class StudioModel {
     var busy = false
     var error: String?
     /// Выбранный в ленте арт; `nil` — показывать самый новый.
-    var selectedID: String?
+    var selectedID: String? {
+        didSet { if selectedID == nil { historySelection = nil } }
+    }
+    var historyFilter = StudioHistoryFilter()
+    private(set) var historyVersion = 0
+    private var historySelection: [StudioJob]?
+    var sceneJobs: [StudioJob] { historySelection ?? completed }
+    var followingRecent: Bool { historySelection == nil }
+    private var favoritePending: Set<String> = []
     var deleting = false
     var undo: Undo?
     var catalog: [LoraEntry] = []
@@ -68,6 +86,8 @@ final class StudioModel {
     @ObservationIgnored private var unfinishedNumbers: [String: String] = [:]
     @ObservationIgnored private var pauseChanged = false
     @ObservationIgnored private var jobsRevision = 0
+    @ObservationIgnored private var completionFetchActive = false
+    @ObservationIgnored private var completionPending = false
     @ObservationIgnored private var stopping: Set<String> = []
     @ObservationIgnored private var loopRevision = 0
     @ObservationIgnored private var loopPending = false
@@ -93,7 +113,7 @@ final class StudioModel {
     var seedLocked: Bool { draft.seed != "-1" }
 
     var selected: StudioJob? {
-        let done = completed
+        let done = sceneJobs
         return done.first { $0.id == selectedID } ?? done.first
     }
 
@@ -106,6 +126,7 @@ final class StudioModel {
 
     /// Пояснение под кнопкой, когда генерация недоступна не по вине настроек.
     var notice: String? {
+        if configCheckFailed, pendingJob == nil { return "Не удалось проверить ComfyUI. Повторяю подключение…" }
         if let config, !config.online, pendingJob == nil { return "ComfyUI не запущен" }
         return nil
     }
@@ -128,6 +149,7 @@ final class StudioModel {
     // MARK: - Жизненный цикл
 
     func reset() {
+        completionPending = false
         flushTask?.cancel()
         writer?.cancel()
         writer = nil
@@ -140,6 +162,7 @@ final class StudioModel {
         switching = false
         syncError = nil
         config = nil
+        configCheckFailed = false
         jobs = []
         historyReady = false
         loop = false
@@ -148,6 +171,8 @@ final class StudioModel {
         error = nil
         selectedID = nil
         deleting = false
+        historyFilter = StudioHistoryFilter()
+        favoritePending = []
         undo = nil
         catalog = []
         loraSets = []
@@ -191,9 +216,23 @@ final class StudioModel {
         guard let api else { return }
         do {
             config = StudioConfig(json: try await api.json("/api/images/config", timeout: 15))
+            configCheckFailed = false
         } catch is CancellationError {
         } catch {
-            if config != nil { config?.online = false } else { config = StudioConfig() }
+            configCheckFailed = true
+            config = nil
+        }
+    }
+
+    func refreshCompletedJobs() async {
+        guard app?.screen == .studio, !isPreview else { return }
+        completionPending = true
+        guard !completionFetchActive else { return }
+        completionFetchActive = true
+        defer { completionFetchActive = false }
+        while completionPending && app?.screen == .studio && !Task.isCancelled {
+            completionPending = false
+            await refreshJobs()
         }
     }
 
@@ -223,7 +262,7 @@ final class StudioModel {
                     await flush()
                 }
             }
-            if let id = selectedID, !completed.contains(where: { $0.id == id }) { selectedID = nil }
+            if let id = selectedID, !sceneJobs.contains(where: { $0.id == id }) { selectedID = nil }
             if error == "Нет связи с компьютером." { error = nil }
         } catch is CancellationError {
         } catch let failure as APIError where failure.status == 401 {
@@ -400,12 +439,13 @@ final class StudioModel {
         guard await flush() else { return }
         do {
             let result = try await api.json("/api/images", method: "POST", body: parameters, timeout: 30)
-            if let raw = result["job"] as? [String: Any], let job = StudioJob(json: raw) {
-                jobs.removeAll { $0.id == job.id }
+            if let raw = result["job"] as? [String: Any], let job = StudioJob(json: raw),
+               !jobs.contains(where: { $0.id == job.id }) {
                 jobs.insert(job, at: 0)
                 activeIDs.insert(job.id)
             }
             selectedID = nil
+            Task { await refreshJobs() }
         } catch {
             self.error = (error as? APIError)?.message ?? "Не удалось запустить генерацию."
             Haptics.error()
@@ -451,14 +491,15 @@ final class StudioModel {
             }
         }
         guard revision == loopRevision else { return }
-        var body: [String: Any] = ["enabled": enabled, "paused": enabled && !valid, "revision": revision]
+        var body: [String: Any] = ["enabled": enabled, "paused": enabled && !valid, "revision": revision, "source_tab": tab]
         if valid { body["parameters"] = draft.parameters }
         do {
             let result = try await api.json("/api/images/loop", method: "PUT", body: body, timeout: 30)
             if revision == loopRevision {
                 loop = (result["enabled"] as? Bool) == true
                 loopPaused = (result["paused"] as? Bool) == true
-                if enabled { selectedID = nil }
+                if loop != enabled { error = enabled ? "Не удалось включить цикл." : "Не удалось выключить цикл." }
+                else if enabled { selectedID = nil }
             }
         } catch {
             if revision == loopRevision {
@@ -472,10 +513,22 @@ final class StudioModel {
 
     // MARK: - История
 
-    func select(_ job: StudioJob) {
-        Haptics.tap()
-        selectedID = job.id == completed.first?.id ? nil : job.id
+    func history(_ filter: StudioHistoryFilter) async throws -> StudioHistoryPage {
+        if isPreview { return StudioHistoryPage(preview: completed, filter: filter) }
+        guard let api else { throw APIError.unreachable }
+        let json = try await api.json("/api/images/history/search", method: "POST", body: filter.parameters())
+        return StudioHistoryPage(json: json)
     }
+
+    /// Фильтры и страница сохраняются, пока пользователь листает выбранную выдачу. Опрос очереди
+    /// не должен сбрасывать выбор арта, которого уже нет среди последних ста.
+    func select(_ job: StudioJob, from page: [StudioJob]? = nil) {
+        Haptics.tap()
+        historySelection = page
+        selectedID = page == nil && job.id == completed.first?.id ? nil : job.id
+    }
+
+    func selectNeighbor(_ job: StudioJob) { select(job, from: historySelection) }
 
     /// Замок seed у «Создать»: закрепить seed арта на сцене (или новый случайный) либо вернуть случайный.
     func toggleSeedLock() {
@@ -542,22 +595,25 @@ final class StudioModel {
     }
 
     func toggleFavorite(_ job: StudioJob) async {
+        guard favoritePending.insert(job.id).inserted else { return }
+        defer { favoritePending.remove(job.id) }
         Haptics.tap()
-        let current = jobs.first { $0.id == job.id } ?? job
-        if isPreview {
-            replace(job.id) { $0.favorite.toggle() }
-            return
-        }
-        guard let api else { return }
-        do {
-            let result = try await api.json("/api/images/\(APIClient.pathSafe(job.id))/favorite", method: "PATCH",
-                                            body: ["favorite": !current.favorite])
-            if let raw = result["job"] as? [String: Any], let updated = StudioJob(json: raw) {
-                replace(job.id) { $0 = updated }
+        var updated = jobs.first { $0.id == job.id } ?? job
+        updated.favorite.toggle()
+        if !isPreview {
+            guard let api else { return }
+            do {
+                let result = try await api.json("/api/images/\(APIClient.pathSafe(job.id))/favorite", method: "PATCH",
+                                                body: ["favorite": updated.favorite])
+                if let raw = result["job"] as? [String: Any], let value = StudioJob(json: raw) { updated = value }
+            } catch {
+                self.error = (error as? APIError)?.message ?? "Не удалось изменить избранное."
+                return
             }
-        } catch {
-            self.error = (error as? APIError)?.message ?? "Не удалось изменить избранное."
         }
+        if let index = historySelection?.firstIndex(where: { $0.id == job.id }) { historySelection?[index] = updated }
+        if let index = jobs.firstIndex(where: { $0.id == job.id }) { jobs[index] = updated }
+        else { historyVersion += 1 }
     }
 
     func delete(_ job: StudioJob) async {
@@ -574,6 +630,9 @@ final class StudioModel {
                 return
             }
         }
+        historySelection?.removeAll { $0.id == job.id }
+        if selectedID == job.id { selectedID = historySelection?.first?.id }
+        if !jobs.contains(where: { $0.id == job.id }) { historyVersion += 1 }
         jobs.removeAll { $0.id == job.id }
         showUndo(.single(job))
     }
@@ -600,17 +659,26 @@ final class StudioModel {
         }
         jobs.removeAll { job in removable.contains { $0.id == job.id } }
         selectedID = nil
+        historyVersion += 1
         showUndo(.batch(batch, count))
     }
 
-    var clearableCount: Int {
-        jobs.filter { !$0.favorite && ["done", "error", "cancelled"].contains($0.status) }.count
+    var canReuse: Bool { ready && !busy && !loop && pendingJob == nil && !switching }
+
+    var canRestore: Bool {
+        if deleting { return false }
+        if case .settings? = undo { return canReuse }
+        return undo != nil
     }
 
-    var historyMayBeTruncated: Bool { jobs.count >= 100 }
-
     func restore() async {
-        guard let undo, !deleting else { return }
+        guard let undo, canRestore else { return }
+        if case .settings(let saved) = undo {
+            edit { $0 = saved }
+            self.undo = nil
+            Haptics.tap()
+            return
+        }
         deleting = true
         defer { deleting = false }
         Haptics.tap()
@@ -622,6 +690,7 @@ final class StudioModel {
         guard let api else { return }
         do {
             switch undo {
+            case .settings: return
             case .single(let job):
                 let result = try await api.json("/api/images/\(APIClient.pathSafe(job.id))/restore", method: "POST")
                 if let raw = result["job"] as? [String: Any], let restored = StudioJob(json: raw) {
@@ -633,7 +702,8 @@ final class StudioModel {
                 _ = try await api.json("/api/images/history/\(APIClient.pathSafe(batch))/restore", method: "POST")
                 await refreshJobs()
             }
-            self.undo = nil
+            historyVersion += 1
+            if self.undo == undo { self.undo = nil }
         } catch {
             self.error = (error as? APIError)?.message ?? "Не удалось вернуть арт."
         }
@@ -653,33 +723,10 @@ final class StudioModel {
     /// «Повторить настройки»: всё, кроме seed, — как у выбранного арта. `keepSeed` — и seed тоже
     /// (пункт меню арта «Взять настройки и seed»): так получается тот же арт с правками промпта.
     func reuse(_ job: StudioJob, keepSeed: Bool = false) {
-        guard !busy, !loop else { return }
-        defer {
-            if keepSeed, let seed = job.seed {
-                edit { $0.seed = String(seed) }
-                show("Настройки и seed взяты · \(seed)")
-            }
-        }
-        Haptics.tap()
-        if job.isCloud {
-            edit { $0.prompt = job.prompt }
-            return
-        }
-        edit { draft in
-            draft.prompt = job.prompt
-            if !job.model.isEmpty { draft.model = job.model }
-            draft.size = "custom"
-            draft.width = String(job.sourceWidth ?? job.width)
-            draft.height = String(job.sourceHeight ?? job.height)
-            if let steps = job.steps { draft.steps = steps }
-            if let cfg = job.cfg { draft.cfg = cfg }
-            if let sampler = job.sampler, !sampler.isEmpty { draft.sampler = sampler }
-            if let negative = job.negative { draft.negative = negative }
-            if let scheduler = job.scheduler, !scheduler.isEmpty { draft.scheduler = scheduler }
-            draft.denoise = job.denoise ?? 1
-            if let loras = job.loras { draft.loras = loras }
-            draft.seed = "-1"
-        }
+        guard canReuse else { return }
+        let previous = draft
+        edit { $0.reuse(job, keepSeed: keepSeed) }
+        if previous != draft { showUndo(.settings(previous)) }
     }
 
     private func replace(_ id: String, _ change: (inout StudioJob) -> Void) {
@@ -734,7 +781,8 @@ final class StudioModel {
 
     /// Применить набор; `false` — каких-то LoRA из набора нет в ComfyUI.
     func applySet(_ set: LoraSet) -> Bool {
-        guard set.loras.allSatisfy({ item in catalog.contains { $0.name == item.name } }) else { return false }
+        guard set.architecture == StudioModels.engine(draft.model),
+              set.loras.allSatisfy({ item in catalog.contains { $0.name == item.name } }) else { return false }
         Haptics.tap()
         edit { $0.loras = set.loras }
         return true

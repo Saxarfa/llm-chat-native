@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Окна студии, открываемые снизу.
 enum StudioPanel: String, Identifiable {
-    case model, format, settings, history, details, loras
+    case model, format, settings, history, details, loras, translation
     var id: String { rawValue }
 }
 
@@ -14,6 +14,7 @@ struct StudioScreen: View {
     @State private var panel: StudioPanel?
     @State private var viewer: ViewerItem?
     @FocusState private var typing: Bool
+    @State private var pendingViewer: String?
 
     private var studio: StudioModel { model.studio }
 
@@ -31,7 +32,7 @@ struct StudioScreen: View {
                             .padding(.top, 10)
                     }
                     if let undo = studio.undo {
-                        UndoBar(undo: undo)
+                        StudioUndoBar(undo: undo)
                             .padding(.top, 8)
                             .transition(.opacity)
                     }
@@ -54,13 +55,13 @@ struct StudioScreen: View {
         .safeAreaInset(edge: .top, spacing: 0) { header }
         .background(Theme.canvas.ignoresSafeArea())
         .task { await studio.run() }
-        .sheet(item: $panel) { kind in
+        .sheet(item: $panel, onDismiss: {
+            if let id = pendingViewer, studio.selected?.id == id { viewer = ViewerItem(source: .art(id)) }
+            pendingViewer = nil
+        }) { kind in
             StudioPanelSheet(kind: kind, onOpenArt: { id in
+                pendingViewer = id
                 panel = nil
-                Task {
-                    try? await Task.sleep(nanoseconds: 450_000_000)
-                    viewer = ViewerItem(source: .art(id))
-                }
             })
             .environment(model)
         }
@@ -154,8 +155,8 @@ private struct StudioStage: View {
                     TabView(selection: Binding(
                         get: { studio.selected?.id ?? selected.id },
                         set: { id in
-                            if id != studio.selected?.id, let job = studio.completed.first(where: { $0.id == id }) {
-                                studio.select(job)
+                            if id != studio.selected?.id, let job = studio.sceneJobs.first(where: { $0.id == id }) {
+                                studio.selectNeighbor(job)
                             }
                         }
                     )) {
@@ -197,7 +198,7 @@ private struct StudioStage: View {
     /// по обе стороны от показанного всегда есть куда листать. Раньше пейджер держал всю историю и
     /// пересобирал её на каждом опросе студии (аудит 20.11.2026).
     private func pages(around id: String) -> ArraySlice<StudioJob> {
-        let done = studio.completed
+        let done = studio.sceneJobs
         let index = done.firstIndex { $0.id == id } ?? 0
         let lower = max(0, index / 10 * 10 - 10)
         let upper = min(done.count, lower + 30)
@@ -230,6 +231,7 @@ private struct StudioStage: View {
                 } label: {
                     Label("Взять настройки и seed", systemImage: "lock")
                 }
+                .disabled(!studio.canReuse)
             }
             let favorite = (studio.jobs.first { $0.id == job.id } ?? job).favorite
             Button {
@@ -479,7 +481,7 @@ struct StudioThumb: View {
 }
 
 /// «Арт удалён · Вернуть».
-private struct UndoBar: View {
+struct StudioUndoBar: View {
     @Environment(AppModel.self) private var model
     let undo: StudioModel.Undo
 
@@ -492,6 +494,7 @@ private struct UndoBar: View {
             Button("Вернуть") {
                 Task { await model.studio.restore() }
             }
+            .disabled(!model.studio.canRestore)
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(Theme.ink)
             .frame(minHeight: 40)
@@ -503,6 +506,7 @@ private struct UndoBar: View {
 
     private var text: String {
         switch undo {
+        case .settings: return "Настройки повторены"
         case .single: return "Арт удалён"
         case .batch(_, let count): return "Удалено артов · \(count)"
         }
@@ -605,6 +609,8 @@ private struct StudioComposer: View {
                 .buttonStyle(PressScaleStyle())
                 .accessibilityLabel("Настройки генерации")
                 .accessibilityIdentifier("studio.settings")
+                Chip(title: "Перевести", symbol: "character.bubble") { onPanel(.translation) }
+                    .disabled(studio.draft.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .modifier(EdgeToEdgeRow())

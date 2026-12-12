@@ -175,7 +175,7 @@ struct ComputerPage: View {
             }
             CardDivider()
             ValueRow(title: "Загружены", value: overview.loadedModels.isEmpty ? "нет моделей"
-                     : overview.loadedModels.map { ChatConfig.modelName($0, profiles: model.settings.modelProfiles) }.joined(separator: ", "))
+                     : overview.loadedModels.map { model.settings.modelName($0) }.joined(separator: ", "))
         }
 
         let tasks = overview.tasks + model.queuedTasks
@@ -331,8 +331,7 @@ struct ModelsPage: View {
                         if index > 0 { CardDivider() }
                         NavigationLink(value: SettingsPage.model(id)) {
                             HStack(spacing: 12) {
-                                AvatarView(image: ChatConfig.text(ChatConfig.dict(model.settings.modelProfiles[id])["avatar"]),
-                                           name: name(id), size: 34)
+                                ModelPortrait(modelID: id, size: 34)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
                                         Text(name(id))
@@ -374,7 +373,7 @@ struct ModelsPage: View {
     }
 
     private func name(_ id: String) -> String {
-        ChatConfig.modelName(id, profiles: model.settings.modelProfiles)
+        model.settings.modelName(id)
     }
 }
 
@@ -386,6 +385,7 @@ struct ModelProfilePage: View {
     let modelID: String
     @State private var alias = ""
     @State private var tagline = ""
+    @State private var editingPortrait = false
     @State private var picked: PhotosPickerItem?
     @State private var choosing = false
     @FocusState private var focus: Field?
@@ -393,13 +393,20 @@ struct ModelProfilePage: View {
     private enum Field { case alias, tagline }
 
     private var profile: [String: Any] { ChatConfig.dict(model.settings.modelProfiles[modelID]) }
-    private var defaultName: String { ChatConfig.modelName(modelID, profiles: [:]) }
+    private var defaultName: String { model.settings.chatGPT[modelID]?.name ?? ChatConfig.modelName(modelID, profiles: [:]) }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(spacing: 12) {
-                    AvatarView(image: ChatConfig.text(profile["avatar"]), name: alias.isEmpty ? defaultName : alias, size: 84)
+                    Button { editingPortrait = true } label: {
+                        ModelPortrait(modelID: modelID, size: 84)
+                            .overlay(alignment: .bottomTrailing) {
+                                Image(systemName: "pencil").font(.system(size: 14, weight: .medium))
+                                    .frame(width: 26, height: 26).background(Theme.card, in: Circle())
+                            }
+                    }
+                    .buttonStyle(PressScaleStyle())
                     HStack(spacing: 10) {
                         Button("Изменить фото") { choosing = true }
                             .buttonStyle(PillButtonStyle())
@@ -446,6 +453,10 @@ struct ModelProfilePage: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .accessibilityIdentifier("model.page")
+        .sheet(isPresented: $editingPortrait) {
+            let active = modelID == model.activeModelID
+            PortraitEditor(modelID: modelID, profile: profile, level: ContextLevel(fraction: active ? model.activeContext?.fraction : nil))
+        }
         .photosPicker(isPresented: $choosing, selection: $picked, matching: .images)
         .onAppear {
             alias = ChatConfig.text(profile["alias"]) ?? ""
@@ -467,7 +478,7 @@ struct ModelProfilePage: View {
                     model.settingsNotice = "Не удалось открыть фото."
                     return
                 }
-                await model.saveModelProfile(modelID, ["avatar": avatar])
+                await model.saveModelProfile(modelID, ["avatar": avatar, "avatarMode": "photo"])
             }
         }
     }

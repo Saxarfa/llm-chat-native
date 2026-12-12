@@ -193,7 +193,7 @@ enum PreviewScene: String, CaseIterable {
         value.ramUsedMB = 21_400
         value.ramTotalMB = 65_400
         value.gpus = [.init(name: "NVIDIA GeForce RTX 4090", usedMB: 17_800, totalMB: 24_564, utilization: 62)]
-        value.loadedModels = ["gemma-26b-qat"]
+        value.loadedModels = ["qwen4-35b-a3b"]
         value.tasks = [SystemTask(kind: "chat", id: "7", title: "Как устроен WAL в SQLite", phase: "Генерация ответа", progress: nil),
                        SystemTask(kind: "image", id: "j1", title: "Маяк на скале в шторм, масло", phase: "Генерация изображения…", progress: 40)]
         value.gpuBusy = true
@@ -264,9 +264,7 @@ enum PreviewScene: String, CaseIterable {
     }()
 
     static let modelOptions: [ModelOption] = [
-        ModelOption(id: "gemma-26b-qat", name: "Gemma 26B QAT", group: .local, loaded: true),
-        ModelOption(id: "qwen-3.8-27b-it", name: "Qwen 3.8 27B It", group: .local, loaded: false),
-        ModelOption(id: "muse-glimmer-30b", name: "Muse Glimmer 30B", group: .local, loaded: false),
+        ModelOption(id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B", group: .local, loaded: true),
         ModelOption(id: "aistudio/gemini-4-hydrogen", name: "Gemini 4 Hydrogen", group: .studio, loaded: false),
         ModelOption(id: "aistudio/gemma-4-31b-it", name: "Gemma 4 31B", group: .studio, loaded: false),
         // Облачные сервисы — во «Других моделях», по разделу на сервис.

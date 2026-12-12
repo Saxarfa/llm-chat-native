@@ -123,7 +123,7 @@ extension AppModel {
         for message in messages {
             let who = message.isUser
                 ? (user?.shownName ?? "Вы")
-                : (message.model.isEmpty ? "Модель" : ChatConfig.modelName(message.model, profiles: settings.modelProfiles))
+                : (message.model.isEmpty ? "Модель" : settings.modelName(message.model))
             var body = message.text
             let files = message.attachments.map { "Вложение: \($0.name)" }
             if !files.isEmpty { body += (body.isEmpty ? "" : "\n\n") + files.joined(separator: "\n") }

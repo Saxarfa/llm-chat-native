@@ -142,6 +142,7 @@ extension AppModel {
     /// Сессию удалили: ответ в ней останавливается, копия и память модели уходят.
     func dropPhoneSession(_ id: String) {
         stopRun(id)
+        forgetChatState(id)
         if uploads[id] != nil { dropped.insert(id) }
         store.remove(id)
         phone.forget(id)
@@ -361,6 +362,7 @@ extension AppModel {
     /// Всё, что приложение помнит о сессии, — под новым именем. Прежнюю сессию оно перечитает с ПК.
     private func move(_ old: String, to copy: LocalChat) {
         let new = copy.id
+        chatSync.forget(old)
         rawChats[new] = rawChats.removeValue(forKey: old)
         rawChats[new]?.updatedAt = 0
         rawChats[new]?.title = copy.title

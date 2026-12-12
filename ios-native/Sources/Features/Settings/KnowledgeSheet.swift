@@ -147,10 +147,12 @@ private struct LibraryView: View {
     let onRemoved: () -> Void
 
     @State private var documents: [KnowledgeDocument]?
+    @State private var loadID = UUID()
     @State private var busy = false
     @State private var notice: String?
     @State private var importing = false
     @State private var writingNote = false
+    @State private var reading: KnowledgeDocument?
     @State private var renaming = false
     @State private var newName = ""
     @State private var confirmDelete = false
@@ -205,6 +207,9 @@ private struct LibraryView: View {
                     }
                     .disabled(busy)
 
+                    KnowledgeSearch(library: library)
+                        .id(library.id)
+
                     if let documents {
                         if documents.isEmpty {
                             SettingsNote(text: "В базе пока нет документов.")
@@ -242,9 +247,10 @@ private struct LibraryView: View {
             Task { await upload(urls) }
         }
         .sheet(isPresented: $writingNote) {
-            NoteEditor { title, text in
-                await perform { try await model.addNote(title: title, text: text, to: library) }
-            }
+            NoteEditor(library: library, onSaved: { await load() })
+        }
+        .sheet(item: $reading) { document in
+            KnowledgeReader(library: library, initial: document, onSaved: { await load() })
         }
         .alert("Переименовать базу", isPresented: $renaming) {
             TextField("Название", text: $newName)
@@ -284,31 +290,38 @@ private struct LibraryView: View {
 
     private func row(_ document: KnowledgeDocument) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: document.status == "error" ? "exclamationmark.triangle" : "doc.text")
-                .font(.system(size: 15))
-                .foregroundStyle(document.status == "error" ? Theme.danger : Theme.muted)
-                .frame(width: 22)
-                .padding(.trailing, 8)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(document.title)
-                    .font(.system(size: RowMetrics.text))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(2)
-                HStack(spacing: 6) {
-                    if document.working {
-                        // Документ разбирается — как все статусы: «Атом» с орбитами и волна.
-                        AtomIndicator(size: 14, orbits: true)
-                        WaveText(text: document.statusText, size: 13, color: Theme.subtle)
-                    } else {
-                        Text(document.statusText)
-                            .font(.system(size: 13))
-                            .foregroundStyle(document.status == "error" ? Theme.danger : Theme.subtle)
+            Button { reading = document } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: document.status == "error" ? "exclamationmark.triangle" : "doc.text")
+                        .font(.system(size: 15))
+                        .foregroundStyle(document.status == "error" ? Theme.danger : Theme.muted)
+                        .frame(width: 22)
+                        .padding(.trailing, 8)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(document.title)
+                            .font(.system(size: RowMetrics.text))
+                            .foregroundStyle(Theme.ink)
                             .lineLimit(2)
+                        HStack(spacing: 6) {
+                            if document.working {
+                                // Документ разбирается — как все статусы: «Атом» с орбитами и волна.
+                                AtomIndicator(size: 14, orbits: true)
+                                WaveText(text: document.statusText, size: 13, color: Theme.subtle)
+                            } else {
+                                Text(document.statusText)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(document.status == "error" ? Theme.danger : Theme.subtle)
+                                    .lineLimit(2)
+                            }
+                        }
                     }
+                    .padding(.vertical, 12)
+                    Spacer(minLength: 4)
                 }
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 12)
-            Spacer(minLength: 4)
+            .buttonStyle(RowPressStyle())
+            .disabled(busy || document.working)
             Menu {
                 if document.status == "error" || document.status == "interrupted" {
                     Button {
@@ -337,10 +350,15 @@ private struct LibraryView: View {
     }
 
     private func load() async {
+        let request = UUID()
+        loadID = request
         do {
-            documents = try await model.documents(in: library)
+            let items = try await model.documents(in: library)
+            guard !Task.isCancelled, loadID == request else { return }
+            documents = items
         } catch is CancellationError {
         } catch {
+            guard !Task.isCancelled, loadID == request else { return }
             if documents == nil { documents = [] }
             notice = (error as? APIError)?.message ?? "Не удалось загрузить документы."
         }
@@ -383,24 +401,67 @@ private struct LibraryView: View {
     }
 }
 
-/// Новая заметка в базе знаний: название и текст.
-private struct NoteEditor: View {
+/// Для редактирования берём полный текст, а не склеиваем перекрывающиеся фрагменты.
+struct NoteEditor: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    let onSave: (String, String) async -> Bool
-    @State private var title = ""
-    @State private var text = ""
+    let library: KnowledgeLibrary
+    let original: KnowledgeText?
+    let onSaved: () async -> Void
+    @State private var title: String
+    @State private var text: String
     @State private var saving = false
     @State private var confirmDiscard = false
+    @State private var failure: String?
+    @State private var conflict = false
+    @State private var comparison: KnowledgeText?
 
-    private var canSave: Bool {
-        !saving && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    init(library: KnowledgeLibrary, original: KnowledgeText? = nil, onSaved: @escaping () async -> Void) {
+        self.library = library
+        self.original = original
+        self.onSaved = onSaved
+        _title = State(initialValue: original?.document.title ?? "")
+        _text = State(initialValue: original?.text ?? "")
     }
 
-    /// Что-то уже набрано: свайп вниз окно не закрывает, «Отмена» сначала спрашивает.
-    private var dirty: Bool {
-        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var canSave: Bool {
+        !saving && !conflict && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && title.utf16.count <= 200 && text.utf16.count <= 2_000_000
+            && text.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count >= 10
+    }
+
+    private var dirty: Bool { title != (original?.document.title ?? "") || text != (original?.text ?? "") }
+
+    private func save() async {
+        guard canSave else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            if let current = comparison ?? original {
+                try await model.updateDocument(current.document, title: title, text: text)
+            } else {
+                try await model.addNote(title: title, text: text, to: library)
+            }
+            await onSaved()
+            dismiss()
+        } catch {
+            failure = (error as? APIError)?.message ?? "Не удалось сохранить документ."
+            if original != nil, (error as? APIError)?.status == 409 {
+                conflict = true
+                comparison = nil
+            }
+        }
+    }
+
+    private func compare() async {
+        guard let original, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            comparison = try await model.currentKnowledgeText(original.document)
+            conflict = false
+            failure = nil
+        } catch { failure = (error as? APIError)?.message ?? "Не удалось загрузить текущую версию." }
     }
 
     var body: some View {
@@ -413,23 +474,17 @@ private struct NoteEditor: View {
                         Button("Продолжить", role: .cancel) {}
                     }
                 Spacer()
-                Text("Заметка")
+                Text(original == nil ? "Заметка" : "Документ")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                 Spacer()
                 Button {
-                    Task {
-                        saving = true
-                        let done = await onSave(title.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                text.trimmingCharacters(in: .whitespacesAndNewlines))
-                        saving = false
-                        if done { dismiss() }
-                    }
+                    Task { await save() }
                 } label: {
                     if saving {
                         ProgressView().tint(Theme.muted)
                     } else {
-                        Text("Сохранить").fontWeight(.semibold)
+                        Text(comparison == nil ? "Сохранить" : "Сохранить мои правки").fontWeight(.semibold)
                     }
                 }
                 .foregroundStyle(canSave ? Theme.ink : Theme.subtle)
@@ -439,6 +494,19 @@ private struct NoteEditor: View {
             .frame(minHeight: 44)
             .padding(.top, 14)
 
+            if let failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
+            if conflict {
+                Button("Загрузить текущую версию") { Task { await compare() } }
+            }
+            if let comparison {
+                SectionCaption(text: "На сервере · " + comparison.document.title)
+                ScrollView { Text(comparison.text).textSelection(.enabled) }.frame(maxHeight: 130)
+            }
+            if title.utf16.count > 200 { SettingsNote(text: "Сократите название до 200 символов.") }
+            if text.utf16.count > 2_000_000 { SettingsNote(text: "Сократите текст до 2 000 000 символов.") }
+            else if !text.isEmpty && text.trimmingCharacters(in: .whitespacesAndNewlines).utf16.count < 10 {
+                SettingsNote(text: "Минимум 10 символов в тексте.")
+            }
             TextField("Название", text: $title)
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(Theme.ink)
@@ -470,6 +538,7 @@ private struct NoteEditor: View {
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(28)
         // Недописанная заметка не теряется от случайного свайпа вниз.
+        .disabled(saving)
         .interactiveDismissDisabled(dirty || saving)
     }
 

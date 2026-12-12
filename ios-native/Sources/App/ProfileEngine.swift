@@ -37,24 +37,27 @@ extension AppModel {
     // MARK: - Профили моделей
 
     /// Название, описание и аватар модели (`model_profiles` в настройках).
-    func saveModelProfile(_ id: String, _ patch: [String: Any]) async {
+    @discardableResult
+    func saveModelProfile(_ id: String, _ patch: [String: Any]) async -> Bool {
         let previous = settings.modelProfiles[id]
         settings.modelProfiles[id] = ChatConfig.dict(previous).merging(patch) { _, new in new }
-        guard preview == nil else { return }
+        guard preview == nil else { return true }
         // Модель телефона: имя и фото сохраняются на телефоне сразу, ПК — когда ответит.
         let onPhone = PhoneModelID.isPhone(id)
         if onPhone {
             PhoneProfiles.save(id, patch)
-            if offline { return }
+            if offline { return true }
         }
         do {
             guard let api else { throw APIError.unreachable }
             _ = try await api.json("/api/settings", method: "POST", body: ["model_profiles": [id: patch]])
+            return true
         } catch {
-            if onPhone { return }
+            if onPhone { return true }
             settings.modelProfiles[id] = previous
             settingsNotice = (error as? APIError)?.message ?? "Не удалось сохранить профиль модели."
             Haptics.error()
+            return false
         }
     }
 

@@ -28,6 +28,10 @@ extension AppModel {
             guard let chat = answer["chat"] as? [String: Any], let id = ChatConfig.text(chat["id"]) else {
                 throw APIError(status: 0, message: "Сервер не создал временную сессию.")
             }
+            guard self.api === api, activeChatID == nil, incognito, model == activeModelID else {
+                _ = try? await api.json("/api/temporary-chats/\(APIClient.pathSafe(id))/close", method: "POST", timeout: 45)
+                return nil
+            }
             var summary = ChatSummary(id: id, title: "Инкогнито", updatedAt: Date().timeIntervalSince1970 * 1000,
                                       modelID: ChatConfig.text(chat["model_id"]) ?? model)
             summary.temporary = true
@@ -79,12 +83,7 @@ extension AppModel {
         chats.removeAll { $0.id == id }
         lives[id] = nil
         liveRaw[id] = nil
-        pendingFinish[id] = nil
-        threadCache[id] = nil
-        chatMeta[id] = nil
-        queued[id] = nil
-        contextUsage[id] = nil
-        askedHere.remove(id)
+        forgetChatState(id)
         unread.remove(id)
         guard preview == nil, !here, let api else { return }
         Task {

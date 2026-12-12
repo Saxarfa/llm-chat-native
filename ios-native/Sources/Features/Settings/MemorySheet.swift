@@ -11,7 +11,11 @@ struct MemorySheet: View {
     @State private var busy = false
     @State private var draft = ""
     @State private var editing: MemoryFact?
-    @State private var editText = ""
+    @State private var scope = ""
+    @State private var query = ""
+    @State private var presets: [Choice] = []
+    @State private var presetsFailed = false
+    @State private var loadID = UUID()
     @State private var deleting: MemoryFact?
     @FocusState private var typing: Bool
 
@@ -44,13 +48,13 @@ struct MemorySheet: View {
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(28)
         .task(id: model.memoryRevision) { await load() }
-        .alert("Изменить факт", isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
-            TextField("Факт", text: $editText, axis: .vertical)
-            Button("Сохранить") {
-                if let fact = editing { Task { await save(fact) } }
-                editing = nil
+        .task(id: model.presetRevision) { await loadPresets() }
+        .sheet(item: $editing) { fact in
+            MemoryEditor(fact: fact, scopes: options) { selected in
+                scope = selected
+                query = ""
+                await load()
             }
-            Button("Отмена", role: .cancel) { editing = nil }
         }
         .confirmationDialog("Удалить факт?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                             titleVisibility: .visible) {
@@ -69,6 +73,10 @@ struct MemorySheet: View {
         }
     }
 
+    private var options: [Choice] {
+        (snapshot ?? MemorySnapshot()).scopes(presets: presets, selected: scope)
+    }
+
     @ViewBuilder
     private func content(_ snapshot: MemorySnapshot) -> some View {
         SettingsCard {
@@ -84,6 +92,17 @@ struct MemorySheet: View {
             .disabled(!snapshot.enabled)
             .opacity(snapshot.enabled ? 1 : 0.5)
         }
+        .disabled(busy)
+
+        if presetsFailed {
+            Button("Загрузить пресеты повторно") { Task { await loadPresets() } }
+        }
+        Picker("Область памяти", selection: $scope) {
+            ForEach(options) { choice in Text(choice.label).tag(choice.id) }
+        }
+        .tint(Theme.ink)
+        .disabled(busy)
+        .onChange(of: scope) { _, _ in query = "" }
 
         SectionCaption(text: "Добавить")
         SettingsCard {
@@ -93,6 +112,7 @@ struct MemorySheet: View {
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1...4)
                     .focused($typing)
+                    .disabled(busy)
                     .padding(.vertical, 14)
                 Button {
                     Task { await add() }
@@ -113,12 +133,17 @@ struct MemorySheet: View {
             .padding(.trailing, 6)
         }
 
-        SectionCaption(text: "Сохранённое")
-        if snapshot.facts.isEmpty {
-            SettingsNote(text: "Пока пусто.")
+        if draft.utf16.count > 500 { SettingsNote(text: "Сократите факт до 500 символов.") }
+        let facts = snapshot.matching(scope: scope, query: query)
+        SectionCaption(text: "Сохранённое · \(facts.count)")
+        TextField("Поиск по памяти", text: $query)
+            .padding(14)
+            .background(Theme.fill, in: RoundedRectangle(cornerRadius: 14))
+        if facts.isEmpty {
+            SettingsNote(text: query.isEmpty ? "Пока пусто." : "Ничего не найдено.")
         } else {
             SettingsCard {
-                ForEach(Array(snapshot.facts.enumerated()), id: \.element.id) { index, fact in
+                ForEach(Array(facts.enumerated()), id: \.element.id) { index, fact in
                     if index > 0 { CardDivider() }
                     row(fact)
                 }
@@ -127,7 +152,7 @@ struct MemorySheet: View {
     }
 
     private var canAdd: Bool {
-        !busy && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !busy && draft.utf16.count <= 500 && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func row(_ fact: MemoryFact) -> some View {
@@ -137,10 +162,8 @@ struct MemorySheet: View {
                     .font(.system(size: RowMetrics.text))
                     .foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                let tags = [fact.scope.isEmpty ? nil : "Только в сессиях пресета",
-                            fact.origin == "model" ? "Запомнила модель" : nil].compactMap { $0 }
-                if !tags.isEmpty {
-                    Text(tags.joined(separator: " · "))
+                if fact.origin == "model" {
+                    Text("Запомнила модель")
                         .font(.system(size: 13))
                         .foregroundStyle(Theme.subtle)
                 }
@@ -149,7 +172,6 @@ struct MemorySheet: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Menu {
                 Button {
-                    editText = fact.text
                     editing = fact
                 } label: {
                     Label("Изменить", systemImage: "pencil")
@@ -193,13 +215,24 @@ struct MemorySheet: View {
 
     // MARK: - Запросы
 
-    private func load() async {
+    private func loadPresets() async {
         do {
-            snapshot = try await model.memory()
+            presets = try await model.memoryPresets()
+            presetsFailed = false
+        } catch { if !Task.isCancelled { presetsFailed = true } }
+    }
+
+    private func load() async {
+        let request = UUID()
+        loadID = request
+        do {
+            let next = try await model.memory()
+            guard !Task.isCancelled, loadID == request else { return }
+            snapshot = next
             failure = nil
         } catch is CancellationError {
         } catch {
-            if snapshot == nil { failure = (error as? APIError)?.message ?? "Не удалось загрузить память." }
+            if loadID == request, snapshot == nil { failure = (error as? APIError)?.message ?? "Не удалось загрузить память." }
         }
     }
 
@@ -227,21 +260,95 @@ struct MemorySheet: View {
 
     private func add() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard canAdd else { return }
         await run {
-            try await model.addMemory(String(text.prefix(500)))
+            try await model.addMemory(text, scope: scope)
+            query = ""
             draft = ""
             typing = false
         }
     }
 
-    private func save(_ fact: MemoryFact) async {
-        let text = editText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text != fact.text else { return }
-        await run { try await model.updateMemory(fact, text: String(text.prefix(500))) }
-    }
-
     private func remove(_ fact: MemoryFact) async {
         await run { try await model.deleteMemory(fact) }
+    }
+}
+
+/// Ошибка записи (в том числе конфликт с сайтом) не закрывает редактор и не теряет правки.
+private struct MemoryEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let fact: MemoryFact
+    let scopes: [Choice]
+    let saved: (String) async -> Void
+    @State private var text: String
+    @State private var scope: String
+    @State private var busy = false
+    @State private var failure: String?
+    @State private var comparison: MemoryFact?
+    @State private var removed = false
+
+    init(fact: MemoryFact, scopes: [Choice], saved: @escaping (String) async -> Void) {
+        self.fact = fact
+        self.scopes = scopes
+        self.saved = saved
+        _text = State(initialValue: fact.text)
+        _scope = State(initialValue: fact.scope)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                SectionCaption(text: "Изменить факт")
+                TextField("Факт или предпочтение", text: $text, axis: .vertical)
+                    .lineLimit(3...12)
+                    .padding(14)
+                    .background(Theme.fill, in: RoundedRectangle(cornerRadius: 14))
+                Picker("Область памяти", selection: $scope) {
+                    ForEach(scopes) { choice in Text(choice.label).tag(choice.id) }
+                }
+                .tint(Theme.ink)
+                if text.utf16.count > 500 { SettingsNote(text: "Сократите факт до 500 символов.") }
+                if let failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
+                if let comparison {
+                    SectionCaption(text: "Текущая запись · " + (scopes.first { $0.id == comparison.scope }?.label ?? "Пресет"))
+                    Text(comparison.text).textSelection(.enabled)
+                }
+                HStack {
+                    Button("Отмена") { dismiss() }
+                    Spacer()
+                    if busy { ProgressView().tint(Theme.muted) }
+                    Button(removed ? "Создать заново" : comparison == nil ? "Сохранить" : "Сохранить мои правки") {
+                        Task { await save() }
+                    }
+                    .disabled(text.utf16.count > 500 || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .frame(minHeight: 44)
+            }
+            .padding(.horizontal, 16)
+            .disabled(busy)
+        }
+        .interactiveDismissDisabled(busy || text != fact.text || scope != fact.scope)
+        .presentationBackground(Theme.sheet)
+    }
+
+    private func save() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if removed { try await model.addMemory(value, scope: scope) }
+            else { try await model.updateMemory(comparison ?? fact, text: value, scope: scope) }
+            await saved(scope)
+            dismiss()
+        } catch {
+            let issue = error as? APIError
+            failure = issue?.message ?? "Не удалось сохранить факт."
+            if !removed, let status = issue?.status, [404, 409].contains(status), let latest = try? await model.memory() {
+                comparison = latest.facts.first { $0.id == fact.id }
+                removed = comparison == nil
+            }
+        }
     }
 }

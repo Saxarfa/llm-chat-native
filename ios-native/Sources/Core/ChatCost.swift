@@ -40,6 +40,41 @@ struct ChatCost: Equatable {
         var id: String { model }
     }
 
+    /// Одна запись журнала или группа в локальном времени. Стоимость уже рассчитана сервером
+    /// с учётом действовавшего на тот момент периода; по текущей цене её не пересчитываем.
+    struct Point: Equatable {
+        let start: Date
+        var requests = 0
+        var answers = 0
+        var tokens: [Part: Double] = [:]
+        var costs: [Part: Double] = [:]
+        var total: Double { costs.values.reduce(0, +) }
+        var lines: [Line] { ChatCost.lines(tokens, costs) }
+    }
+
+    private let requests: [Point]
+    var answers: Int { requests.reduce(0) { $0 + $1.answers } }
+
+    func buckets(minutes: Int, calendar: Calendar = .current) -> [Point] {
+        guard minutes > 0 else { return requests }
+        let span = Double(minutes) * 60
+        var points: [Point] = []
+        for entry in requests {
+            let shift = Double(calendar.timeZone.secondsFromGMT(for: entry.start))
+            let local = entry.start.timeIntervalSince1970 + shift
+            let start = Date(timeIntervalSince1970: floor(local / span) * span - shift)
+            if points.last?.start != start { points.append(Point(start: start)) }
+            let i = points.count - 1
+            points[i].requests += 1
+            points[i].answers += entry.answers
+            for part in Part.allCases {
+                points[i].tokens[part, default: 0] += entry.tokens[part] ?? 0
+                points[i].costs[part, default: 0] += entry.costs[part] ?? 0
+            }
+        }
+        return points
+    }
+
     let total: Double
     let tokens: [Part: Double]
     /// По убыванию суммы, как отдаёт сервер.
@@ -49,30 +84,39 @@ struct ChatCost: Equatable {
 
     init(json: [String: Any]) {
         total = ChatParameters.number(json["total"]) ?? 0
-        tokens = Self.tokens(json["tokens"])
+        tokens = Self.parts(json["tokens"])
         var sums: [Part: Double] = [:]
         var list: [ModelCost] = []
+        var points: [Point] = []
         for item in (json["models"] as? [[String: Any]]) ?? [] {
             let entries = (item["entries"] as? [[String: Any]]) ?? []
             for entry in entries {
-                let cost = ChatConfig.dict(entry["cost"])
-                for part in Part.allCases { sums[part, default: 0] += ChatParameters.number(cost[part.rawValue]) ?? 0 }
+                let costs = Self.parts(entry["cost"])
+                let ms = ChatParameters.number(entry["createdAt"]) ?? 0
+                points.append(Point(start: Date(timeIntervalSince1970: ms / 1000), requests: 1,
+                                    answers: entry["kind"] as? String == "answer" ? 1 : 0,
+                                    tokens: Self.parts(entry["tokens"]), costs: costs))
+                for (part, amount) in costs { sums[part, default: 0] += amount }
             }
             list.append(ModelCost(model: (item["model"] as? String) ?? "",
                                   total: ChatParameters.number(item["total"]) ?? 0,
                                   requests: entries.count,
                                   unpriced: Int(ChatParameters.number(item["unpriced"]) ?? 0),
-                                  tokens: Self.tokens(item["tokens"])))
+                                  tokens: Self.parts(item["tokens"])))
         }
         models = list
-        let spent = tokens
-        lines = Part.allCases
+        requests = points.sorted { $0.start < $1.start }
+        lines = Self.lines(tokens, sums)
+    }
+
+    private static func lines(_ spent: [Part: Double], _ sums: [Part: Double]) -> [Line] {
+        Part.allCases
             .map { Line(part: $0, amount: spent[$0] ?? 0, cost: sums[$0] ?? 0) }
             .filter { $0.amount > 0 || $0.cost > 0 }
             .sorted { $0.cost > $1.cost }
     }
 
-    static func tokens(_ value: Any?) -> [Part: Double] {
+    private static func parts(_ value: Any?) -> [Part: Double] {
         let raw = ChatConfig.dict(value)
         var result: [Part: Double] = [:]
         for part in Part.allCases { result[part] = ChatParameters.number(raw[part.rawValue]) ?? 0 }
@@ -90,9 +134,16 @@ struct ChatCost: Equatable {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "ru_RU")
         formatter.numberStyle = .decimal
+        formatter.roundingMode = .halfUp
         formatter.minimumFractionDigits = minimum
         formatter.maximumFractionDigits = maximum
         return formatter
+    }
+
+    /// Приблизительный итог у поля ввода — единственное место с округлением до цента.
+    static func cents(_ value: Double) -> String {
+        let rounded = (value * 100).rounded() / 100
+        return "$" + (formatter(minimum: 2, maximum: 2).string(from: NSNumber(value: rounded)) ?? String(rounded))
     }
 
     /// Деньги без округления до цента: от доллара — два знака, меньше — три значащие цифры ($0,000607).

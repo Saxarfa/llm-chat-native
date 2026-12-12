@@ -4,6 +4,7 @@ import SwiftUI
 /// до трёх сайтов и числом; нажатие открывает лист со списком, строка открывает страницу в Safari.
 struct SourcesButton: View {
     let sources: [FeedSource]
+    var steps: [WebStep] = []
     @State private var open = false
 
     /// До трёх разных сайтов для стопки значков.
@@ -28,7 +29,7 @@ struct SourcesButton: View {
                             .overlay(Circle().strokeBorder(Theme.canvas, lineWidth: 1.5))
                     }
                 }
-                Text(SourcesButton.count(sources.count))
+                Text(sources.isEmpty ? "Веб-поиск" : SourcesButton.count(sources.count))
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(Theme.muted)
             }
@@ -42,7 +43,7 @@ struct SourcesButton: View {
         .accessibilityLabel("Источники ответа: \(sources.count)")
         .accessibilityIdentifier("answer.sources")
         .sheet(isPresented: $open) {
-            SourcesSheet(sources: sources)
+            SourcesSheet(sources: sources, steps: steps)
         }
     }
 
@@ -96,19 +97,37 @@ private struct SourceIcon: View {
 
 /// Лист «Источники»: номер, значок, заголовок, сайт; нажатие открывает страницу.
 private struct SourcesSheet: View {
+    @State private var showSteps = false
     let sources: [FeedSource]
+    let steps: [WebStep]
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
     var body: some View {
         VStack(spacing: 0) {
-            SheetBar(title: "Источники", subtitle: SourcesButton.count(sources.count),
+            SheetBar(title: sources.isEmpty ? "Веб-поиск" : "Источники",
+                     subtitle: sources.isEmpty ? nil : SourcesButton.count(sources.count),
                      symbol: "xmark", label: "Закрыть", action: { dismiss() })
+            if !steps.isEmpty && !sources.isEmpty {
+                Picker("Раздел", selection: $showSteps) {
+                    Text("Источники").tag(false)
+                    Text("Ход поиска").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, RowMetrics.cardInset)
+                .padding(.bottom, 10)
+            }
             ScrollView {
-                SettingsCard {
-                    ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
-                        if index > 0 { CardDivider(inset: 72) }
-                        row(source, number: index + 1)
+                LazyVStack(spacing: 12) {
+                    if !steps.isEmpty && (showSteps || sources.isEmpty) {
+                        ForEach(steps) { WebStepCard(step: $0) }
+                    } else {
+                        SettingsCard {
+                            ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
+                                if index > 0 { CardDivider(inset: 72) }
+                                row(source, number: source.id + 1)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, RowMetrics.cardInset)
@@ -249,5 +268,65 @@ struct SuggestionsView: View {
         Task {
             if !(await model.send(text)) { chosen = nil }
         }
+    }
+}
+
+private struct WebStepCard: View {
+    let step: WebStep
+
+    var body: some View {
+        SettingsCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(step.title).font(.system(size: 16, weight: .semibold))
+                if !step.detail.isEmpty { Text(step.detail).font(.footnote).foregroundStyle(Theme.muted) }
+                if step.hits.isEmpty {
+                    Text("Поиск не вернул результатов").font(.footnote).foregroundStyle(Theme.muted)
+                }
+                ForEach(Array(step.hits.enumerated()), id: \.offset) { _, hit in
+                    Divider()
+                    WebHitView(hit: hit)
+                }
+                if !step.links.isEmpty {
+                    DisclosureGroup("Ссылки на странице: \(step.links.count)") {
+                        ForEach(Array(step.links.enumerated()), id: \.offset) { _, url in
+                            Link(url.absoluteString, destination: url)
+                                .font(.footnote).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                }
+            }
+            .foregroundStyle(Theme.ink)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+        }
+    }
+}
+
+private struct WebHitView: View {
+    let hit: WebStep.Hit
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let url = hit.url {
+                Link(destination: url) { Text(hit.title).underline() }
+            } else {
+                Text(hit.title)
+            }
+            let meta = [hit.url?.host, hit.date].compactMap { $0 }.joined(separator: " · ")
+            if !meta.isEmpty { Text(meta).font(.footnote).foregroundStyle(Theme.muted) }
+            if !hit.text.isEmpty {
+                let preview = hit.text.prefix(360)
+                let long = preview.endIndex != hit.text.endIndex
+                Text(long && !expanded ? String(preview) + "…" : hit.text)
+                    .font(.system(size: 15)).textSelection(.enabled)
+                if long {
+                    Button(expanded ? "Свернуть" : "Показать полностью") { expanded.toggle() }
+                        .font(.footnote).foregroundStyle(Theme.muted).padding(.vertical, 6)
+                }
+            }
+        }
+        .multilineTextAlignment(.leading)
     }
 }

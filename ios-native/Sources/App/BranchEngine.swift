@@ -36,6 +36,7 @@ extension AppModel {
         guard during || lives[id] == nil, !branchBusy, var local = store.chats[id], let messages = rawChats[id]?.messages else { return false }
         var tree = local.tree
         guard let changed = work(&tree, messages) else { return false }
+        chatSync.change(id)
         local.tree = tree
         local.messages = changed
         local.dirty = true
@@ -163,11 +164,13 @@ extension AppModel {
         guard during ? !branchBusy : canChangeHistory, let api else { return false }
         branchBusy = true
         defer { branchBusy = false }
+        let revision = chatSync.change(id)
         var payload = body
         payload["expected_branch_id"] = chatMeta[id]?.branch ?? "main"
         do {
             let answer = try await api.json(path, method: method, body: payload, timeout: 30)
-            if let chat = answer["chat"] as? [String: Any] {
+            guard self.api === api, chats.contains(where: { $0.id == id }) else { return false }
+            if chatSync.matches(id, history: revision), let chat = answer["chat"] as? [String: Any] {
                 await apply(chat: chat, to: id)
             } else if activeChatID == id {
                 await loadThread()

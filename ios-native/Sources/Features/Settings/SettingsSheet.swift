@@ -66,7 +66,7 @@ struct SettingsSheet: View {
             case .memory: path = [.memory]
             case .knowledge: showKnowledge = true
             case .computer: path = [.computer]
-            case .modelProfile: path = [.models, .model("gemma-26b-qat")]
+            case .modelProfile: path = [.models, .model("qwen4-35b-a3b")]
             default: break
             }
         }
@@ -85,7 +85,7 @@ struct SettingsSheet: View {
         case .models:
             ModelsPage().settingsPage("Модели")
         case .model(let id):
-            ModelProfilePage(modelID: id).settingsPage(ChatConfig.modelName(id, profiles: model.settings.modelProfiles))
+            ModelProfilePage(modelID: id).settingsPage(model.settings.modelName(id))
         case .search:
             SearchPage().settingsPage("Веб-поиск")
         case .memory:
