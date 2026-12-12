@@ -319,6 +319,7 @@ private struct MarkdownBlockView: View {
 }
 
 private struct BodyText: View {
+    @Environment(\.citationSources) private var sources
     let text: String
     let style: AnswerStyle
     var color: Color = Theme.ink
