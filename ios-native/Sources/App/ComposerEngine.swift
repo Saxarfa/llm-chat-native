@@ -49,7 +49,7 @@ extension AppModel {
             let file = PhoneModelID.file(of: model)
             await phone.loadInfo(file)
             let request = phonePrompt(id, model: model)
-            let thinking = (modelConfig(model)["thinking"] as? Bool) ?? false
+            let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
             // Модель в памяти — считает её словарь, нет — по длине текста.
             let exact = await phone.count(file, messages: request.messages, thinking: thinking)
             let parts = [request.instruction, request.head]
@@ -63,7 +63,7 @@ extension AppModel {
             return
         }
         guard !offline, let api, let meta = chatMeta[id] else { return }
-        let body = ChatConfig.payload(chatID: id, model: model, settings: settings, overrides: meta.overrides,
+        let body = ChatConfig.payload(chatID: id, model: model, settings: panelSettings, overrides: meta.overrides,
                                       branch: meta.branch, serverURL: serverURL, message: "", messageID: "")
         guard let json = try? await api.json("/api/chats/\(APIClient.pathSafe(id))/context/usage", method: "POST",
                                              body: body, timeout: 20),
@@ -102,7 +102,7 @@ extension AppModel {
     func enqueue(_ text: String, attachments: [DraftAttachment]) {
         guard let id = activeChatID else { return }
         queued[id, default: []].append(QueuedMessage(text: text, attachments: attachments,
-                                                     branch: activeBranchID, model: activeModelID))
+                                                     branch: activeBranchID, model: activeModelID, panelChoice: panelChoice))
         Haptics.tap()
     }
 
@@ -118,6 +118,7 @@ extension AppModel {
               let index = queued[id]?.firstIndex(where: { $0.id == item.id }) else { return }
         queued[id]?[index].failed = false
         queued[id]?[index].model = activeModelID
+        queued[id]?[index].panelChoice = panelChoice
         runQueue()
     }
 

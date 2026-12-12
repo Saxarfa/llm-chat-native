@@ -34,6 +34,31 @@ final class ComposerUITests: XCTestCase {
         app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", part)).firstMatch
     }
 
+    /// Выбор шаблона меняет обе вкладки; повторное открытие видит сохранённую раскладку.
+    func testModelPanelEditor() {
+        let app = launch("models")
+        let panel = element(app, "picker.panel")
+        XCTAssertTrue(panel.waitForExistence(timeout: 10))
+        panel.tap()
+        let templates = element(app, "panel.template")
+        XCTAssertTrue(templates.waitForExistence(timeout: 5))
+        templates.tap()
+        let compact = app.buttons["Компактный"].firstMatch
+        XCTAssertTrue(compact.waitForExistence(timeout: 5))
+        compact.tap()
+        let tools = app.buttons["Поле ввода"].firstMatch
+        XCTAssertTrue(tools.waitForExistence(timeout: 5))
+        tools.tap()
+        XCTAssertTrue(element(app, "panel.tool.search").waitForExistence(timeout: 5))
+        snap("ui-panel-tools")
+        element(app, "panel.done").tap()
+        XCTAssertTrue(element(app, "picker.block.all").waitForExistence(timeout: 5))
+        panel.tap()
+        XCTAssertTrue(templates.waitForExistence(timeout: 5))
+        XCTAssertTrue(templates.label.contains("Компактный"))
+        snap("ui-panel-compact")
+    }
+
     /// «+» открывает шторку: вложения плитками, поиск, рассуждения, память, базы знаний.
     func testToolsMenu() {
         let app = launch("thread")

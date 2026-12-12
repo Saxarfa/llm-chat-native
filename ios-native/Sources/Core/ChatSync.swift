@@ -106,4 +106,5 @@ struct QueuedMessage: Identifiable, Equatable {
     var model = ""
     var messageID = "user_" + UUID().uuidString.lowercased()
     var failed = false
+    var panelChoice: PanelEntry?
 }

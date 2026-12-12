@@ -160,7 +160,7 @@ extension AppModel {
             guard self.canIdle(id, model: model) else { return }
             let compacted = (try? await self.compactPhone(id, model: model, background: true)) ?? false
             guard compacted || reread, self.canIdle(id, model: model) else { return }
-            let thinking = (self.modelConfig(model)["thinking"] as? Bool) ?? false
+            let thinking = (self.phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
             await self.phone.prime(id, messages: self.phonePrompt(id, model: model).messages, thinking: thinking)
             if self.activeChatID == id { await self.measureContext() }
         }
@@ -226,7 +226,7 @@ extension AppModel {
             return phoneCompactInfo(id)
         }
         guard let api, compacting[id] == nil else { throw APIError.unreachable }
-        let request = ChatConfig.payload(chatID: id, model: model, settings: settings, overrides: chatMeta[id]?.overrides,
+        let request = ChatConfig.payload(chatID: id, model: model, settings: panelSettings, overrides: chatMeta[id]?.overrides,
                                          branch: chatMeta[id]?.branch ?? "main", serverURL: serverURL, message: "", messageID: "")
         var body: [String: Any] = ["expected_branch_id": chatMeta[id]?.branch ?? "main", "model": request["model"] ?? model,
                                    "settings": request["settings"] ?? [String: Any]()]

@@ -462,7 +462,7 @@ struct ComposerBar: View {
     /// От чего зависит занятость контекста: поменялось — кружок пересчитывается.
     private var contextKey: [String] {
         [model.activeChatID ?? "", model.activeModelID, model.activeBranchID, String(model.summaryRevision),
-         String(model.thread.count), model.activeLive == nil ? "" : "live",
+         model.panelChoice?.level ?? "", String(model.thread.count), model.activeLive == nil ? "" : "live",
          model.threadState == .loaded ? "loaded" : "", model.phone.loadedFile ?? "", String(model.phone.contextSize)]
     }
 
@@ -516,7 +516,7 @@ struct ComposerBar: View {
         .sheet(isPresented: $showModels, onDismiss: {
             returnFocus = false
         }) {
-            ModelPickerSheet()
+            ModelPickerSheet(height: model.panel.layout.height)
         }
         // Окно начало закрываться — клавиатура возвращается сразу, вместе с его уходом.
         .onChange(of: showModels) { _, open in
@@ -636,8 +636,8 @@ struct ComposerBar: View {
                     // Пока поле не в фокусе, текст подсказки не ловит касания: иначе палец «таскал»
                     // её вверх-вниз (внутренняя прокрутка поля). Нажатие ловит подложка карточки.
                     .allowsHitTesting(focused)
-                    .padding(.leading, expanded ? 13 : 58)
-                    .padding(.trailing, expanded ? 13 : 96)
+                    .padding(.leading, expanded ? 13 : (model.panel.layout.tools.contains(.attach) ? 58 : 18))
+                    .padding(.trailing, expanded ? 13 : (model.panel.layout.tools.contains(.mic) ? 96 : 54))
                     .padding(.top, expanded ? 16 : 15.5)
                     .padding(.bottom, expanded ? 61 : 15.5)
                     .accessibilityIdentifier("chat.input")
@@ -653,29 +653,36 @@ struct ComposerBar: View {
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
     }
 
-    /// Нижний ряд: «+», модель (только в карточке), микрофон и «Отправить» / «Стоп».
+    /// На узкой капсуле оставляем место для остановки и отправки даже с шестью инструментами.
     private func controls(live: AppModel.LiveState?, expanded: Bool) -> some View {
-        HStack(spacing: 8) {
-            if model.editing == nil {
-                attachButton
-            }
-            // Чип — только в карточке. Пока он тает после ухода капсулы вниз, нажатие по нему
-            // не открывает окно моделей, а ставит фокус в поле (проверка `expanded` в действии,
-            // жалоба пользователя 18.11.2026).
+        var tools = model.panel.layout.tools
+        // Если панель изменили во время диктовки, кнопка остановки нужна до её завершения.
+        if dictation.active && !tools.contains(.mic) { tools.append(.mic) }
+        let dense = tools.count > 4 || (live != nil && hasText)
+        return HStack(spacing: expanded && dense ? 4 : 8) {
             if expanded {
-                modelButton
-                    // Приоритет ширины — снаружи всей цепочки: изнутри `modelButton` его не видно ряду.
-                    .layoutPriority(1)
-                    .transition(.opacity)
-            }
-            Spacer(minLength: 4)
-            // Кружок контекста (вариант «кружок и проценты», выбран пользователем 03.12.2026). Предел неизвестен — его нет.
-            if expanded, let usage = model.activeContext, let share = usage.fraction {
-                contextButton(share)
-                    .transition(.opacity)
-            }
-            if model.editing == nil {
-                micButton
+                ForEach(tools, id: \.self) { tool in
+                    switch tool {
+                    case .model:
+                        modelButton
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .transition(.opacity)
+                    case .attach:
+                        if model.editing == nil { attachButton }
+                    case .mic:
+                        if model.editing == nil { micButton }
+                    case .context:
+                        if let share = model.activeContext?.fraction { contextButton(share, compact: dense) }
+                    case .search:
+                        if !ChatParameters.isNano(model.activeModelID) { searchMenu }
+                    case .reasoning:
+                        if !model.panelLevels(model.activeModelID).isEmpty { levelMenu }
+                    }
+                }
+            } else {
+                if tools.contains(.attach) { attachButton }
+                Spacer(minLength: 4)
+                if tools.contains(.mic) { micButton }
             }
             if live != nil {
                 roundAction(symbol: "stop.fill", label: "Остановить ответ", style: .stop,
@@ -695,6 +702,50 @@ struct ComposerBar: View {
         }
         .padding(.horizontal, 8)
         .padding(.bottom, 7)
+    }
+
+    private var searchMenu: some View {
+        let id = model.activeModelID
+        let title = ChatParameters.usesGoogleSearch(id) ? "Google Search" : "Веб-поиск"
+        return Menu {
+            Picker(title, selection: Binding(get: { model.activeSearchMode }, set: { value in
+                Haptics.tap()
+                Task { await model.setSearchMode(value) }
+            })) {
+                ForEach(ChatParameters.searchModes) { Text($0.label).tag($0.value) }
+            }
+        } label: {
+            toolIcon("globe", active: model.activeSearchMode == "forced")
+                .opacity(model.activeSearchMode == "disabled" ? 0.55 : 1)
+        }
+        .disabled(model.activeChatID != nil && model.activeChatID.flatMap { model.chatMeta[$0] } == nil)
+        .accessibilityIdentifier("composer.search")
+    }
+
+    private var levelMenu: some View {
+        let id = model.activeModelID
+        return Menu {
+            Picker("Рассуждения", selection: Binding(get: { model.panelLevel }, set: { value in
+                Haptics.selection()
+                Task { await model.setPanelLevel(value, modelID: id) }
+            })) {
+                ForEach(model.panelLevels(id)) { Text($0.label).tag($0.value) }
+            }
+            if model.panelChoice != nil {
+                Button("По настройкам модели") { model.panelChoices[model.activeChatID ?? ""] = nil }
+            }
+        } label: {
+            toolIcon("lightbulb", active: !["off", "none"].contains(model.panelLevel))
+        }
+        .accessibilityIdentifier("composer.reasoning")
+    }
+
+    private func toolIcon(_ name: String, active: Bool) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 16)).foregroundStyle(active ? Theme.accent : Theme.ink)
+            .frame(width: 36, height: 36)
+            .background(active ? Theme.accent.opacity(0.16) : Theme.capsuleControl, in: Circle())
+            .modifier(ControlHit(size: 36))
     }
 
     /// «Повторить» в плашке — когда в поле снова то же неушедшее сообщение и его можно отправить.
@@ -881,6 +932,9 @@ struct ComposerBar: View {
     /// Рассуждения рядом с названием модели: уровень словом («Средний») или «вкл/выкл» — лампочкой.
     private var reasoning: (text: String?, toggle: Bool) {
         let id = model.activeModelID
+        if let choice = model.panelChoice {
+            return (model.panelLevelName(choice), false)
+        }
         let config = model.modelConfig(id)
         if PhoneModelID.isPhone(id) {
             return (config["thinking"] as? Bool) == true ? ("Рассуждения", true) : (nil, false)
@@ -929,12 +983,10 @@ struct ComposerBar: View {
         }
         .buttonStyle(PressScaleStyle())
         .contentShape(.contextMenuPreview, Capsule())
-        // Долгое нажатие — только у модели телефона: у остальных меню пустое и не открывается.
+        // Если блок параметров скрыт, к ним всё равно можно перейти из капсулы.
         .contextMenu {
-            if live.memory != .none { chipMenu(live.memory) }
+            chipMenu(live.memory)
         }
-        // Ряд кнопок отдаёт чипу всё свободное место; без этого HStack делил ширину
-        // пополам с распоркой, и уровень рассуждений никогда не помещался.
         .layoutPriority(1)
         .accessibilityLabel("Модель: \(live.name)" + (live.level.map { ", \($0)" } ?? ""))
         .accessibilityHint("Выбрать модель")
@@ -955,7 +1007,8 @@ struct ComposerBar: View {
                 Haptics.tap()
                 model.phone.cancelLoad()
             }
-        case .away, .none:
+        case .none: EmptyView()
+        case .away:
             Button("Загрузить в память", systemImage: "power") {
                 Haptics.tap()
                 Task { await model.loadPhone(file) }
@@ -969,7 +1022,7 @@ struct ComposerBar: View {
     }
 
     /// Кружок контекста с процентами: нажатие открывает окно «Контекст».
-    private func contextButton(_ share: Double) -> some View {
+    private func contextButton(_ share: Double, compact: Bool) -> some View {
         Button {
             guard self.expanded else { focused = true; return }
             returnFocus = focused
@@ -980,11 +1033,13 @@ struct ComposerBar: View {
             HStack(spacing: 5) {
                 ContextRing(share: share, spinning: model.activeChatID.flatMap { model.compacting[$0] } != nil)
                     .frame(width: 20, height: 20)
-                Text(ContextSheet.percent(share))
-                    .font(.system(size: 13).monospacedDigit())
-                    .foregroundStyle(Theme.muted)
-                    .contentTransition(.numericText())
-                    .animation(.easeOut(duration: 0.3), value: share)
+                if !compact {
+                    Text(ContextSheet.percent(share))
+                        .font(.system(size: 13).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .contentTransition(.numericText())
+                        .animation(.easeOut(duration: 0.3), value: share)
+                }
             }
             .fixedSize()
             // Зона нажатия — кружок вместе с процентами, 44 pt по высоте; место в ряду прежнее.

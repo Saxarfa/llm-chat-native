@@ -40,7 +40,7 @@ extension AppModel {
               let messages = rawChats[id]?.messages, PhoneTitle.isReady(messages), hasPlainTitle(id, messages) else { return }
         var prompt = phonePrompt(id, model: model).messages
         prompt.append((role: "user", content: PhoneTitle.request))
-        let thinking = (modelConfig(model)["thinking"] as? Bool) ?? false
+        let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
         let sampling = PhoneSampling.service(maxTokens: 32, temperature: 0.2, thinking: thinking, grammar: PhoneTitle.grammar)
         guard let answer = await phone.ask(session: id, messages: prompt, sampling: sampling, background: true), !answer.cut,
               let title = PhoneTitle.clean(answer.text), hasPlainTitle(id, rawChats[id]?.messages ?? []) else { return }

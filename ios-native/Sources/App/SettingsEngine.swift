@@ -3,8 +3,8 @@ import Foundation
 /// Настройки моделей, параметры чата и общие настройки аккаунта. Повторяет `saveOverrides`,
 /// `saveSettings` и `saveProfile` из `frontend/src/store.ts`.
 ///
-/// В отличие от сайта, параметры модели в приложении не бывают «только для этого чата»:
-/// всё сохраняется за моделью (`model_configs`), старые правки отдельных чатов
+/// Изменения профиля сохраняются за моделью (`model_configs`). Временный режим панели
+/// меняет только параметры запроса (`ModelPanelEngine`). Старые правки отдельных чатов
 /// (`overrides[model]`) не учитываются и убираются из чата при следующей правке.
 /// У чата свои только веб-поиск (`searchMode`) и базы знаний (`knowledge`).
 extension AppModel {
@@ -115,6 +115,12 @@ extension AppModel {
     }
 
     private func saveModelConfig(model: String, patch: [String: Any]) async {
+        let session = activeChatID ?? ""
+        let previousChoice = panelChoice
+        let changesLevel = model == activeModelID && !Set(patch.keys).isDisjoint(with: [
+            "thinking", "reasoning_strength", "reasoning_effort", "nano_thinking",
+        ])
+        if changesLevel { panelChoices[session] = nil }
         let previous = settings.modelConfigs[model]
         var merged = ChatConfig.dict(previous).merging(patch) { _, new in new }
         for (key, value) in patch where value is NSNull { merged.removeValue(forKey: key) }
@@ -123,6 +129,9 @@ extension AppModel {
             try await postSettings(["model_configs": [model: patch]])
         } catch {
             settings.modelConfigs[model] = previous
+            if changesLevel, session == (activeChatID ?? ""), model == activeModelID, panelChoices[session] == nil {
+                panelChoices[session] = previousChoice
+            }
             settingsNotice = (error as? APIError)?.message ?? "Не удалось сохранить параметры модели."
         }
     }

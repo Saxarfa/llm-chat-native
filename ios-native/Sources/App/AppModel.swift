@@ -15,8 +15,12 @@ final class AppModel {
     }
 
     var phase: Phase = .launching
-    var serverURL: URL?
-    var user: User?
+    var serverURL: URL? {
+        didSet { if serverURL != oldValue, user != nil { restorePanel() } }
+    }
+    var user: User? {
+        didSet { if user?.id != oldValue?.id { restorePanel() } }
+    }
     var chats: [ChatSummary] = []
     var chatsLoading = false
     var chatsError: String?
@@ -81,6 +85,7 @@ final class AppModel {
         var stopping = false
         /// Запрос на отправку ещё не подтверждён сервером.
         var sending = false
+        var panelChoice: PanelEntry?
         /// Вопрос, показанный в ленте до ответа сервера.
         var pendingUserID: String?
         /// Картинки, которые модель создаёт в этом ответе.
@@ -99,6 +104,11 @@ final class AppModel {
     var sendError: String?
     var models: [ModelOption] = []
     var modelsLoading = false
+    var panel = PanelPreferences()
+    var recentModels: [String] = []
+    /// Быстрые режимы живут только в памяти; пустой ключ — до первого вопроса.
+    var panelChoices: [String: PanelEntry] = [:]
+    var catalogSpecs: [String: PanelSpecs] = [:]
     /// Модель для нового чата.
     var draftModel = UserDefaults.standard.string(forKey: AppModel.draftModelKey) ?? ""
     var settings = ServerSettings()
@@ -374,6 +384,7 @@ final class AppModel {
         rawChats = [:]
         screen = .chat
         models = []
+        catalogSpecs = [:]
         settings = ServerSettings()
         sendError = nil
         draftAttachments = []

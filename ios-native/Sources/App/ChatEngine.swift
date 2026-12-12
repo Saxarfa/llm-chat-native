@@ -114,11 +114,13 @@ extension AppModel {
             }
             settings.chatGPT = metadata
         }
+        var specs = catalogSpecs
         var seen = Set<String>()
         var result: [ModelOption] = []
         for entry in entries {
             guard let id = entry["id"] as? String, !id.isEmpty, ChatConfig.selectable(id),
                   !ChatConfig.mediaModels.contains(id), seen.insert(id).inserted else { continue }
+            specs[id] = PanelSpecs(entry)
             var state = entry["status"] as? String
             if let status = entry["status"] as? [String: Any] { state = status["value"] as? String }
             result.append(ModelOption(id: id, name: settings.modelName(id),
@@ -132,22 +134,30 @@ extension AppModel {
                                        studio: studioLoaded, hosted: answers[2]?["models"] is [Any])
         // Список картинок AI Studio — во втором ответе ([1]); третий — облачные сервисы, у них картинок нет.
         if studioLoaded { imageCatalog = catalog }
+        let ids = Set(models.map(\.id))
+        catalogSpecs = specs.filter { ids.contains($0.key) }
     }
 
-    func selectModel(_ id: String) async {
+    func selectModel(_ id: String, level: String? = nil) async {
         // Модель телефона грузится сразу, пока пишется вопрос; после ухода на другую отсчёт до выгрузки короче.
         defer { phone.rearm() }
         phone.preload(id)
-        guard id != activeModelID else { return }
         if let chatID = activeChatID, store.chats[chatID]?.isTemporary == true, !PhoneModelID.isPhone(id) {
             sendError = "Эта сессия инкогнито есть только на телефоне. Выберите модель телефона или начните новую сессию."
             Haptics.error()
             return
         }
+        let entry = PanelEntry(modelID: id, level: level)
+        guard level == nil || panelLevelName(entry) != nil else { return }
+        let key = activeChatID ?? ""
+        let previousChoice = panelChoices[key]
+        panelChoices[key] = level == nil ? nil : entry
+        rememberModel(id)
+        guard id != activeModelID else { return }
         // Отклик даёт само место выбора (строка списка — `Haptics.selection`): второй подряд не нужен.
         guard let chatID = activeChatID, let index = chats.firstIndex(where: { $0.id == chatID }) else {
             draftModel = id
-            UserDefaults.standard.set(id, forKey: AppModel.draftModelKey)
+            if preview == nil { UserDefaults.standard.set(id, forKey: AppModel.draftModelKey) }
             return
         }
         chatSync.metadataChanged(chatID)
@@ -168,6 +178,7 @@ extension AppModel {
         } catch {
             guard self.api === api, let position = chats.firstIndex(where: { $0.id == chatID }),
                   chats[position].modelID == id else { return }
+            panelChoices[chatID] = previousChoice
             chats[position].modelID = previous
             store.settle(chatID) { $0.model = previous }
             if activeChatID == chatID { sendError = (error as? APIError)?.message ?? "Не удалось сменить модель." }
@@ -403,7 +414,8 @@ extension AppModel {
             Haptics.error()
             return false
         }
-        var isNew = activeChatID == nil
+        let fromDraft = activeChatID == nil
+        var isNew = fromDraft
         if isNew, incognito {
             // «Инкогнито» — временная сессия сервера, а у модели телефона — только в памяти приложения.
             if onPhone {
@@ -418,6 +430,8 @@ extension AppModel {
         chatSync.change(id, stream: true)
 
         let model = activeModelID
+        let choice = panelChoiceForSend(chat: id, fromDraft: fromDraft, queuedItem: queuedItem)
+        rememberModel(model)
         let now = Date().timeIntervalSince1970 * 1000
         let messageID = queuedItem?.messageID ?? "user_\(Int(now))_\(String(UInt32.random(in: 0...UInt32.max), radix: 36))"
         // Картинки кладём под тем же ключом, под каким их потом пришлёт сервер.
@@ -431,6 +445,7 @@ extension AppModel {
         var live = LiveState()
         live.sending = true
         live.pendingUserID = messageID
+        live.panelChoice = choice
         lives[id] = live
         sendError = nil
         if isNew {
@@ -461,7 +476,7 @@ extension AppModel {
             return false
         }
         let meta = chatMeta[id]
-        let body = ChatConfig.payload(chatID: id, model: model, settings: settings,
+        let body = ChatConfig.payload(chatID: id, model: model, settings: choice?.applying(to: settings) ?? settings,
                                       overrides: meta?.overrides, branch: meta?.branch ?? "main",
                                       serverURL: serverURL, message: text, messageID: messageID,
                                       attachments: attachments.map { ["name": $0.name, "dataUrl": $0.dataURL] })
@@ -503,11 +518,12 @@ extension AppModel {
             if queuedItem != nil { return false }
             if uncertain || activeChatID != id || queued[id]?.isEmpty == false {
                 let failed = QueuedMessage(text: text, attachments: attachments, branch: branch, model: model,
-                                           messageID: messageID, failed: true)
+                                           messageID: messageID, failed: true, panelChoice: choice)
                 queued[id, default: []].insert(failed, at: 0)
                 return true
             }
             if isNew {
+                panelChoices[""] = panelChoices.removeValue(forKey: id)
                 draftOverrides = chatMeta.removeValue(forKey: id)?.overrides ?? [:]
                 chats.removeAll { $0.id == id }
                 forgetChatState(id)
@@ -593,7 +609,7 @@ extension AppModel {
     /// Параметры генерации открытого чата — те же, что уходят с новым сообщением.
     private func requestBody(for id: String) -> [String: Any] {
         let meta = chatMeta[id]
-        var body = ChatConfig.payload(chatID: id, model: activeModelID, settings: settings, overrides: meta?.overrides,
+        var body = ChatConfig.payload(chatID: id, model: activeModelID, settings: panelSettings, overrides: meta?.overrides,
                                       branch: meta?.branch ?? "main", serverURL: serverURL, message: "", messageID: "")
         for key in ["message", "message_id", "attachments"] { body.removeValue(forKey: key) }
         return body
@@ -683,6 +699,7 @@ extension AppModel {
 
     /// Больше не принимать отложенные чтения этой сессии, включая разбор длинного ответа.
     func forgetChatState(_ id: String) {
+        panelChoices[id] = nil
         chatSync.forget(id)
         checkingThread[id] = nil
         watching[id] = nil

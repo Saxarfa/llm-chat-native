@@ -105,6 +105,8 @@ extension AppModel {
             guard rawChats[id] != nil else { return true }
             rawChats[id]?.messages.removeAll { ($0["id"] as? String) == messageID }
             if isNew {
+                let choice = panelChoices.removeValue(forKey: id)
+                if activeChatID == id { panelChoices[""] = choice }
                 draftOverrides = chatMeta.removeValue(forKey: id)?.overrides ?? [:]
                 orphans += queued.removeValue(forKey: id) ?? []
                 chats.removeAll { $0.id == id }
@@ -193,6 +195,7 @@ extension AppModel {
         var live = LiveState()
         live.sending = true
         live.replacingID = task.target
+        live.panelChoice = panelChoices[id]
         lives[id] = live
         sendError = nil
         Haptics.tap()
@@ -349,7 +352,7 @@ extension AppModel {
         // Где кончается переписка для этого ответа и с чего модель продолжает.
         let raw = rawChats[id]?.messages ?? []
         let end = task.target.flatMap { PhoneHistory.index(of: $0, in: raw) } ?? raw.count
-        var sampling = PhoneSampling(config: modelConfig(model))
+        var sampling = PhoneSampling(config: phoneAnswerConfig(model, chat: id))
         var output = ""
         if case .more = task, raw.indices.contains(end) {
             output = (raw[end]["content"] as? String) ?? ""
@@ -509,7 +512,7 @@ extension AppModel {
             return PhoneFindings()
         }
         let prompt = phonePrompt(id, model: model, upTo: end)
-        let thinking = (modelConfig(model)["thinking"] as? Bool) ?? false
+        let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
         let file = PhoneModelID.file(of: model)
         let used = await phone.count(file, messages: prompt.messages, thinking: thinking, busy: true) ?? 0
         // Подсчёт мог ждать чужого ответа.

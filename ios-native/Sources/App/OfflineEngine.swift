@@ -370,6 +370,7 @@ extension AppModel {
         chatMeta[new] = ChatMeta(overrides: copy.overrides, branch: copy.branch)
         showBranches(of: copy)
         threadCache[new] = threadCache.removeValue(forKey: old)
+        panelChoices[new] = panelChoices.removeValue(forKey: old)
         queued[new] = queued.removeValue(forKey: old)
         contextUsage[new] = contextUsage.removeValue(forKey: old)
         summaryDrafts[new] = summaryDrafts.removeValue(forKey: old)

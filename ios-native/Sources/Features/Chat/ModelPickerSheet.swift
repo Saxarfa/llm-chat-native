@@ -6,28 +6,30 @@ struct ModelPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var path: [Page] = []
     @State private var query = ""
+    @State private var catalogQuery = ""
     @State private var savingFavorite = false
     @State private var showPhone = false
     @State private var showSettings = false
 
-    enum Page: Hashable { case reasoning, other }
+    @State private var showEditor = false
+    @State private var toggled = Set<String>()
+    @State private var detent: PresentationDetent
 
-    /// Модели картинок (Nano Banana, Omni) — во «Других моделях», как старые модели у Claude.
-    static func isImageModel(_ id: String) -> Bool {
-        ChatParameters.isNano(id) || id.localizedCaseInsensitiveContains("omni")
+    enum Page: Hashable { case reasoning, other, catalog }
+
+    init(height: ModelPanel.Height) {
+        _detent = State(initialValue: Self.detent(height))
     }
 
-    private var preferences: ModelPickerPreferences {
-        ModelPickerPreferences(model.settings.shared["modelPicker"])
+    private static func detent(_ height: ModelPanel.Height) -> PresentationDetent {
+        switch height {
+        case .half: return .medium
+        case .tall: return .fraction(0.75)
+        case .full: return .large
+        }
     }
 
-    private func inMain(_ item: ModelOption, _ prefs: ModelPickerPreferences) -> Bool {
-        prefs.unified || prefs.favorite(item.id) || !isOther(item)
-    }
-
-    private func isOther(_ item: ModelOption) -> Bool {
-        item.group == .phone || item.group == .hosted || (item.group == .studio && Self.isImageModel(item.id))
-    }
+    private var layout: ModelPanel { model.panel.layout }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -36,15 +38,22 @@ struct ModelPickerSheet: View {
                     switch page {
                     case .reasoning: ReasoningPage(modelID: model.activeModelID)
                     case .other: otherPage
+                    case .catalog: catalogPage
                     }
                 }
                 .toolbar(.hidden, for: .navigationBar)
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents(layout.height == .tall ? [.medium, .fraction(0.75), .large] : [.medium, .large], selection: $detent)
+        .onChange(of: model.panel) { old, new in
+            query = ""
+            toggled = []
+            if old.layout.height != new.layout.height { detent = Self.detent(new.layout.height) }
+        }
+        .sheet(isPresented: $showEditor) { ModelPanelEditor(initial: model.panel) }
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(28)
-        .task { await model.refreshModels() }
+        .task { if !model.offline { await model.refreshModels() } }
         .settingsNotice()
         .sheet(isPresented: $showSettings) {
             ModelSettingsSheet()
@@ -66,52 +75,41 @@ struct ModelPickerSheet: View {
     }
 
     private var main: some View {
-        let prefs = preferences
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let all = model.allModels
-        let visible = prefs.visible(all, query: query)
-        let items = visible.filter { searching || inMain($0, prefs) }
+        let catalog = model.panelCatalog(query: query)
+        let blocks = layout.blocks.filter(\.visible)
+        let sections = searching ? [:] : catalog.sections(blocks, current: model.activeModelID, recent: model.recentModels)
         return VStack(spacing: 0) {
             SheetBar(title: "Выбор модели", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
-                if model.modelsLoading {
-                    ProgressView().controlSize(.small).tint(Theme.muted)
-                        .padding(.trailing, 12)
-                }
+                CircleIconButton(symbol: "slider.horizontal.3", label: "Панель моделей") { showEditor = true }
+                    .accessibilityIdentifier("picker.panel")
+                    .overlay(alignment: .leading) {
+                        if model.modelsLoading {
+                            ProgressView().controlSize(.small).tint(Theme.muted).offset(x: -24)
+                        }
+                    }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if !all.isEmpty {
-                        searchField
-                    }
-                    if all.isEmpty {
-                        emptyState.padding(.vertical, 24)
-                    } else if searching && items.isEmpty {
-                        Text("Модели не найдены").foregroundStyle(Theme.muted).padding(12)
-                    } else if !items.isEmpty {
-                        modelCard(items, preferences: prefs)
-                    }
-                    if let reasoning = reasoningSummary {
-                        SettingsCard {
-                            navRow(title: "Рассуждения", value: reasoning, identifier: "picker.reasoning") {
-                                path.append(.reasoning)
-                            }
+                    if model.allModels.isEmpty { emptyState.padding(.vertical, 24) }
+                    ForEach(blocks) { block in
+                        if block.kind == .search {
+                            searchField($query)
+                            if searching { results(catalog) }
+                        } else if !searching {
+                            section(block, catalog: catalog, entries: sections[block.id] ?? [])
                         }
                     }
-                    SettingsCard {
-                        if prefs.unified {
-                            managePhone
-                        } else {
-                            let current = visible.first { isOther($0) && $0.id == model.activeModelID }
-                            navRow(title: "Другие модели", value: current?.name, identifier: "picker.other") {
-                                path.append(.other)
+                    // Даже при пустой раскладке модели и загрузки телефона остаются доступны.
+                    if !searching {
+                        if layout.needsCatalog {
+                            SettingsCard {
+                                navRow(title: "Все модели", value: nil, identifier: "picker.catalog") {
+                                    path.append(.catalog)
+                                }
                             }
-                        }
-                    }
-                    // Параметры ответа выбранной модели (то же окно, что «⋯ → Настройки модели»):
-                    // в «Инкогнито» шапка без кнопки настроек, отсюда до них всегда один шаг.
-                    SettingsCard {
-                        navRow(title: "Настройки модели", value: nil, identifier: "picker.settings") {
-                            showSettings = true
+                        } else if layout.visibleKinds.isDisjoint(with: [.other, .phone]) {
+                            SettingsCard { managePhone }
                         }
                     }
                 }
@@ -123,17 +121,94 @@ struct ModelPickerSheet: View {
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Theme.sheet.ignoresSafeArea())
+        .task(id: layout) { await model.loadPanelInfo(layout) }
     }
 
-    private var searchField: some View {
+    @ViewBuilder private func section(_ block: PanelBlock, catalog: PanelCatalog, entries: [PanelEntry]) -> some View {
+        switch block.kind {
+        case .search: EmptyView()
+        case .reasoning:
+            if let reasoning = model.panelLevels(model.activeModelID).first(where: { $0.value == model.panelLevel }) {
+                SettingsCard {
+                    navRow(title: "Рассуждения", value: reasoning.label, identifier: "picker.reasoning") { path.append(.reasoning) }
+                }
+            }
+        case .other:
+            SettingsCard {
+                if catalog.preferences.unified {
+                    managePhone
+                } else {
+                    let current = catalog.byID[model.activeModelID].flatMap { PanelCatalog.other($0) ? $0.name : nil }
+                    navRow(title: "Другие модели", value: current, identifier: "picker.other") { path.append(.other) }
+                }
+            }
+        case .settings:
+            SettingsCard {
+                navRow(title: "Настройки модели", value: nil, identifier: "picker.settings") { showSettings = true }
+            }
+        default:
+            let usable = model.panelEntries(entries, in: block)
+            let collapsed = block.collapsed != toggled.contains(block.id)
+            if !usable.isEmpty || block.kind == .phone {
+                VStack(alignment: .leading, spacing: 6) {
+                    if block.kind != .main || block.collapsed || model.panel.template != .standard {
+                        Button {
+                            if !toggled.insert(block.id).inserted { toggled.remove(block.id) }
+                        } label: {
+                            HStack {
+                                Text(block.title).lineLimit(1)
+                                Spacer()
+                                Image(systemName: collapsed ? "chevron.right" : "chevron.down").font(.system(size: 12, weight: .semibold))
+                            }
+                            .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.muted)
+                            .padding(.horizontal, 14).frame(minHeight: 32).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("picker.block.\(block.id)")
+                    }
+                    if !collapsed {
+                        if !usable.isEmpty { cards(usable, catalog, style: block.style) }
+                        if block.kind == .phone { SettingsCard { managePhone } }
+                    }
+                }
+            }
+        }
+    }
+
+    private var catalogPage: some View {
+        VStack(spacing: 0) {
+            SheetBar(title: "Все модели", symbol: "chevron.left", label: "Назад", action: { path.removeLast() })
+            ScrollView {
+                VStack(spacing: 12) {
+                    searchField($catalogQuery)
+                    SettingsCard { managePhone }
+                    results(model.panelCatalog(query: catalogQuery))
+                }
+                .padding(.horizontal, RowMetrics.cardInset).padding(.bottom, 24)
+            }
+        }
+        .background(Theme.sheet.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .onDisappear { catalogQuery = "" }
+    }
+
+    @ViewBuilder private func results(_ catalog: PanelCatalog) -> some View {
+        if catalog.items.isEmpty {
+            Text("Модели не найдены").foregroundStyle(Theme.muted).padding(12)
+        } else {
+            cards(catalog.items.map { PanelEntry(modelID: $0.id) }, catalog)
+        }
+    }
+
+    private func searchField(_ text: Binding<String>) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(Theme.subtle)
-            TextField("Поиск моделей", text: $query)
+            TextField("Поиск моделей", text: text)
                 .foregroundStyle(Theme.ink)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
-            if !query.isEmpty {
-                Button { query = "" } label: {
+            if !text.wrappedValue.isEmpty {
+                Button { text.wrappedValue = "" } label: {
                     Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 44, height: 44)
                 }
             }
@@ -143,47 +218,22 @@ struct ModelPickerSheet: View {
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    /// Что стоит в строке «Рассуждения»: уровень, «Вкл.»/«Выкл.» или ничего (модель не рассуждает).
-    private var reasoningSummary: String? {
-        let id = model.activeModelID
-        let config = model.modelConfig(id)
-        if PhoneModelID.isPhone(id) {
-            guard model.phone.infos[PhoneModelID.file(of: id)]?.thinking.canToggle == true else { return nil }
-            return (config["thinking"] as? Bool) == true ? "Вкл." : "Выкл."
-        }
-        switch model.settings.reasoning(id) {
-        case .toggle:
-            return (config["thinking"] as? Bool) ?? true ? "Вкл." : "Выкл."
-        case .levels(let levels):
-            let value = ChatParameters.level(id, config: config)
-            return levels.first { $0.value == value }?.label ?? value
-        case nil:
-            return nil
-        }
-    }
-
     private var otherPage: some View {
-        let prefs = preferences
-        let otherModels = prefs.visible(model.allModels, query: "").filter(isOther)
+        let catalog = model.panelCatalog()
+        let otherModels = catalog.items.filter(PanelCatalog.other)
         return VStack(spacing: 0) {
             SheetBar(title: "Другие модели", symbol: "chevron.left", label: "Назад", action: { path.removeLast() })
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     SectionLabel("На телефоне")
-                    SettingsCard {
-                        let phone = otherModels.filter { $0.group == .phone }
-                        ForEach(Array(phone.enumerated()), id: \.element.id) { index, item in
-                            if index > 0 { CardDivider() }
-                            row(item, favorite: false)
-                        }
-                        if !phone.isEmpty { CardDivider() }
-                        managePhone
-                    }
-                    let images = otherModels.filter { $0.group == .studio && Self.isImageModel($0.id) }
+                    let phone = otherModels.filter { $0.group == .phone }
+                    if !phone.isEmpty { cards(phone.map { PanelEntry(modelID: $0.id) }, catalog) }
+                    SettingsCard { managePhone }
+                    let images = otherModels.filter(PanelCatalog.image)
                     if !images.isEmpty {
                         SectionLabel("Картинки")
                             .padding(.top, 10)
-                        modelCard(images, preferences: prefs)
+                        cards(images.map { PanelEntry(modelID: $0.id) }, catalog)
                     }
                     // Облачные сервисы — по разделу на каждый, как вкладка «API» на сайте.
                     ForEach(HostedService.allCases, id: \.self) { service in
@@ -191,7 +241,7 @@ struct ModelPickerSheet: View {
                         if !list.isEmpty {
                             SectionLabel(service.title)
                                 .padding(.top, 10)
-                            modelCard(list, preferences: prefs)
+                            cards(list.map { PanelEntry(modelID: $0.id) }, catalog)
                         }
                     }
                 }
@@ -285,93 +335,20 @@ struct ModelPickerSheet: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// Описание под названием: из профиля модели на сайте, иначе — где она работает.
-    private func detail(_ item: ModelOption) -> String {
-        if let tagline = ChatConfig.text(ChatConfig.dict(model.settings.modelProfiles[item.id])["tagline"]),
-           !tagline.trimmingCharacters(in: .whitespaces).isEmpty {
-            return tagline
-        }
-        switch item.group {
-        case .local: return item.loaded ? "На компьютере · загружена в память" : "На компьютере"
-        case .phone: return "На телефоне"
-        case .studio: return Self.isImageModel(item.id) ? "AI Studio · создаёт изображения" : "AI Studio"
-        case .hosted:
-            if HostedService.of(item.id) == .chatgpt { return "ChatGPT" }
-            if HostedService.of(item.id) == .gemini { return "Google · API" }
-            return "\(HostedService.of(item.id)?.title ?? "API") · бесплатный API"
-        case .claude: return "Claude API"
-        }
-    }
-
-    /// Облачный каталог бывает длинным: не создаём портреты всех моделей при открытии окна.
-    private func modelCard(_ items: [ModelOption], preferences: ModelPickerPreferences) -> some View {
-        LazyVStack(spacing: 0) {
-            ForEach(items) { item in
-                VStack(spacing: 0) {
-                    if item.id != items.first?.id { CardDivider() }
-                    row(item, favorite: preferences.favorite(item.id))
-                }
-            }
-        }
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: RowMetrics.cardRadius, style: .continuous))
-    }
-
-
-    /// Выбор сразу закрывает окно (просьба пользователя 23.11.2026): смену видно в чипе капсулы,
-    /// а не в списке. Окно не ждёт ответа сервера: модель в чате меняется сразу, ещё до запроса.
-    private func row(_ item: ModelOption, favorite: Bool) -> some View {
-        let selected = item.id == model.activeModelID
-        return Button {
-            if !selected {
-                Haptics.selection()
-                Task { await model.selectModel(item.id) }
-            }
+    private func cards(_ entries: [PanelEntry], _ catalog: PanelCatalog, style: PanelBlock.Style = .list) -> some View {
+        PanelModels(layout: layout, catalog: catalog, entries: entries, style: style, onPick: { entry in
+            Haptics.selection()
+            Task { await model.selectModel(entry.modelID, level: entry.level) }
             dismiss()
-        } label: {
-            HStack(spacing: 12) {
-                ModelPortrait(modelID: item.id, size: 34)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item.name)
-                        .font(.system(size: 17))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                    Text(detail(item))
-                        .font(.system(size: 15))
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                if favorite {
-                    Image(systemName: "star.fill").font(.system(size: 14)).foregroundStyle(Theme.muted)
-                }
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                }
+        }, onFavorite: { id in
+            guard !savingFavorite else { return }
+            savingFavorite = true
+            Task {
+                let preferences = ModelPickerPreferences(model.settings.shared["modelPicker"])
+                _ = await model.saveShared(["modelPicker": preferences.togglingFavorite(id)])
+                savingFavorite = false
             }
-            .padding(.leading, RowMetrics.plainLeading)
-            .padding(.trailing, RowMetrics.trailing)
-            .frame(minHeight: 71)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(RowPressStyle())
-        .contextMenu {
-            if item.group != .phone {
-                Button {
-                    guard !savingFavorite else { return }
-                    savingFavorite = true
-                    Task {
-                        _ = await model.saveShared(["modelPicker": preferences.togglingFavorite(item.id)])
-                        savingFavorite = false
-                    }
-                } label: {
-                    Label(favorite ? "Убрать из избранного" : "В избранное", systemImage: favorite ? "star.slash" : "star")
-                }
-                .disabled(savingFavorite)
-            }
-        }
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        })
     }
 }
 
@@ -407,7 +384,7 @@ private struct SectionLabel: View {
 }
 
 /// «Рассуждения» выбранной модели — как «Усилия» в Claude: уровни списком с галочкой
-/// или выключатель. Значение общее для всех чатов с этой моделью (как в настройках модели).
+/// или выключатель. Если активен пресет — правим только его временное значение в этой сессии.
 private struct ReasoningPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var back
@@ -417,23 +394,31 @@ private struct ReasoningPage: View {
     @Namespace private var mark
 
     var body: some View {
-        let config = model.modelConfig(modelID)
         VStack(spacing: 0) {
             SheetBar(title: "Рассуждения", symbol: "chevron.left", label: "Назад", action: { back() })
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    if model.panelChoice != nil {
+                        SettingsCard {
+                            Button("По настройкам модели") {
+                                model.panelChoices[model.activeChatID ?? ""] = nil
+                                back()
+                            }
+                            .padding(.horizontal, RowMetrics.plainLeading).frame(minHeight: 51)
+                        }
+                    }
                     SettingsCard {
                         switch reasoning {
                         case .levels(let levels)?:
-                            let value = picked ?? ChatParameters.level(modelID, config: config)
+                            let value = picked ?? model.panelLevel
                             ForEach(Array(levels.enumerated()), id: \.element.id) { index, level in
                                 if index > 0 { CardDivider() }
                                 levelRow(level, selected: level.value == value)
                             }
                         case .toggle?, nil:
                             ToggleRow(title: "Рассуждения",
-                                      isOn: (config["thinking"] as? Bool) ?? !PhoneModelID.isPhone(modelID)) { on in
-                                Task { await model.setModelValue("thinking", on, model: modelID) }
+                                      isOn: model.panelLevel == "on") { on in
+                                Task { await model.setPanelLevel(on ? "on" : "off", modelID: modelID) }
                             }
                         }
                     }
@@ -449,7 +434,8 @@ private struct ReasoningPage: View {
     }
 
     private var reasoning: ChatParameters.Reasoning? {
-        PhoneModelID.isPhone(modelID) ? .toggle : model.settings.reasoning(modelID)
+        if ChatParameters.isNano(modelID) { return .levels(model.panelLevels(modelID)) }
+        return PhoneModelID.isPhone(modelID) ? .toggle : model.settings.reasoning(modelID)
     }
 
     private func levelRow(_ level: Choice, selected: Bool) -> some View {
@@ -458,7 +444,7 @@ private struct ReasoningPage: View {
             guard !selected else { back(); return }
             Haptics.selection()
             withAnimation(SlidingMark.spring) { picked = level.value }
-            Task { await model.setModelValue("reasoning_strength", level.value, model: modelID) }
+            Task { await model.setPanelLevel(level.value, modelID: modelID) }
             Task {
                 try? await Task.sleep(nanoseconds: SlidingMark.hold)
                 back()

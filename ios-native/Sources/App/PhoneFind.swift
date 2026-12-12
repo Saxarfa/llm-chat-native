@@ -161,7 +161,7 @@ extension AppModel {
         // С картинкой модель спрашивать долго: её пришлось бы смотреть дважды.
         guard prompt.images.isEmpty, let last = prompt.messages.indices.last else { return must ? [fallback] : [] }
         prompt.messages[last].content = PhoneSearch.request(question, today: PhoneSearch.today(), must: must)
-        let thinking = (modelConfig(model)["thinking"] as? Bool) ?? false
+        let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
         let sampling = PhoneSampling.service(maxTokens: 120, thinking: thinking, grammar: PhoneSearch.grammar(must: must))
         guard let answer = await phone.ask(session: id, messages: prompt.messages, sampling: sampling, background: false) else {
             return Task.isCancelled || lives[id]?.stopping == true ? nil : must ? [fallback] : []

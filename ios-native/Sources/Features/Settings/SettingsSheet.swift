@@ -14,6 +14,7 @@ struct SettingsSheet: View {
     @State private var path: [SettingsPage] = []
     @State private var confirmLogout = false
     @State private var showKnowledge = false
+    @State private var showPanel = false
     @State private var showAbout = false
 
     private var version: String {
@@ -43,6 +44,7 @@ struct SettingsSheet: View {
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(28)
         .settingsNotice()
+        .sheet(isPresented: $showPanel) { ModelPanelEditor(initial: model.panel) }
         .sheet(isPresented: $showKnowledge) { KnowledgeSheet() }
         .alert("LLM Chat", isPresented: $showAbout) {
             Button("Понятно", role: .cancel) {}
@@ -108,6 +110,12 @@ struct SettingsSheet: View {
                 SectionCaption(text: "Приложение")
                 SettingsCard {
                     link("Модели", symbol: "cpu", page: .models)
+                    CardDivider(inset: RowMetrics.textInset)
+                    Button { showPanel = true } label: {
+                        ToolRowLabel(title: "Панель моделей", symbol: "rectangle.3.group")
+                    }
+                    .buttonStyle(RowPressStyle())
+                    .accessibilityIdentifier("settings.panel")
                     CardDivider(inset: RowMetrics.textInset)
                     link("Веб-поиск", symbol: "globe", value: searchModeLabel, page: .search)
                     CardDivider(inset: RowMetrics.textInset)

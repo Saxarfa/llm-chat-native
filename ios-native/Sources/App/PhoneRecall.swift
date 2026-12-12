@@ -107,7 +107,7 @@ extension AppModel {
             prompt.messages.removeLast()
             prompt.messages[prompt.messages.count - 1].content += "\n\n" + request
         }
-        let thinking = (modelConfig(model)["thinking"] as? Bool) ?? false
+        let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
         let answer = await phone.ask(session: id, messages: prompt.messages,
                                      sampling: .service(maxTokens: maxTokens, thinking: thinking, grammar: grammar), background: false)
         return answer?.text

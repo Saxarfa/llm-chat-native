@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Меню «+» у поля ввода, как «Добавление в сессию» в приложении Claude: лента последних фото,
 /// карточка «Камера» и «Добавить файлы», затем поиск, базы знаний и переключатели ответа.
-/// Поиск и базы знаний — для этой сессии, рассуждения и память — для всех сессий с моделью.
+/// Поиск и базы знаний — для сессии, память — для модели. Рассуждения учитывают пресет панели.
 struct ComposerToolsSheet: View {
     enum Source {
         case camera, photo, file
@@ -385,24 +385,23 @@ private struct PhotoStrip: View {
 
 }
 
-/// Рассуждения модели ПК: выключатель или уровень (для всех чатов с моделью).
+/// Рассуждения модели ПК: выключатель или уровень.
 private struct ReasoningRow: View {
     @Environment(AppModel.self) private var model
     let modelID: String
     let reasoning: ChatParameters.Reasoning
 
     var body: some View {
-        let config = model.modelConfig(modelID)
         switch reasoning {
         case .toggle:
             ToggleRow(title: "Рассуждения", symbol: "lightbulb",
-                      isOn: (config["thinking"] as? Bool) ?? true) { value in
-                Task { await model.setModelValue("thinking", value, model: modelID) }
+                      isOn: model.panelLevel == "on") { value in
+                Task { await model.setPanelLevel(value ? "on" : "off", modelID: modelID) }
             }
         case .levels(let levels):
             ChoiceRow(title: "Рассуждения", choices: levels,
-                      selected: ChatParameters.level(modelID, config: config)) { value in
-                Task { await model.setModelValue("reasoning_strength", value, model: modelID) }
+                      selected: model.panelLevel) { value in
+                Task { await model.setPanelLevel(value, modelID: modelID) }
             }
         }
     }
@@ -419,8 +418,8 @@ private struct PhoneReasoning: View {
         SettingsCard {
             if kind?.canToggle == true {
                 ToggleRow(title: "Рассуждения", symbol: "lightbulb",
-                          isOn: (model.modelConfig(modelID)["thinking"] as? Bool) ?? false) { value in
-                    Task { await model.setModelValue("thinking", value, model: modelID) }
+                          isOn: model.panelLevel == "on") { value in
+                    Task { await model.setPanelLevel(value ? "on" : "off", modelID: modelID) }
                 }
             } else {
                 Text(kind == .always ? "Эта модель рассуждает всегда." : (kind == nil ? "Читаю сведения о модели…" : "Эта модель не умеет рассуждать перед ответом."))
