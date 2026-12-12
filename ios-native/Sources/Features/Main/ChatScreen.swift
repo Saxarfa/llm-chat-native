@@ -631,6 +631,8 @@ struct ComposerBar: View {
                                                         removal: .opacity))
                         }
                     }
+                    // UIKit уже показывает первый символ — подсказка не должна таять поверх него.
+                    .animation(nil, value: text.isEmpty)
                     // Пока поле не в фокусе, текст подсказки не ловит касания: иначе палец «таскал»
                     // её вверх-вниз (внутренняя прокрутка поля). Нажатие ловит подложка карточки.
                     .allowsHitTesting(focused)
@@ -909,12 +911,14 @@ struct ComposerBar: View {
             Haptics.tap()
             showModels = true
         } label: {
-            // Как у Claude: рядом с моделью — уровень рассуждений. Если целиком не влезает, уходит квантование,
-            // затем сокращается само название, а уровень остаётся виден.
+            // Сначала убираем квантование. Если места всё ещё мало, переносим уровень
+            // под название в пределах тех же 36 pt: с аватаром от «Qwen4» оставалось «Qw…».
             ViewThatFits(in: .horizontal) {
                 ModelChip(label: shown, name: shown.name).fixedSize()
-                ModelChip(label: shown, name: shown.short).fixedSize()
-                ModelChip(label: shown, name: shown.short)
+                if shown.short != shown.name {
+                    ModelChip(label: shown, name: shown.short).fixedSize()
+                }
+                ModelChip(label: shown, name: shown.short, compact: true)
             }
             // Смена не из окна выбора — без анимации: подпись и ширина чипа встают сразу.
             // Из окна выбора подпись отпускает `releaseChip`, когда `chipText` уже не меняется.
@@ -1124,6 +1128,16 @@ private struct ModelChip: View {
     @Environment(AppModel.self) private var model
     let label: ChipLabel
     let name: String
+    var compact = false
+
+    private var title: some View {
+        Text(name)
+            .fontWeight(.medium)
+            .foregroundStyle(Theme.ink)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .contentTransition(.interpolate)
+    }
 
     var body: some View {
         let loading = label.memory == .loading
@@ -1133,12 +1147,18 @@ private struct ModelChip: View {
                 .overlay(alignment: .bottomTrailing) {
                     if label.memory != .none { dot }
                 }
-            Text(name)
-                .fontWeight(.medium)
-                .foregroundStyle(Theme.ink)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .contentTransition(.interpolate)
+            if compact, let level = label.level, !label.bulb, !loading {
+                VStack(alignment: .leading, spacing: 0) {
+                    title.font(.system(size: 13))
+                    Text(level)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                        .contentTransition(.numericText())
+                }
+            } else {
+                title
+            }
             if loading {
                 Text(ContextSheet.percent(progress))
                     .monospacedDigit()
@@ -1150,7 +1170,7 @@ private struct ModelChip: View {
                     .font(.system(size: 13))
                     .foregroundStyle(Theme.muted)
                     .layoutPriority(1)
-            } else if let level = label.level {
+            } else if !compact, let level = label.level {
                 Text(level)
                     .foregroundStyle(Theme.muted)
                     .lineLimit(1)
@@ -1160,7 +1180,7 @@ private struct ModelChip: View {
             }
         }
         .font(.system(size: 14))
-        .padding(.horizontal, label.memory == .none ? 16 : 14)
+        .padding(.horizontal, compact ? 10 : (label.memory == .none ? 16 : 14))
         .frame(height: 36)
         .background {
             GeometryReader { proxy in
