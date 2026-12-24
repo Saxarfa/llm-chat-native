@@ -83,7 +83,7 @@ struct StudioComparisonWindow: View {
                 reset()
             }
         } label: {
-            Label(title, systemImage: symbol)
+            Label(title, line: symbol, size: IconSize.action)
                 .font(.system(size: TextSize.note, weight: .medium))
                 .foregroundStyle(active ? Theme.buttonPrimaryText : Theme.ink)
                 .frame(maxWidth: .infinity, minHeight: 40)
@@ -184,8 +184,7 @@ struct StudioComparisonWindow: View {
     private func divider(_ size: CGSize) -> some View {
         ZStack {
             Rectangle().fill(.white).frame(width: 2, height: size.height)
-            Image(systemName: "arrow.left.and.right")
-                .font(.system(size: IconSize.inline, weight: .semibold))
+            LineIcon("arrow.left.and.right", size: IconSize.inline, weight: .semibold)
                 .foregroundStyle(.black)
                 .frame(width: 34, height: 34)
                 .background(.white, in: Circle())

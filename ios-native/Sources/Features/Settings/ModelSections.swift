@@ -235,7 +235,7 @@ struct PromptPresetBar: View {
                     ForEach(PromptPreset.all) { preset in
                         Button { asked = preset } label: {
                             HStack(spacing: 5) {
-                                if active?.id == preset.id { Image(systemName: "checkmark").font(.system(size: IconSize.badge, weight: .semibold)) }
+                                if active?.id == preset.id { LineIcon("checkmark", size: IconSize.badge, weight: .semibold) }
                                 Text(preset.title)
                             }
                         }
@@ -322,11 +322,8 @@ struct ModelOrderPage: View {
                         Haptics.tap()
                         Task { await model.setModelShown(item.id, !shown) }
                     } label: {
-                        Image(systemName: shown ? "eye" : "eye.slash")
-                            .font(.system(size: IconSize.action))
+                        IconSwap(shown ? "eye" : "eye.slash", size: IconSize.action)
                             .foregroundStyle(shown ? Theme.ink : Theme.subtle)
-                            .contentTransition(.symbolEffect(.replace))
-                            .animation(Theme.appear, value: shown)
                             .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
                     }

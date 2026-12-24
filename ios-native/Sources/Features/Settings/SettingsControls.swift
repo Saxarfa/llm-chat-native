@@ -45,7 +45,7 @@ struct SheetHeader: View {
 
 /// Шапка шторки, как у Claude: стеклянный круг 44 pt слева (✕ или ‹) в 20 pt от края,
 /// заголовок 17 pt по центру, справа — своя кнопка. Центр кнопок — в 42 pt от верха шторки.
-/// Без подложки: содержимое уходит под неё и затухает.
+/// Над прокруткой ставится через `sheetTopBar`.
 struct SheetBar<Trailing: View>: View {
     let title: String
     var subtitle: String?
@@ -90,11 +90,24 @@ struct SheetBar<Trailing: View>: View {
         .padding(.horizontal, Theme.headerInset)
         .padding(.top, 20)
         .padding(.bottom, 10)
-        .background(alignment: .top) {
-            Theme.fade(Theme.sheet, from: .top)
-                .padding(.bottom, -14)
-                .ignoresSafeArea(edges: .top)
-                .allowsHitTesting(false)
+    }
+}
+
+extension View {
+    /// Шапка окна над прокруткой. Содержимое уходит под неё и тает у нижнего края; за заголовком подложка сплошная —
+    /// иначе сквозь него читалась прокрученная строка. Своя подложка у шапки закроет растворение.
+    func sheetTopBar<Bar: View>(@ViewBuilder bar: () -> Bar) -> some View {
+        safeAreaInset(edge: .top, spacing: 0) {
+            bar()
+                .background {
+                    VStack(spacing: 0) {
+                        Theme.sheet
+                        LinearGradient(colors: [Theme.sheet, Theme.sheet.opacity(0)], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 14)
+                    }
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+                }
         }
     }
 }
@@ -152,8 +165,7 @@ struct SettingsNote: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: IconSize.badge))
+            LineIcon(symbol, size: IconSize.badge)
             Text(text)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -190,8 +202,7 @@ struct RowIcon: View {
     var tint: Color?
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: RowMetrics.icon, weight: .regular))
+        LineIcon(symbol, size: RowMetrics.icon)
             .foregroundStyle(tint ?? (enabled ? Theme.ink.opacity(0.92) : Theme.subtle))
             .frame(width: RowMetrics.iconFrame)
     }
@@ -200,8 +211,7 @@ struct RowIcon: View {
 /// Галочка выбранного: одна на все списки.
 struct SelectedMark: View {
     var body: some View {
-        Image(systemName: "checkmark")
-            .font(.system(size: IconSize.row, weight: .semibold))
+        LineIcon("checkmark", size: IconSize.row, weight: .semibold)
             .foregroundStyle(Theme.accent)
     }
 }
@@ -240,6 +250,8 @@ struct ToggleRow: View {
 /// Выбор одного варианта из меню.
 struct ChoiceRow: View {
     let title: String
+    /// Значок слева, как у `ToggleRow`.
+    var symbol: String?
     let choices: [Choice]
     let selected: String
     let onSelect: (String) -> Void
@@ -251,6 +263,10 @@ struct ChoiceRow: View {
     var body: some View {
         // Просвет держит один Spacer: со spacing длинное значение теряло ещё 20 pt.
         HStack(spacing: 0) {
+            if let symbol {
+                RowIcon(symbol: symbol)
+                    .padding(.trailing, RowMetrics.iconGap)
+            }
             Text(title)
                 .font(.system(size: RowMetrics.text))
                 .foregroundStyle(Theme.ink)
@@ -263,7 +279,7 @@ struct ChoiceRow: View {
                         onSelect(choice.value)
                     } label: {
                         if choice.value == selected {
-                            Label(choice.label, systemImage: "checkmark")
+                            Label(choice.label, icon: "checkmark")
                         } else {
                             Text(choice.label)
                         }
@@ -275,8 +291,7 @@ struct ChoiceRow: View {
                         .font(.system(size: RowMetrics.text))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: IconSize.badge, weight: .semibold))
+                    LineIcon("chevron.up.chevron.down", size: IconSize.badge, weight: .semibold)
                 }
                 .foregroundStyle(Theme.muted)
                 .frame(minHeight: 44)
@@ -285,8 +300,9 @@ struct ChoiceRow: View {
             .menuOrder(.fixed)
             .accessibilityLabel("\(title): \(current)")
         }
-        .padding(.horizontal, RowMetrics.plainLeading)
-        .frame(minHeight: RowMetrics.height)
+        .padding(.leading, symbol == nil ? RowMetrics.plainLeading : RowMetrics.leading)
+        .padding(.trailing, RowMetrics.trailing)
+        .frame(minHeight: symbol == nil ? RowMetrics.height : RowMetrics.toolHeight)
     }
 }
 
@@ -387,8 +403,7 @@ struct ParameterRow: View {
                         Button {
                             typing = false
                         } label: {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: IconSize.inline, weight: .semibold))
+                            LineIcon("checkmark", size: IconSize.inline, weight: .semibold)
                                 .foregroundStyle(Theme.buttonPrimaryText)
                                 .frame(width: 36, height: 36)
                                 .background(Theme.buttonPrimary, in: Circle())
@@ -441,7 +456,7 @@ struct ParameterRow: View {
                             Haptics.tap()
                             onReset()
                         } label: {
-                            Label("Сбросить", systemImage: "arrow.uturn.backward")
+                            Label("Сбросить", line: "arrow.uturn.backward", size: IconSize.inline)
                                 .frame(minHeight: 32)
                                 .hitPadding(.vertical, 6)
                         }
@@ -471,8 +486,7 @@ struct ParameterRow: View {
             text = Self.format(next, spec: spec)
             onCommit(next)
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: IconSize.inline, weight: .semibold))
+            LineIcon(symbol, size: IconSize.inline, weight: .semibold)
                 .foregroundStyle(next == draft ? Theme.subtle : Theme.ink)
                 .frame(width: 34, height: 34)
                 .background(Theme.fill, in: Circle())

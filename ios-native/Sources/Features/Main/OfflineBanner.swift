@@ -3,15 +3,21 @@ import SwiftUI
 /// Плашка «Нет связи с ПК»: работают модели телефона и их чаты; кнопка — проверить связь сейчас.
 struct OfflineBanner: View {
     @Environment(AppModel.self) private var model
+    /// В шторке места мало: только «Нет связи с ПК».
+    var compact = false
     @State private var checking = false
 
+    private var text: String {
+        if compact { return "Нет связи с ПК" }
+        return PhoneModelID.isPhone(model.activeModelID)
+            ? "Нет связи с ПК — отвечает модель телефона" : "Нет связи с ПК — выберите модель на телефоне"
+    }
+
     var body: some View {
-        let onPhone = PhoneModelID.isPhone(model.activeModelID)
         HStack(spacing: 10) {
-            Image(systemName: "wifi.slash")
-                .font(.system(size: IconSize.inline, weight: .medium))
+            LineIcon("wifi.slash", size: IconSize.inline)
                 .foregroundStyle(Theme.muted)
-            Text(onPhone ? "Нет связи с ПК — отвечает модель телефона" : "Нет связи с ПК — выберите модель на телефоне")
+            Text(text)
                 .font(.system(size: TextSize.caption))
                 .foregroundStyle(Theme.muted)
                 .lineLimit(2)
@@ -33,6 +39,7 @@ struct OfflineBanner: View {
                             .foregroundStyle(Theme.ink)
                     }
                 }
+                .padding(.horizontal, 12)
                 .frame(minWidth: 76, minHeight: 32)
                 .background(Theme.fill, in: Capsule())
                 .hitPadding(.vertical, 6)

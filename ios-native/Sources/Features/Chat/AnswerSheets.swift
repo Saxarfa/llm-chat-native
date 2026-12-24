@@ -117,8 +117,7 @@ struct FragmentTranslationSheet: View {
                         HStack(spacing: 8) {
                             CopyButton(text: result, label: "Скопировать перевод")
                             Button { toEnglish.toggle() } label: {
-                                Image(systemName: "arrow.left.arrow.right")
-                                    .font(.system(size: IconSize.inline, weight: .medium))
+                                LineIcon("arrow.left.arrow.right", size: IconSize.inline)
                                     .foregroundStyle(Theme.muted)
                                     .frame(width: 44, height: 40)
                                     .contentShape(Rectangle())
@@ -191,8 +190,7 @@ struct WebPictureView: View {
             if let image {
                 Image(uiImage: image).resizable().scaledToFit().transition(.opacity)
             } else {
-                Image(systemName: failed ? "arrow.clockwise" : "photo")
-                    .font(.system(size: IconSize.large))
+                LineIcon(failed ? "arrow.clockwise" : "photo", size: IconSize.large)
                     .foregroundStyle(Theme.subtle)
             }
         }
@@ -268,8 +266,7 @@ struct PasteCard: View {
                 Haptics.tap()
                 onRemove()
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: IconSize.badge, weight: .bold))
+                LineIcon("xmark", size: IconSize.badge, weight: .bold)
                     .foregroundStyle(Theme.ink)
                     .frame(width: 22, height: 22)
                     .background(Color.black.opacity(0.72), in: Circle())

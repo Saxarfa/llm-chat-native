@@ -73,8 +73,7 @@ struct AgentSessionsSheet: View {
                     if agent.problem == nil { dismiss() }
                 }
             } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: IconSize.action))
+                LineIcon("square.and.pencil", size: IconSize.action)
                     .foregroundStyle(Theme.ink)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
@@ -118,8 +117,8 @@ struct AgentSessionsSheet: View {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
-                        if session.pinned { Image(systemName: "pin.fill").font(.system(size: IconSize.badge)).foregroundStyle(Theme.subtle) }
-                        if session.parent != nil { Image(systemName: "arrow.triangle.branch").font(.system(size: IconSize.badge)).foregroundStyle(Theme.subtle) }
+                        if session.pinned { LineIcon("pin.fill", size: IconSize.badge).foregroundStyle(Theme.subtle) }
+                        if session.parent != nil { LineIcon("arrow.triangle.branch", size: IconSize.badge).foregroundStyle(Theme.subtle) }
                         Text(session.title)
                             .font(.system(size: RowMetrics.text))
                             .foregroundStyle(Theme.ink)
@@ -141,17 +140,17 @@ struct AgentSessionsSheet: View {
         .disabled(agent.opening)
         .accessibilityIdentifier("agent.session")
         .contextMenu {
-            Button("Переименовать", systemImage: "pencil") {
+            Button("Переименовать", icon: "pencil") {
                 name = session.title
                 folder = project.folder
                 renaming = session
             }
-            Button(session.pinned ? "Открепить" : "Закрепить", systemImage: session.pinned ? "pin.slash" : "pin") {
+            Button(session.pinned ? "Открепить" : "Закрепить", icon: session.pinned ? "pin.slash" : "pin") {
                 Task { await agent.togglePin(session, in: project.folder) }
             }
             // Удалять сервер умеет только сессии открытой папки.
             if own {
-                Button("Удалить", systemImage: "trash", role: .destructive) { deleting = session }
+                Button("Удалить", icon: "trash", role: .destructive) { deleting = session }
                     .disabled(working)
             }
         }

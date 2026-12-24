@@ -34,6 +34,8 @@ enum Theme {
     /// Луна и волна Selene — `--moon-light` и `--moon-wave` сайта.
     static let moon = dynamic(dark: 0xECE4D2, light: 0xD3A64F)
     static let wave = dynamic(dark: 0xD9B264, light: 0xB98A35)
+    /// Метка «API» у модели по ключу — `--theme-text-amber` сайта.
+    static let amber = dynamic(dark: 0xD9A94F, light: 0x8A5A0B)
     /// Синий акцент, как в настройках iOS: переключатели, галочки выбора, выбранная плитка.
     static let accent = dynamic(dark: 0x4A8DF0, light: 0x2F6FDB)
     /// Поднятая карточка в шторках (группы строк в настройках, меню «+»): у Claude #20201F.
@@ -380,9 +382,7 @@ struct CircleIconButton: View {
                 if symbol == "line.3.horizontal" {
                     MenuGlyph()
                 } else {
-                    Image(systemName: symbol)
-                        .font(.system(size: symbol == "xmark" || symbol == "chevron.left" ? Theme.headerGlyph - 1 : Theme.headerGlyph,
-                                      weight: .regular))
+                    LineIcon(symbol, size: symbol == "xmark" || symbol == "chevron.left" ? Theme.headerGlyph - 1 : Theme.headerGlyph)
                 }
             }
                 .foregroundStyle(active ? Theme.buttonPrimaryText : Theme.ink.opacity(0.92))

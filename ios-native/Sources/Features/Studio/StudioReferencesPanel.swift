@@ -96,20 +96,19 @@ struct StudioReferencesPanel: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Вставить тег \(tag)")
             Menu {
-                Button("Вставить тег", systemImage: "text.badge.plus") {
+                Button("Вставить тег", icon: "text.badge.plus") {
                     studio.insertTag(tag)
                     done()
                 }
                 if index > 0 {
-                    Button("Сдвинуть выше", systemImage: "arrow.up") { studio.moveReference(from: index, to: index - 1) }
+                    Button("Сдвинуть выше", icon: "arrow.up") { studio.moveReference(from: index, to: index - 1) }
                 }
                 if index < studio.draft.references.count - 1 {
-                    Button("Сдвинуть ниже", systemImage: "arrow.down") { studio.moveReference(from: index, to: index + 1) }
+                    Button("Сдвинуть ниже", icon: "arrow.down") { studio.moveReference(from: index, to: index + 1) }
                 }
-                Button("Удалить референс", systemImage: "trash", role: .destructive) { studio.removeReference(at: index) }
+                Button("Удалить референс", icon: "trash", role: .destructive) { studio.removeReference(at: index) }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: IconSize.action))
+                LineIcon("ellipsis", size: IconSize.action)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())

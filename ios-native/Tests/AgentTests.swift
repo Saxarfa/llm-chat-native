@@ -101,7 +101,7 @@ final class AgentTests: XCTestCase {
         XCTAssertTrue(status.needsStyle(started: false))
         XCTAssertFalse(status.needsStyle(started: true))
         XCTAssertTrue(AgentStatus(["style": "freehand"]).needsStyle(started: true))
-        XCTAssertEqual(status.groups().map(\.title), ["Локальные", "Claude API"])
+        XCTAssertEqual(status.groups().map(\.title), ["Claude API", "Локальные"])
         let code = AgentStatus(["model": "claude-code/a", "models": ["claude-code/a", "claude-code/b", "claude-code/c"],
                                 "providers": ["claude-code/a": "claude_code", "claude-code/b": "claude_code", "claude-code/c": "claude_code"]])
         let menu = ModelPickerPreferences(["hidden": ["claude-code/a"], "order": ["claude-code/c"]] as [String: Any])

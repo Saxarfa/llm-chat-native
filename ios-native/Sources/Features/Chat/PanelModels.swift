@@ -50,7 +50,7 @@ struct PanelModels: View {
                     .contextMenu {
                         if item.group != .phone, let onFavorite {
                             Button(favorite ? "Убрать из избранного" : "В избранное",
-                                   systemImage: favorite ? "star.slash" : "star") { onFavorite(item.id) }
+                                   icon: favorite ? "star.slash" : "star") { onFavorite(item.id) }
                         }
                     }
                     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -82,12 +82,7 @@ private struct PanelModelLabel: View {
                 case .phone: parts.append("На телефоне")
                 case .studio: parts.append(ChatParameters.isOmni(item.id) ? "AI Studio · создаёт видео"
                                                     : PanelCatalog.image(item) ? "AI Studio · создаёт изображения" : "AI Studio")
-                case .hosted:
-                    let service = HostedService.of(item.id)
-                    if service == .gemini { parts.append("Google · API") }
-                    else if service == .chatgpt { parts.append("ChatGPT") }
-                    else { parts.append(service?.title ?? "API") }
-                case .claude: parts.append("Claude API")
+                case .hosted, .claude: parts.append(HostedService.of(item.id)?.title ?? item.group.title)
                 }
             }
         }
@@ -140,7 +135,7 @@ private struct PanelModelLabel: View {
                     caption
                 }
                 Spacer(minLength: 4)
-                if favorite { Image(systemName: "star.fill").font(.system(size: IconSize.inline)).foregroundStyle(Theme.muted) }
+                if favorite { LineIcon("star.fill", size: IconSize.inline).foregroundStyle(Theme.muted) }
                 if selected { mark }
             }
             .padding(.horizontal, RowMetrics.plainLeading)

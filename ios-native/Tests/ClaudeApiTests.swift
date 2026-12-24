@@ -172,6 +172,6 @@ final class ClaudeApiTests: XCTestCase {
         XCTAssertFalse(cost.lines.contains { $0.part == .cacheWrite1h }, "части без трат не показываются")
         XCTAssertEqual(ChatCost.tokenTotal(cost.tokens), 8_420 + 3_115 + 61_200 + 9_400)
         XCTAssertEqual(ChatCost.modelTitle(opus, profiles: [:]), "Claude Opus 5.5")
-        XCTAssertEqual(ChatCost.modelTitle("groq/openai/gpt-oss-120b", profiles: [:]), "GPT OSS 120B · Groq")
+        XCTAssertEqual(ChatCost.modelTitle("groq/openai/gpt-oss-120b", profiles: [:]), "GPT OSS 120B · Groq API")
     }
 }

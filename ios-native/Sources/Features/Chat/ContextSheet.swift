@@ -55,7 +55,7 @@ struct ContextSheet: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .background(Theme.sheet)
-            .safeAreaInset(edge: .top, spacing: 0) { SheetHeader(title: "Контекст") }
+            .sheetTopBar { SheetHeader(title: "Контекст") }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $showsSummary) {
                 SummaryPage(info: info ?? CompactInfo(), busy: busy, onClear: { act { try await model.clearSummary($0) } }) { text in
@@ -176,8 +176,7 @@ struct ContextSheet: View {
                         .monospacedDigit()
                         .foregroundStyle(Theme.muted)
                     if info.covered > 0 {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                        LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
                             .foregroundStyle(Theme.subtle)
                     }
                 }
@@ -304,7 +303,7 @@ private struct SummaryPage: View {
             .padding(.bottom, 24)
         }
         .background(Theme.sheet)
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .sheetTopBar {
             SheetBar(title: "Выжимка", symbol: "chevron.left", label: "Назад", action: { dismiss() })
         }
         .toolbar(.hidden, for: .navigationBar)

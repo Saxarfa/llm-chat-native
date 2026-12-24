@@ -108,8 +108,7 @@ struct RecentsScreen: View {
                 model.screen = .chat
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "plus")
-                        .font(.system(size: IconSize.row, weight: .regular))
+                    LineIcon("plus", size: IconSize.row)
                     Text("Новая сессия")
                         .font(.system(size: TextSize.body, weight: .medium))
                 }
@@ -131,8 +130,7 @@ struct RecentsScreen: View {
                 showSearch = true
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: IconSize.row, weight: .semibold))
+                    LineIcon("magnifyingglass", size: IconSize.row, weight: .semibold)
                         .foregroundStyle(Theme.ink.opacity(0.92))
                     Text("Поиск")
                         .font(.system(size: TextSize.body))
@@ -180,18 +178,17 @@ struct RecentsScreen: View {
         Menu {
             Picker("Показать", selection: shownPart) {
                 ForEach(RecentsFilter.allCases) { item in
-                    Label(item.title, systemImage: item.symbol).tag(item.rawValue)
+                    Label(item.title, icon: item.symbol).tag(item.rawValue)
                 }
                 ForEach(model.folders) { item in
-                    Label(item.name, systemImage: "folder").tag("folder:" + item.id)
+                    Label(item.name, icon: "folder").tag("folder:" + item.id)
                 }
             }
             Divider()
-            Button { model.folderEdit = .create(nil) } label: { Label("Новая папка", systemImage: "folder.badge.plus") }
-            Button { showTrash = true } label: { Label("Корзина", systemImage: "trash") }
+            Button { model.folderEdit = .create(nil) } label: { Label("Новая папка", icon: "folder.badge.plus") }
+            Button { showTrash = true } label: { Label("Корзина", icon: "trash") }
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: Theme.headerGlyph, weight: .medium))
+            LineIcon("ellipsis", size: Theme.headerGlyph)
                 .foregroundStyle(Theme.ink.opacity(0.92))
                 .frame(width: Theme.headerButton, height: Theme.headerButton)
                 .glassChrome(Circle())

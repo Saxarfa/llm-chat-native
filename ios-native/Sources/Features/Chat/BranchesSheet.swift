@@ -61,8 +61,7 @@ struct BranchesSheet: View {
                 }
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: IconSize.action, weight: .medium))
+                    LineIcon("arrow.triangle.branch", size: IconSize.action)
                         .foregroundStyle(isActive ? Theme.ink : Theme.muted)
                         .frame(width: 22)
                     VStack(alignment: .leading, spacing: 3) {
@@ -92,8 +91,7 @@ struct BranchesSheet: View {
                 Haptics.tap()
                 deleting = branch
             } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: IconSize.inline, weight: .medium))
+                LineIcon("trash", size: IconSize.inline)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 48, height: 48)
                     .contentShape(Rectangle())

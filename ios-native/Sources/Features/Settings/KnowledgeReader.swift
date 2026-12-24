@@ -20,7 +20,7 @@ struct KnowledgeSearch: View {
                 .onChange(of: query) { _, _ in clear() }
             if request != nil { ProgressView().tint(Theme.muted) }
             Button { request = term } label: {
-                Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
+                LineIcon("magnifyingglass", size: IconSize.action).frame(width: 44, height: 44)
             }
             .disabled(!canSearch)
         }

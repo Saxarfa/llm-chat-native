@@ -108,25 +108,46 @@ enum MathText {
             let inside = text.index(start, offsetBy: 2)
             guard let end = closing(close, in: text, from: inside) else { return nil }
             let tex = text[inside..<end].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tex.isEmpty else { return nil }
+            guard !tex.isEmpty, open == "$$" || !plainBrackets(tex, block: open == "\\[") else { return nil }
             return Span(range: start..<text.index(end, offsetBy: 2), tex: tex)
         }
-        guard rest.first == "$" else { return nil }
-        // Доллар после буквы или цифры («US$», «100$») — деньги.
-        if let previous, previous.isLetter || previous.isNumber { return nil }
+        guard rest.first == "$", mayBegin(at: start, in: text, previous: previous) else { return nil }
         let inside = text.index(after: start)
-        guard inside < text.endIndex, !text[inside].isWhitespace, !currency(text[inside...]) else { return nil }
+        guard inside < text.endIndex else { return nil }
+        let padded = text[inside].isWhitespace
         var from = inside
         while let end = closing("$", in: text, from: from) {
             let next = text.index(after: end)
             let digitAfter = next < text.endIndex && text[next].isNumber
-            let spaceBefore = text[text.index(before: end)].isWhitespace
-            if end > inside, !digitAfter, !spaceBefore {
-                return Span(range: start..<next, tex: String(text[inside..<end]))
+            let spaceBefore = end > inside && text[text.index(before: end)].isWhitespace
+            let tex = text[inside..<end]
+            if !tex.allSatisfy(\.isWhitespace), !digitAfter, spaceBefore == padded,
+               !padded || (tex.contains(where: texSigns.contains) && tex.allSatisfy(\.isASCII)) {
+                return Span(range: start..<next, tex: tex.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            // Следующий доллар начинает своё: этот стоял сам по себе (`$HOME, $PATH и $x$`).
+            if spaceBefore, next < text.endIndex, !text[next].isWhitespace, mayBegin(at: end, in: text, previous: " ") {
+                return nil
             }
             from = next
         }
         return nil
+    }
+
+    private static let texSigns: Set<Character> = ["\\", "^", "_", "=", "+", "*", "/", "<", ">", "{", "}", "|"]
+
+    /// Доллар после латинской буквы или цифры («US$», «100$») или перед ценой — деньги.
+    private static func mayBegin(at start: String.Index, in text: String, previous: Character?) -> Bool {
+        if let previous, previous.isASCII, previous.isLetter || previous.isNumber { return false }
+        return !currency(text[text.index(after: start)...])
+    }
+
+    /// `\(…\)` и `\[…\]` в Markdown — ещё и обычные скобки: слова, номер источника, пустой флажок.
+    private static func plainBrackets(_ inside: String, block: Bool) -> Bool {
+        if inside.hasPrefix("$") || inside.hasSuffix("$") { return true }
+        guard !inside.contains(where: texSigns.contains) else { return false }
+        guard block else { return !inside.allSatisfy(\.isASCII) }
+        return inside.allSatisfy { $0.isLetter || $0.isNumber || $0.isWhitespace || ".,;:!?…–—-".contains($0) }
     }
 
     /// Закрывающий ограничитель: не экранированный и в том же абзаце.

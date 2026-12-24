@@ -29,8 +29,7 @@ struct SessionSearchSheet: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: IconSize.action, weight: .medium))
+                    LineIcon("magnifyingglass", size: IconSize.action)
                         .foregroundStyle(Theme.subtle)
                     TextField("", text: $query, prompt: Text("Поиск по сессиям").foregroundStyle(Theme.subtle))
                         .font(.system(size: TextSize.body))
@@ -44,8 +43,7 @@ struct SessionSearchSheet: View {
                             Haptics.tap()
                             query = ""
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: IconSize.action))
+                            LineIcon("xmark.circle.fill", size: IconSize.action)
                                 .foregroundStyle(Theme.subtle)
                                 .frame(width: 32, height: 40)
                                 .hitPadding(6)

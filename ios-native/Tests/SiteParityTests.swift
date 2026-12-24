@@ -58,6 +58,14 @@ final class SiteParityTests: XCTestCase {
         }
     }
 
+    func testServicesTellTheSubscriptionFromTheKey() {
+        XCTAssertEqual(HostedService.allCases.map(\.heading), ["ChatGPT · подписка", "OpenAI API", "Claude API", "Gemini API",
+                                                               "OpenRouter API", "NVIDIA API", "Groq API"])
+        XCTAssertEqual(HostedService.of("chatgpt/gpt-6-luna")?.byKey, false)
+        XCTAssertEqual(HostedService.of("openai/gpt-6-luna")?.byKey, true)
+        XCTAssertNil(HostedService.of("aistudio/gemini-helium"), "AI Studio — подписка Google, а не ключ")
+    }
+
     func testPickerKeepsPhonesAndPreservesUnknownSettings() {
         let options = ["pc", "phone/one.gguf", "claude/x", "groq/b", "aistudio/gemini-helium", "chatgpt/demo"].map {
             ModelOption(id: $0, name: $0, group: ChatConfig.group(of: $0), loaded: false)

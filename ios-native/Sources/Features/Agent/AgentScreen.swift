@@ -137,9 +137,7 @@ struct AgentScreen: View {
                 Haptics.tap()
                 Task { await agent.renew() }
             } label: {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: Theme.headerGlyph))
-                    .offset(x: 1.5, y: -1)
+                LineIcon("square.and.pencil", size: Theme.headerGlyph)
                     .foregroundStyle(Theme.ink.opacity(0.92))
                     .frame(width: 48, height: Theme.headerButton)
                     .contentShape(Rectangle())
@@ -151,30 +149,29 @@ struct AgentScreen: View {
             Menu {
                 if let share = agent.status?.share {
                     Section("Контекст: \(Int((share * 100).rounded())) %") {
-                        Button("Сжать контекст", systemImage: "arrow.down.right.and.arrow.up.left") { Task { await agent.compact() } }
+                        Button("Сжать контекст", icon: "arrow.down.right.and.arrow.up.left") { Task { await agent.compact() } }
                             .disabled(locked)
-                        Button("Очистить контекст", systemImage: "eraser") { Task { await agent.clearContext() } }
+                        Button("Очистить контекст", icon: "eraser") { Task { await agent.clearContext() } }
                             .disabled(locked || !agent.started)
                     }
                 }
-                Button("Скопировать последний ответ", systemImage: "doc.on.doc") {
+                Button("Скопировать последний ответ", icon: "doc.on.doc") {
                     UIPasteboard.general.string = agent.lastAnswer
                     Haptics.success()
                 }
                 .disabled(agent.lastAnswer.isEmpty)
-                Button("Новая ветка", systemImage: "arrow.triangle.branch") { Task { await agent.fork() } }
+                Button("Новая ветка", icon: "arrow.triangle.branch") { Task { await agent.fork() } }
                     .disabled(locked || !agent.started)
                 Divider()
-                Button("Переименовать", systemImage: "pencil") {
+                Button("Переименовать", icon: "pencil") {
                     name = agent.title
                     renaming = true
                 }
                 .disabled(!agent.ready || !agent.started)
-                Button("Удалить сессию", systemImage: "trash", role: .destructive) { deleting = true }
+                Button("Удалить сессию", icon: "trash", role: .destructive) { deleting = true }
                     .disabled(locked || !agent.started)
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: Theme.headerGlyph, weight: .medium))
+                LineIcon("ellipsis", size: Theme.headerGlyph)
                     .foregroundStyle(Theme.ink.opacity(0.92))
                     .frame(width: 48, height: Theme.headerButton)
                     .contentShape(Rectangle())
@@ -213,9 +210,9 @@ struct AgentScreen: View {
                     .multilineTextAlignment(.center)
                 Button { open(.sessions) } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: "folder")
+                        LineIcon("folder", size: IconSize.action)
                         Text(agent.folder.map(AgentText.folderName) ?? "Выбрать папку").lineLimit(1)
-                        Image(systemName: "chevron.down").font(.system(size: IconSize.badge, weight: .semibold)).foregroundStyle(Theme.muted)
+                        LineIcon("chevron.down", size: IconSize.badge, weight: .semibold).foregroundStyle(Theme.muted)
                     }
                 }
                 .buttonStyle(PillButtonStyle())
@@ -242,11 +239,11 @@ struct AgentProblem: View {
     var body: some View {
         Button { model.agent.problem = nil } label: {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "exclamationmark.circle")
+                LineIcon("exclamationmark.circle", size: TextSize.note)
                 Text(text)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "xmark").font(.system(size: IconSize.badge, weight: .semibold)).foregroundStyle(Theme.muted)
+                LineIcon("xmark", size: IconSize.badge, weight: .semibold).foregroundStyle(Theme.muted)
             }
             .font(.system(size: TextSize.note))
             .foregroundStyle(Theme.danger)
@@ -357,6 +354,7 @@ private struct AgentComposer: View {
         return Button(action: onModel) {
             HStack(spacing: 5) {
                 Text(model.agentModelName(status?.model ?? "")).foregroundStyle(Theme.ink)
+                if status?.byKey == true { ApiTag() }
                 if let effort = status?.effort, !effort.isEmpty {
                     Text(AgentText.efforts[effort] ?? effort).foregroundStyle(Theme.muted)
                 }
@@ -392,14 +390,13 @@ private struct AgentComposer: View {
 
     private func line(_ text: String, symbol: String, mono: Bool, action: String, icon: String, run: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: symbol).font(.system(size: IconSize.inline, weight: .medium))
+            LineIcon(symbol, size: IconSize.inline)
             Text(text)
                 .font(.system(size: TextSize.caption, design: mono ? .monospaced : .default))
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: run) {
-                Image(systemName: icon)
-                    .font(.system(size: IconSize.inline, weight: .semibold))
+                LineIcon(icon, size: IconSize.inline, weight: .semibold)
                     .frame(width: 44, height: 40)
                     .contentShape(Rectangle())
             }
@@ -419,8 +416,7 @@ private struct AgentComposer: View {
             Haptics.tap()
             action()
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: size, weight: .medium))
+            LineIcon(symbol, size: size)
                 .foregroundStyle(ink)
                 .frame(width: 36, height: 36)
                 .background(face, in: Circle())
@@ -488,8 +484,7 @@ private struct AgentDraftPicture: View {
             .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
             .overlay(alignment: .topTrailing) {
                 Button(action: onRemove) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: IconSize.badge, weight: .bold))
+                    LineIcon("xmark", size: IconSize.badge, weight: .bold)
                         .foregroundStyle(.white)
                         .frame(width: 22, height: 22)
                         .background(.black.opacity(0.6), in: Circle())

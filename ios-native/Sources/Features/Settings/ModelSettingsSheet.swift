@@ -193,7 +193,7 @@ private struct TextParameters: View {
             Button {
                 confirmReset = true
             } label: {
-                Label("Вернуть значения по умолчанию", systemImage: "arrow.uturn.backward")
+                Label("Вернуть значения по умолчанию", line: "arrow.uturn.backward", size: IconSize.action)
                     .font(.system(size: TextSize.note, weight: .medium))
                     .foregroundStyle(Theme.muted)
                     .frame(maxWidth: .infinity, minHeight: 48)
@@ -520,8 +520,7 @@ struct DisclosureHeader: View {
                     .font(.system(size: RowMetrics.text))
                     .foregroundStyle(Theme.ink)
                 Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
                     .foregroundStyle(Theme.subtle)
                     .rotationEffect(.degrees(open ? 90 : 0))
             }

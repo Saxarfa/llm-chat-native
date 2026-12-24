@@ -146,6 +146,28 @@ final class FeedPerfUITests: XCTestCase {
     /// Дальше — быстрые смахивания к началу: порции встают и на ходу; замер кадров каждой порции — в `perf-earlier`.
     func testEarlierMessagesLoadInPlace() {
         let app = launch()
+        loadPortionInPlace(app, name: "perf-earlier-drag")
+        snap("ui-p4-earlier-landed")
+
+        let afterDrags = earliestBuilt(app) ?? 0
+        for _ in 0..<12 {
+            app.swipeDown(velocity: .fast)
+        }
+        sleep(1)
+        let afterSwipes = earliestBuilt(app) ?? 0
+        snap("ui-p5-earlier-swipes")
+        save("afterDrags=\(afterDrags) afterSwipes=\(afterSwipes)\n" + element(app, "perf.report").label, as: "perf-earlier")
+        XCTAssertLessThan(afterSwipes, afterDrags, "на быстрых смахиваниях ранние сообщения тоже достраиваются")
+    }
+
+    /// Кадр с порцией строится 0,7 с (`--slow-portion`). В 0.22.1 лента за это время брала следующую порцию, теряла
+    /// сдвиг первой и прыгала на её высоту.
+    func testSlowPortionKeepsPlace() {
+        loadPortionInPlace(launch(["--slow-portion"]), name: "perf-earlier-slow")
+    }
+
+    /// Ведёт ленту к началу протяжками, пока не встанет порция, и сверяет: она сдвинула ленту не больше обычного.
+    private func loadPortionInPlace(_ app: XCUIApplication, name: String) {
         let last = question(app, 24)
         XCTAssertTrue(last.waitForExistence(timeout: 10))
         sleep(2)
@@ -166,24 +188,13 @@ final class FeedPerfUITests: XCTestCase {
             }
             moves.append(move)
         }
-        snap("ui-p4-earlier-landed")
         save("opened=\(opened) moves=\(moves) landed=\(landed.map { "\($0)" } ?? "-") built=\(earliestBuilt(app) ?? 0)",
-             as: "perf-earlier-drag")
+             as: name)
         guard let landed else {
             XCTFail("за 14 протяжек к началу ранние сообщения не достроились: \(moves)")
             return
         }
         let usual = moves.last ?? 300
         XCTAssertLessThan(abs(landed - usual), 120, "лента не прыгнула: протяжка с порцией сдвинула \(landed) pt, обычная — \(usual)")
-
-        let afterDrags = earliestBuilt(app) ?? 0
-        for _ in 0..<12 {
-            app.swipeDown(velocity: .fast)
-        }
-        sleep(1)
-        let afterSwipes = earliestBuilt(app) ?? 0
-        snap("ui-p5-earlier-swipes")
-        save("afterDrags=\(afterDrags) afterSwipes=\(afterSwipes)\n" + element(app, "perf.report").label, as: "perf-earlier")
-        XCTAssertLessThan(afterSwipes, afterDrags, "на быстрых смахиваниях ранние сообщения тоже достраиваются")
     }
 }

@@ -149,7 +149,7 @@ private struct StudioFormatPanel: View {
                             .strokeBorder(Theme.ink.opacity(0.7), lineWidth: 1.5)
                             .frame(width: ratio >= 1 ? 34 : 34 * ratio, height: ratio >= 1 ? 34 / ratio : 34)
                     } else {
-                        Image(systemName: "slider.horizontal.3").font(.system(size: IconSize.large))
+                        LineIcon("slider.horizontal.3", size: IconSize.large)
                     }
                 }
                 .frame(height: 38)
@@ -311,11 +311,10 @@ private struct StudioSettingsPanel: View {
                     .frame(width: Theme.headerButton, height: Theme.headerButton)
             } else {
                 Menu {
-                    Button("Из «Фото»", systemImage: "photo") { choosingPhoto = true }
-                    Button("Из файлов", systemImage: "folder") { choosingFile = true }
+                    Button("Из «Фото»", icon: "photo") { choosingPhoto = true }
+                    Button("Из файлов", icon: "folder") { choosingFile = true }
                 } label: {
-                    Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: Theme.headerGlyph))
+                    LineIcon("square.and.arrow.down", size: Theme.headerGlyph)
                         .foregroundStyle(Theme.ink.opacity(0.92))
                         .frame(width: Theme.headerButton, height: Theme.headerButton)
                         .glassChrome(Circle(), interactive: false)
@@ -518,7 +517,7 @@ private struct StudioLoraPanel: View {
                     StudioLoraSets(notice: $notice)
                     if let notice { SettingsNote(text: notice, symbol: "exclamationmark.triangle") }
                     HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                        LineIcon("magnifyingglass", size: IconSize.action).foregroundStyle(Theme.muted)
                         TextField("Найти LoRA", text: $query)
                             .foregroundStyle(Theme.ink)
                             .autocorrectionDisabled()
@@ -526,7 +525,7 @@ private struct StudioLoraPanel: View {
                         Button {
                             Task { await studio.loadLoras() }
                         } label: {
-                            Image(systemName: "arrow.clockwise")
+                            LineIcon("arrow.clockwise", size: IconSize.action)
                                 .foregroundStyle(Theme.muted)
                                 .frame(width: 40, height: 40)
                                 .hitPadding(2)
@@ -536,7 +535,7 @@ private struct StudioLoraPanel: View {
                             Haptics.tap()
                             favorites.toggle()
                         } label: {
-                            Image(systemName: favorites ? "star.fill" : "star")
+                            LineIcon(favorites ? "star.fill" : "star", size: IconSize.action)
                                 .foregroundStyle(favorites ? Theme.ink : Theme.muted)
                                 .frame(width: 40, height: 40)
                                 .hitPadding(2)
@@ -659,8 +658,7 @@ private struct StudioLoraSets: View {
             Button {
                 deleting = set
             } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: IconSize.action))
+                LineIcon("trash", size: IconSize.action)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
@@ -769,14 +767,13 @@ private struct LoraCatalogRow: View {
                 studio.toggleLora(entry.name)
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "plus.circle")
-                        .font(.system(size: IconSize.row))
+                    LineIcon(selected ? "checkmark.circle.fill" : "plus.circle", size: IconSize.row)
                         .foregroundStyle(selected ? Theme.ink : Theme.muted)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
                             Text(entry.title).font(.system(size: TextSize.body)).foregroundStyle(Theme.ink).lineLimit(1)
                             if entry.favorite {
-                                Image(systemName: "star.fill").font(.system(size: IconSize.badge)).foregroundStyle(Theme.muted)
+                                LineIcon("star.fill", size: IconSize.badge).foregroundStyle(Theme.muted)
                             }
                         }
                         if !entry.description.isEmpty {
@@ -795,8 +792,7 @@ private struct LoraCatalogRow: View {
                     Haptics.tap()
                     studio.addTriggers(entry.triggers)
                 } label: {
-                    Image(systemName: "text.badge.plus")
-                        .font(.system(size: IconSize.action))
+                    LineIcon("text.badge.plus", size: IconSize.action)
                         .foregroundStyle(Theme.muted)
                         .frame(width: 40, height: 40)
                         .hitPadding(2)
@@ -805,13 +801,12 @@ private struct LoraCatalogRow: View {
                 .accessibilityLabel("Добавить слова активации \(entry.title) в промпт")
             }
             Menu {
-                Button(entry.favorite ? "Убрать из избранного" : "В избранное", systemImage: entry.favorite ? "star.slash" : "star") {
+                Button(entry.favorite ? "Убрать из избранного" : "В избранное", icon: entry.favorite ? "star.slash" : "star") {
                     Task { await studio.toggleLoraFavorite(entry.name) }
                 }
-                Button("Настроить карточку", systemImage: "pencil", action: onEdit)
+                Button("Настроить карточку", icon: "pencil", action: onEdit)
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: IconSize.action))
+                LineIcon("ellipsis", size: IconSize.action)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 40, height: 40)
                     .hitPadding(2)
@@ -845,8 +840,7 @@ private struct LoraStrengthRow: View {
                 Button {
                     model.studio.toggleLora(lora.name)
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: IconSize.inline, weight: .semibold))
+                    LineIcon("xmark", size: IconSize.inline, weight: .semibold)
                         .foregroundStyle(Theme.muted)
                         .frame(width: 36, height: 36)
                         .hitPadding(4)
@@ -933,11 +927,8 @@ private struct StudioDetailsPanel: View {
                                         Text("Seed").foregroundStyle(Theme.ink)
                                         Spacer()
                                         Text(String(seed)).foregroundStyle(Theme.muted).monospacedDigit()
-                                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                            .font(.system(size: IconSize.inline))
+                                        IconSwap(copied ? "checkmark" : "doc.on.doc", size: IconSize.inline)
                                             .foregroundStyle(Theme.muted)
-                                            .contentTransition(.symbolEffect(.replace))
-                                            .animation(Theme.appear, value: copied)
                                     }
                                     .font(.system(size: RowMetrics.text))
                                     .padding(.horizontal, RowMetrics.plainLeading)
@@ -992,7 +983,7 @@ private struct StudioDetailsPanel: View {
                                 done()
                             }
                         } label: {
-                            Label("Удалить арт", systemImage: "trash")
+                            Label("Удалить арт", line: "trash", size: IconSize.row)
                                 .font(.system(size: TextSize.body, weight: .medium))
                                 .foregroundStyle(Theme.danger)
                                 .frame(maxWidth: .infinity, minHeight: 50)

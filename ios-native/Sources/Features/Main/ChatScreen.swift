@@ -64,6 +64,7 @@ struct ChatScreen: View {
                 if model.offline {
                     OfflineBanner()
                         .padding(.horizontal, 12)
+                        .padding(.top, 8)
                         .padding(.bottom, 6)
                         .transition(.opacity)
                 }
@@ -179,22 +180,19 @@ struct ChatScreen: View {
     private func openChatCapsule(_ chat: ChatSummary) -> some View {
         HStack(spacing: 0) {
             headerIcon(label: "Новая сессия", action: { model.activeChatID = nil }) {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: Theme.headerGlyph, weight: .regular))
-                    // Квадрат «карандаша» тяжелее слева-снизу: оптическая поправка к центру половины капсулы.
-                    .offset(x: 1.5, y: -1)
+                LineIcon("square.and.pencil", size: Theme.headerGlyph)
             }
             Menu {
                 Button {
                     openParameters()
                 } label: {
-                    Label("Настройки модели", systemImage: "slider.horizontal.3")
+                    Label("Настройки модели", icon: "slider.horizontal.3")
                 }
                 Button {
                     Keyboard.hide()
                     showBranches = true
                 } label: {
-                    Label("Ветки сессии", systemImage: "arrow.triangle.branch")
+                    Label("Ветки сессии", icon: "arrow.triangle.branch")
                 }
                 // Как «Стоимость» в меню чата на сайте: журнал токенов облачных моделей по ценам с сайта.
                 if Prices.shown {
@@ -202,14 +200,13 @@ struct ChatScreen: View {
                         Keyboard.hide()
                         costChat = CostChat(id: chat.id)
                     } label: {
-                        Label("Стоимость", systemImage: "dollarsign.circle")
+                        Label("Стоимость", icon: "dollarsign.circle")
                     }
                 }
                 Divider()
                 ChatMenuItems(chat: chat, onRename: { renaming = chat }, onDelete: { deleting = chat })
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: Theme.headerGlyph, weight: .medium))
+                LineIcon("ellipsis", size: Theme.headerGlyph)
                     .foregroundStyle(Theme.ink.opacity(0.92))
                     .frame(width: 48, height: Theme.headerButton)
                     .contentShape(Rectangle())
@@ -224,8 +221,7 @@ struct ChatScreen: View {
     private var newChatCapsule: some View {
         HStack(spacing: 0) {
             headerIcon(label: "Настройки модели", action: { openParameters() }) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: Theme.headerGlyph - 1, weight: .regular))
+                LineIcon("slider.horizontal.3", size: Theme.headerGlyph - 1)
             }
             .accessibilityIdentifier("chat.parameters")
             headerIcon(label: "Инкогнито", action: { model.toggleIncognito() }) {
@@ -740,8 +736,7 @@ struct ComposerBar: View {
     }
 
     private func toolIcon(_ name: String, active: Bool) -> some View {
-        Image(systemName: name)
-            .font(.system(size: IconSize.action)).foregroundStyle(active ? Theme.accent : Theme.ink)
+        LineIcon(name, size: IconSize.action).foregroundStyle(active ? Theme.accent : Theme.ink)
             .frame(width: 36, height: 36)
             .background(active ? Theme.accent.opacity(0.16) : Theme.capsuleControl, in: Circle())
             .modifier(ControlHit(size: 36))
@@ -761,7 +756,7 @@ struct ComposerBar: View {
         let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         return HStack(spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: "exclamationmark.circle")
+                LineIcon("exclamationmark.circle", size: TextSize.note)
                 Text(error)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -784,8 +779,7 @@ struct ComposerBar: View {
                 .accessibilityIdentifier("composer.retry")
             }
             Button(action: close) {
-                Image(systemName: "xmark")
-                    .font(.system(size: IconSize.badge, weight: .semibold))
+                LineIcon("xmark", size: IconSize.badge, weight: .semibold)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 40, height: 44)
                     .contentShape(Rectangle())
@@ -803,16 +797,14 @@ struct ComposerBar: View {
 
     private var editBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: "pencil")
-                .font(.system(size: IconSize.inline, weight: .medium))
+            LineIcon("pencil", size: IconSize.inline)
             Text("Правка сообщения")
                 .font(.system(size: TextSize.caption, weight: .medium))
             Spacer(minLength: 8)
             Button {
                 model.editing = nil
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: IconSize.badge, weight: .semibold))
+                LineIcon("xmark", size: IconSize.badge, weight: .semibold)
                     .frame(width: 44, height: 36)
                     .contentShape(Rectangle())
             }
@@ -831,8 +823,7 @@ struct ComposerBar: View {
             Haptics.tap()
             showTools = true
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: IconSize.row, weight: .light))
+            LineIcon("plus", size: IconSize.row)
                 .foregroundStyle(Theme.ink.opacity(0.9))
                 .frame(width: 36, height: 36)
                 .background(Theme.capsuleControl, in: Circle())
@@ -879,8 +870,7 @@ struct ComposerBar: View {
         let sameBranch = model.activeBranchID == item.branch
         let label = !sameBranch ? "В другой ветке" : item.failed ? "Не ушло" : "В очереди"
         return HStack(spacing: 8) {
-            Image(systemName: item.failed ? "exclamationmark.circle" : "clock")
-                .font(.system(size: IconSize.inline, weight: .medium))
+            LineIcon(item.failed ? "exclamationmark.circle" : "clock", size: IconSize.inline)
             Text("\(label): «\(title)»")
                 .font(.system(size: TextSize.caption))
                 .lineLimit(1)
@@ -895,14 +885,13 @@ struct ComposerBar: View {
                     model.draftAttachments = item.attachments
                     focused = true
                 } label: {
-                    Image(systemName: "pencil").frame(width: 38, height: 40).contentShape(Rectangle())
+                    LineIcon("pencil", size: IconSize.inline).frame(width: 38, height: 40).contentShape(Rectangle())
                 }
                 .disabled(!text.isEmpty || !model.draftAttachments.isEmpty || !model.draftPastes.isEmpty || model.editing != nil || model.attachmentsBusy)
                 Button {
                     model.retryQueued(item)
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: IconSize.inline, weight: .semibold))
+                    LineIcon("arrow.clockwise", size: IconSize.inline, weight: .semibold)
                         .frame(width: 44, height: 40)
                         .contentShape(Rectangle())
                 }
@@ -912,8 +901,7 @@ struct ComposerBar: View {
             Button {
                 model.cancelQueued(item)
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: IconSize.badge, weight: .semibold))
+                LineIcon("xmark", size: IconSize.badge, weight: .semibold)
                     .frame(width: 44, height: 40)
                     .contentShape(Rectangle())
             }
@@ -1005,25 +993,25 @@ struct ComposerBar: View {
         let file = PhoneModelID.file(of: model.activeModelID)
         switch memory {
         case .ready:
-            Button("Выгрузить из памяти", systemImage: "power") {
+            Button("Выгрузить из памяти", icon: "power") {
                 Haptics.tap()
                 Task { await model.phone.unload() }
             }
             .disabled(model.phone.generating)
         case .loading:
-            Button("Отменить загрузку", systemImage: "xmark") {
+            Button("Отменить загрузку", icon: "xmark") {
                 Haptics.tap()
                 model.phone.cancelLoad()
             }
         case .none: EmptyView()
         case .away:
-            Button("Загрузить в память", systemImage: "power") {
+            Button("Загрузить в память", icon: "power") {
                 Haptics.tap()
                 Task { await model.loadPhone(file) }
             }
             .disabled(model.phone.generating)
         }
-        Button("Настройки модели", systemImage: "slider.horizontal.3") {
+        Button("Настройки модели", icon: "slider.horizontal.3") {
             Keyboard.hide()
             showModelSettings = true
         }
@@ -1079,13 +1067,20 @@ struct ComposerBar: View {
                 }
             }
         } label: {
-            Image(systemName: dictation.active ? "waveform" : "mic")
-                .font(.system(size: IconSize.action, weight: .regular))
-                .foregroundStyle(dictation.active ? Theme.accent : Theme.ink.opacity(0.75))
-                .symbolEffect(.variableColor.iterative, isActive: dictation.active)
-                .frame(width: 36, height: 36)
-                .background(dictation.active ? Theme.accent.opacity(0.16) : Theme.capsuleControl, in: Circle())
-                .modifier(ControlHit(size: 36))
+            Group {
+                if dictation.active {
+                    // Живые столбики голоса — эффект системного символа, у рисунков набора его нет.
+                    Image(systemName: "waveform")
+                        .font(.system(size: IconSize.action))
+                        .symbolEffect(.variableColor.iterative)
+                } else {
+                    LineIcon("mic", size: IconSize.action)
+                }
+            }
+            .foregroundStyle(dictation.active ? Theme.accent : Theme.ink.opacity(0.75))
+            .frame(width: 36, height: 36)
+            .background(dictation.active ? Theme.accent.opacity(0.16) : Theme.capsuleControl, in: Circle())
+            .modifier(ControlHit(size: 36))
         }
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel(dictation.active ? "Остановить диктовку" : "Диктовка")
@@ -1102,8 +1097,7 @@ struct ComposerBar: View {
         let ink: Color = style == .send ? .white : style == .stop ? Theme.ink : Theme.buttonPrimaryText.opacity(0.4)
         let face: Color = style == .send ? Theme.send : style == .stop ? Theme.capsuleControl : Theme.buttonPrimary
         return Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: style == .stop ? IconSize.badge : IconSize.action, weight: style == .stop ? .bold : .medium))
+            LineIcon(symbol, size: style == .stop ? IconSize.badge : IconSize.action, weight: style == .stop ? .bold : .medium)
                 .foregroundStyle(ink)
                 .frame(width: 36, height: 36)
                 .background(face, in: Circle())
@@ -1242,6 +1236,7 @@ private struct ModelChip: View {
             } else {
                 title
             }
+            if HostedService.of(label.modelID)?.byKey == true { ApiTag() }
             if loading {
                 Text(ContextSheet.percent(progress))
                     .monospacedDigit()
@@ -1249,8 +1244,7 @@ private struct ModelChip: View {
                     .fixedSize()
                     .layoutPriority(1)
             } else if label.bulb {
-                Image(systemName: "lightbulb")
-                    .font(.system(size: IconSize.inline))
+                LineIcon("lightbulb", size: IconSize.inline)
                     .foregroundStyle(Theme.muted)
                     .layoutPriority(1)
             } else if !compact, let level = label.level {

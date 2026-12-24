@@ -172,10 +172,10 @@ struct StudioHistoryPanel: View {
             .disabled(!current || blocked)
             HStack(spacing: 8) {
                 Menu {
-                    Button("Сохранить в «Фото»", systemImage: "square.and.arrow.down") {
+                    Button("Сохранить в «Фото»", icon: "square.and.arrow.down") {
                         start { arts in await studio.saveToPhotos(arts) }
                     }
-                    Button("Поделиться", systemImage: "square.and.arrow.up") {
+                    Button("Поделиться", icon: "square.and.arrow.up") {
                         start { arts in await studio.share(arts) }
                     }
                 } label: {
@@ -202,7 +202,7 @@ struct StudioHistoryPanel: View {
     }
 
     private func pill(_ title: String, symbol: String) -> some View {
-        Label(title, systemImage: symbol)
+        Label(title, line: symbol, size: IconSize.action)
             .font(.system(size: TextSize.note, weight: .medium))
             .foregroundStyle(Theme.ink)
             .padding(.horizontal, 16)
@@ -231,7 +231,7 @@ struct StudioHistoryPanel: View {
     private var filters: some View {
         HStack(spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                LineIcon("magnifyingglass", size: IconSize.action).foregroundStyle(Theme.muted)
                 TextField("Поиск по промпту", text: Binding(get: { filter.query }, set: {
                     studio.historyFilter.query = String($0.prefix(300))
                     studio.historyFilter.page = 0
@@ -246,7 +246,7 @@ struct StudioHistoryPanel: View {
                 studio.historyFilter.favorites.toggle()
                 studio.historyFilter.page = 0
             } label: {
-                Image(systemName: filter.favorites ? "star.fill" : "star").frame(width: 42, height: 44)
+                LineIcon(filter.favorites ? "star.fill" : "star", size: IconSize.row).frame(width: 42, height: 44)
             }
             Menu {
                 Picker("Модель", selection: binding(\.model)) {
@@ -270,10 +270,11 @@ struct StudioHistoryPanel: View {
                     Text("Сначала старые").tag(true)
                 }
                 Button("Сбросить фильтры") { studio.historyFilter = StudioHistoryFilter() }
-                Button("Очистить всю историю", systemImage: "trash", role: .destructive) { confirmClear = true }
+                Button("Очистить всю историю", icon: "trash", role: .destructive) { confirmClear = true }
                     .disabled(studio.deleting || received != request)
             } label: {
-                Image(systemName: filter == StudioHistoryFilter() ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                LineIcon(filter == StudioHistoryFilter() ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill",
+                         size: IconSize.row)
                     .frame(width: 42, height: 44)
             }
         }
@@ -315,8 +316,7 @@ struct StudioHistoryPanel: View {
                 .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
                 .overlay(alignment: .topTrailing) {
                     if job.favorite {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: IconSize.badge))
+                        LineIcon("star.fill", size: IconSize.badge)
                             .foregroundStyle(.white)
                             .padding(5)
                             .background(.black.opacity(0.45), in: Circle())
@@ -325,9 +325,10 @@ struct StudioHistoryPanel: View {
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if picking {
-                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                            .font(.system(size: IconSize.large))
-                            .foregroundStyle(.white, checked ? Theme.accent : Color.clear)
+                        LineIcon(checked ? "checkmark.circle.fill" : "circle", size: IconSize.large)
+                            .foregroundStyle(checked ? Theme.accent : .white)
+                            // Галочка в значке — вырез: белой её делает подложка.
+                            .background { if checked { Circle().fill(.white).padding(3) } }
                             .shadow(color: .black.opacity(0.45), radius: 3)
                             .padding(6)
                     }
@@ -342,26 +343,26 @@ struct StudioHistoryPanel: View {
         .accessibilityIdentifier("studio.history.cell")
         .accessibilityAddTraits(checked ? .isSelected : [])
         .contextMenu {
-            Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") {
+            Button("На весь экран", icon: "arrow.up.left.and.arrow.down.right") {
                 studio.select(job, from: page?.jobs)
                 onOpenArt(job.id)
             }
-            Button(job.favorite ? "Убрать из избранного" : "В избранное", systemImage: job.favorite ? "star.slash" : "star") {
+            Button(job.favorite ? "Убрать из избранного" : "В избранное", icon: job.favorite ? "star.slash" : "star") {
                 Task { await studio.toggleFavorite(job) }
             }
-            Button("Повторить настройки", systemImage: "repeat") {
+            Button("Повторить настройки", icon: "repeat") {
                 studio.reuse(job)
                 done()
             }
             .disabled(!studio.canReuse)
             if studio.klein {
-                Button("Добавить в референсы", systemImage: "photo.badge.plus") {
+                Button("Добавить в референсы", icon: "photo.badge.plus") {
                     studio.addReference(job)
                     done()
                 }
                 .disabled(!studio.canReuse)
             }
-            Button("Удалить", systemImage: "trash", role: .destructive) {
+            Button("Удалить", icon: "trash", role: .destructive) {
                 Task { await studio.delete(job) }
             }
         }

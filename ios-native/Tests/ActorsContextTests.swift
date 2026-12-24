@@ -35,7 +35,7 @@ final class ActorsContextTests: XCTestCase {
         XCTAssertNotNil(actor.config["searchMode"])
         XCTAssertNil(actor.config["repeat_last_n"])
         let claude = ActorPreset(model: "claude/x", settings: ServerSettings(json: ["model_configs": ["claude/x": ["reasoning_strength": "max"]]]))
-        XCTAssertEqual(claude.config["reasoning_strength"] as? String, "xhigh", "уровня max у пресета нет")
+        XCTAssertEqual(claude.config["reasoning_strength"] as? String, "max")
     }
 
     @MainActor

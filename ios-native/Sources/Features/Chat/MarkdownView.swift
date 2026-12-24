@@ -531,15 +531,13 @@ struct CopyButton: View {
         } label: {
             Group {
                 if compact {
-                    // В ряду под ответом — тот же рисованный значок, что и соседние (`AnswerGlyph`): одна сетка,
-                    // один штрих и цвет; системный символ был мельче и бледнее и сидел выше соседей.
-                    AnswerGlyphView(glyph: copied ? .check : .copy, color: copied ? Theme.ink : Theme.muted)
+                    // В ряду под ответом — та же сетка, что у соседних значков (`AnswerIcon`).
+                    LineIcon(copied ? "checkmark" : "doc.on.doc", box: IconSize.row)
                 } else {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: IconSize.inline, weight: .medium))
-                        .foregroundStyle(copied ? Theme.ink : Theme.muted)
+                    IconSwap(copied ? "checkmark" : "doc.on.doc", size: IconSize.inline)
                 }
             }
+            .foregroundStyle(copied ? Theme.ink : Theme.muted)
             .frame(width: compact ? 32 : 44, height: compact ? 44 : 40)
             .contentShape(Rectangle())
         }
@@ -579,8 +577,7 @@ private struct CodeBlockView: View {
                         Haptics.tap()
                         open = !shown
                     } label: {
-                        Image(systemName: shown ? "chevron.up" : "chevron.down")
-                            .font(.system(size: IconSize.inline, weight: .semibold))
+                        LineIcon(shown ? "chevron.up" : "chevron.down", size: IconSize.inline, weight: .semibold)
                             .foregroundStyle(Theme.muted)
                             .frame(width: 44, height: 40)
                             .contentShape(Rectangle())

@@ -301,8 +301,8 @@ private struct AgentUserMessage: View {
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
                     .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
                     .contextMenu {
-                        Button("Скопировать", systemImage: "doc.on.doc") { UIPasteboard.general.string = words }
-                        Button("Новая ветка отсюда", systemImage: "arrow.triangle.branch") { Task { await agent.fork(at: item.number) } }
+                        Button("Скопировать", icon: "doc.on.doc") { UIPasteboard.general.string = words }
+                        Button("Новая ветка отсюда", icon: "arrow.triangle.branch") { Task { await agent.fork(at: item.number) } }
                             .disabled(!agent.ready || agent.busy)
                     }
             }
@@ -347,8 +347,7 @@ private struct AgentFoldRow: View {
             AgentMotion.unfold(action)
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: IconSize.inline))
+                LineIcon(symbol, size: IconSize.inline)
                     .foregroundStyle(bad ? Theme.danger : active ? Theme.ink : Theme.subtle)
                     .frame(width: 20)
                 Text(title)
@@ -363,8 +362,7 @@ private struct AgentFoldRow: View {
                         .foregroundStyle(bad ? Theme.danger : Theme.subtle)
                         .lineLimit(1)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: IconSize.badge, weight: .semibold))
+                LineIcon("chevron.right", size: IconSize.badge, weight: .semibold)
                     .foregroundStyle(Theme.subtle)
                     .rotationEffect(.degrees(open ? 90 : 0))
             }
@@ -568,8 +566,7 @@ private struct AgentTurnEnd: View {
             HStack(spacing: 4) {
                 if !answer.isEmpty { CopyButton(text: answer, label: "Скопировать ответ", compact: true) }
                 Button { Task { await agent.fork(at: item.number) } } label: {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: IconSize.inline, weight: .medium))
+                    LineIcon("arrow.triangle.branch", size: IconSize.inline)
                         .foregroundStyle(Theme.muted)
                         .frame(width: 36, height: 44)
                         .contentShape(Rectangle())

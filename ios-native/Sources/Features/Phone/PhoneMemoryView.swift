@@ -55,7 +55,7 @@ struct PhoneMemoryView: View {
             .padding(.bottom, 32)
         }
         .background(Theme.sheet)
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .sheetTopBar {
             SheetBar(title: "Память iPhone", symbol: "chevron.left", label: "Назад", action: { dismiss() })
         }
         .toolbar(.hidden, for: .navigationBar)

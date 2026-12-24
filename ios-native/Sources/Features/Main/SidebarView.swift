@@ -24,7 +24,7 @@ struct SidebarView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 if model.offline {
-                    OfflineBanner()
+                    OfflineBanner(compact: true)
                         .padding(.bottom, 6)
                 }
                 navRow("Студия картинок", symbol: "photo.on.rectangle.angled", active: model.screen == .studio,
@@ -171,8 +171,7 @@ struct SidebarView: View {
             } label: {
                 HStack(spacing: 8) {
                     Text("Показать все")
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: IconSize.inline, weight: .semibold))
+                    LineIcon("chevron.right", size: IconSize.inline, weight: .semibold)
                 }
                 .font(.system(size: TextSize.body))
                 .foregroundStyle(Theme.caption)
@@ -198,8 +197,7 @@ struct SidebarView: View {
             UserDefaults.standard.set(Array(next), forKey: Self.openFoldersKey)
         } label: {
             HStack(spacing: ChatRowLabel.drawerGap) {
-                Image(systemName: "folder")
-                    .font(.system(size: ChatRowLabel.iconSize, weight: .regular))
+                LineIcon("folder", size: ChatRowLabel.iconSize)
                     .foregroundStyle(Theme.ink.opacity(0.92))
                     .frame(width: ChatRowLabel.iconFrame)
                 Text(folder.name)
@@ -210,8 +208,7 @@ struct SidebarView: View {
                 Text(String(model.chats(in: folder).count))
                     .font(.system(size: TextSize.note))
                     .foregroundStyle(Theme.subtle)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: IconSize.inline, weight: .semibold))
+                LineIcon("chevron.right", size: IconSize.inline, weight: .semibold)
                     .foregroundStyle(Theme.subtle)
                     .rotationEffect(.degrees(open ? 90 : 0))
             }
@@ -222,8 +219,8 @@ struct SidebarView: View {
         }
         .buttonStyle(RowPressStyle())
         .contextMenu {
-            Button { model.folderEdit = .rename(folder) } label: { Label("Переименовать", systemImage: "pencil") }
-            Button(role: .destructive) { model.folderDelete = folder } label: { Label("Удалить папку", systemImage: "trash") }
+            Button { model.folderEdit = .rename(folder) } label: { Label("Переименовать", icon: "pencil") }
+            Button(role: .destructive) { model.folderDelete = folder } label: { Label("Удалить папку", icon: "trash") }
         }
         .accessibilityIdentifier("sidebar.folder")
     }
@@ -236,8 +233,7 @@ struct SidebarView: View {
             action()
         } label: {
             HStack(spacing: ChatRowLabel.drawerGap) {
-                Image(systemName: symbol)
-                    .font(.system(size: ChatRowLabel.iconSize, weight: .regular))
+                LineIcon(symbol, size: ChatRowLabel.iconSize)
                     .foregroundStyle(Theme.ink.opacity(0.92))
                     .frame(width: ChatRowLabel.iconFrame)
                 Text(title)
@@ -317,8 +313,7 @@ struct SidebarView: View {
                 open(.chat)
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: "plus")
-                        .font(.system(size: IconSize.row, weight: .regular))
+                    LineIcon("plus", size: IconSize.row)
                     Text("Новая сессия")
                         .font(.system(size: TextSize.body, weight: .medium))
                         .lineLimit(1)

@@ -117,8 +117,7 @@ struct MemorySheet: View {
                 Button {
                     Task { await add() }
                 } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: IconSize.action, weight: .semibold))
+                    LineIcon("plus", size: IconSize.action, weight: .semibold)
                         .foregroundStyle(canAdd ? Theme.buttonPrimaryText : Theme.subtle)
                         .frame(width: 36, height: 36)
                         .background(canAdd ? Theme.buttonPrimary : Theme.fillActive, in: Circle())
@@ -174,16 +173,15 @@ struct MemorySheet: View {
                 Button {
                     editing = fact
                 } label: {
-                    Label("Изменить", systemImage: "pencil")
+                    Label("Изменить", icon: "pencil")
                 }
                 Button(role: .destructive) {
                     deleting = fact
                 } label: {
-                    Label("Удалить", systemImage: "trash")
+                    Label("Удалить", icon: "trash")
                 }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: IconSize.inline, weight: .medium))
+                LineIcon("ellipsis", size: IconSize.inline)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 44, height: 48)
                     .contentShape(Rectangle())

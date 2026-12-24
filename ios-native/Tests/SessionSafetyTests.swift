@@ -222,6 +222,7 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertEqual(ChatMessage.outcome(["finishReason": "length"]), "Достигнут лимит ответа")
         XCTAssertEqual(ChatMessage.outcome(["stopped": true, "finishReason": "length"]), "Ответ остановлен")
         XCTAssertEqual(ChatMessage.outcome(["finishReason": "stop", "stopped": false]), "")
+        XCTAssertEqual(ChatMessage.outcome(["finishReason": "content_filter"]), "Ответ оборван фильтром сервиса")
         XCTAssertEqual(ChatMessage.outcome(["error": "Сбой", "stopped": true]), "")
         let raw: [String: Any] = ["id": "a", "role": "assistant", "content": "x", "metrics": ["finishReason": "length"] as [String: Any]]
         XCTAssertEqual(FeedMessage.build(from: [ChatMessage(json: raw)]).first?.outcome, "Достигнут лимит ответа")

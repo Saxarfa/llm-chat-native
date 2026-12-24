@@ -19,14 +19,16 @@ extension AppModel {
         drafts.setText([text, drafts.text(home)].filter { !$0.isEmpty }.joined(separator: "\n\n"), for: home)
     }
 
-    /// Перевод фрагмента моделью перевода: русский — на английский, остальное — на русский.
+    /// Перевод фрагмента: русский — на английский, остальное — на русский. Отдельной модели перевода на сервере может не
+    /// быть — тогда переводит модель чата, а вместо модели телефона — обычная.
     func translateFragment(_ text: String, toEnglish: Bool) async throws -> String {
         guard !offline, let api else { throw APIError.unreachable }
         let catalog = try await api.json("/api/translation/models")
         let known = ((catalog["models"] as? [[String: Any]]) ?? []).compactMap { ChatConfig.text($0["id"]) }
-        guard let model = ChatConfig.text(catalog["default_model"]) ?? known.first else {
-            throw APIError(status: 0, message: "Нет модели для перевода.")
-        }
+        let usual = ChatConfig.text(settings.shared["model"]) ?? ChatConfig.fallbackModel
+        let model = ChatConfig.text(catalog["default_model"]) ?? known.first
+            ?? (PhoneModelID.isPhone(activeModelID) ? usual : activeModelID)
+        guard !PhoneModelID.isPhone(model) else { throw APIError(status: 0, message: "Нет модели для перевода.") }
         let json = try await api.json("/api/translate", method: "POST", body: [
             "mode": "text", "source": toEnglish ? "ru" : "en", "target": toEnglish ? "en" : "ru", "model": model, "text": text,
             "settings": ChatConfig.connection(settings.shared, serverURL: serverURL),

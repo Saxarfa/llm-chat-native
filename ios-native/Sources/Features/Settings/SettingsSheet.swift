@@ -27,7 +27,7 @@ struct SettingsSheet: View {
     var body: some View {
         NavigationStack(path: $path) {
             root
-                .safeAreaInset(edge: .top, spacing: 0) {
+                .sheetTopBar {
                     SheetBar(title: "Настройки", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
                         CircleIconButton(symbol: "info", label: "О приложении") { showAbout = true }
                     }
@@ -154,7 +154,7 @@ struct SettingsSheet: View {
                     CardDivider(inset: RowMetrics.textInset)
                     shared("Автоматические названия", symbol: "textformat", key: "autoTitle")
                     CardDivider(inset: RowMetrics.textInset)
-                    shared("Варианты продолжения", symbol: "text.bubble", key: "chatSuggestions")
+                    shared("Варианты продолжения", symbol: "arrow.turn.down.right", key: "chatSuggestions")
                 }
 
                 SectionCaption(text: "Внешний вид")
@@ -231,8 +231,7 @@ struct SettingsSheet: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 8)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                    LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
                         .foregroundStyle(Theme.subtle)
                 }
                 .padding(.leading, 16)
@@ -258,7 +257,7 @@ private struct SettingsPageChrome: ViewModifier {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(Theme.sheet)
-            .safeAreaInset(edge: .top, spacing: 0) {
+            .sheetTopBar {
                 SheetBar(title: title, symbol: symbol, label: label, action: { dismiss() })
             }
             .navigationTitle(title)

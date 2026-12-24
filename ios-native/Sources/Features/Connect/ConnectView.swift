@@ -40,7 +40,7 @@ struct FormError: View {
     let text: String
 
     var body: some View {
-        Label(text, systemImage: "exclamationmark.circle")
+        Label(text, line: "exclamationmark.circle", size: TextSize.note)
             .font(.system(size: TextSize.note))
             .foregroundStyle(Theme.danger)
             .fixedSize(horizontal: false, vertical: true)

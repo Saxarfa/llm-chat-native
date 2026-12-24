@@ -30,23 +30,23 @@ struct StudioTranslationPanel: View {
                     }
                     if hasPrompt {
                         SectionCaption(text: "Промпт на английский")
-                        Text(current.prompt).textSelection(.enabled)
+                        card(current.prompt)
                         if let catalog { controls(catalog) }
                     }
-                    if catalog == nil, failure != nil {
-                        Button("Повторить") { attempt += 1 }
-                    }
                     if let failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
+                    if catalog == nil, failure != nil {
+                        WideButton(title: "Повторить", symbol: "arrow.clockwise") { attempt += 1 }
+                    }
                     if let result, translated == current {
                         SectionCaption(text: "Английский промпт")
-                        Text(result).textSelection(.enabled)
+                        card(result)
                         WideButton(title: "Использовать промпт", symbol: "checkmark") {
                             guard translated == current else { return }
                             model.studio.edit { $0.prompt = result }
                             dismiss()
                         }
                         .disabled(!model.studio.ready || model.studio.switching || result.count > 16_000)
-                        Button("Скопировать") { UIPasteboard.general.string = result }
+                        WideButton(title: "Скопировать", symbol: "doc.on.doc") { UIPasteboard.general.string = result }
                     }
                     if let catalog {
                         SectionCaption(text: "Переводчик")
@@ -69,13 +69,22 @@ struct StudioTranslationPanel: View {
         }
     }
 
-    private func picker(_ catalog: StudioTranslation) -> some View {
-        Picker("Модель перевода", selection: $translator) {
-            ForEach(catalog.options) { item in Text(item.label).tag(item.id) }
+    private func card(_ text: String) -> some View {
+        SettingsCard {
+            Text(text)
+                .font(.system(size: TextSize.reading))
+                .textSelection(.enabled)
+                .padding(.horizontal, RowMetrics.plainLeading)
+                .padding(.vertical, 14)
         }
-        .tint(Theme.ink)
-        .onChange(of: translator) { _, value in
-            if model.preview == nil { UserDefaults.standard.set(value, forKey: key) }
+    }
+
+    private func picker(_ catalog: StudioTranslation) -> some View {
+        SettingsCard {
+            ChoiceRow(title: "Модель", choices: catalog.options, selected: translator) { value in
+                translator = value
+                if model.preview == nil { UserDefaults.standard.set(value, forKey: key) }
+            }
         }
     }
 

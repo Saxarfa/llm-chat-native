@@ -64,8 +64,7 @@ private struct SourceIcon: View {
     var body: some View {
         Group {
             if source.knowledge {
-                Image(systemName: "book.closed")
-                    .font(.system(size: size * 0.5, weight: .medium))
+                LineIcon("book.closed", size: size * 0.5)
                     .foregroundStyle(Theme.ink)
                     .frame(width: size, height: size)
                     .background(Theme.fillActive)
@@ -173,8 +172,7 @@ private struct SourcesSheet: View {
                 }
                 Spacer(minLength: 8)
                 if source.link != nil {
-                    Image(systemName: source.url == nil ? "chevron.right" : "arrow.up.right")
-                        .font(.system(size: IconSize.inline, weight: .semibold))
+                    LineIcon(source.url == nil ? "chevron.right" : "arrow.up.right", size: IconSize.inline, weight: .semibold)
                         .foregroundStyle(Theme.subtle)
                         .padding(.top, 4)
                 }
@@ -202,7 +200,7 @@ struct SuggestionsView: View {
     var body: some View {
         let shown = expanded ? items : Array(items.prefix(2))
         VStack(alignment: .leading, spacing: 8) {
-            Label("Продолжить разговор", systemImage: "bubble.left")
+            Label("Продолжить разговор", line: "bubble.left", size: IconSize.inline)
                 .font(.system(size: TextSize.caption, weight: .medium))
                 .foregroundStyle(Theme.subtle)
                 .labelStyle(.titleAndIcon)
@@ -216,8 +214,7 @@ struct SuggestionsView: View {
                             .foregroundStyle(Theme.ink)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: chosen == text ? "checkmark" : "arrow.up.right")
-                            .font(.system(size: IconSize.badge, weight: .semibold))
+                        LineIcon(chosen == text ? "checkmark" : "arrow.up.right", size: IconSize.badge, weight: .semibold)
                             .foregroundStyle(Theme.muted)
                     }
                     .padding(.horizontal, 14)
@@ -240,8 +237,7 @@ struct SuggestionsView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text(expanded ? "Свернуть" : "Ещё варианты")
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: IconSize.badge, weight: .semibold))
+                        LineIcon("chevron.down", size: IconSize.badge, weight: .semibold)
                             .rotationEffect(.degrees(expanded ? 180 : 0))
                             .accessibilityHidden(true)
                     }

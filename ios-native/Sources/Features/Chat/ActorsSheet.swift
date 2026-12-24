@@ -107,8 +107,7 @@ struct ActorsSheet: View {
             }
             Spacer(minLength: 4)
             Menu { menu(actor) } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: IconSize.action, weight: .medium))
+                LineIcon("ellipsis", size: IconSize.action)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
@@ -122,9 +121,9 @@ struct ActorsSheet: View {
 
     @ViewBuilder
     private func menu(_ actor: ActorPreset) -> some View {
-        Button { editing = Draft(actor: actor) } label: { Label("Изменить", systemImage: "pencil") }
-        Button { editing = Draft(actor: actor.copy) } label: { Label("Сделать копию", systemImage: "plus.square.on.square") }
-        Button(role: .destructive) { deleting = actor } label: { Label("Удалить", systemImage: "trash") }
+        Button { editing = Draft(actor: actor) } label: { Label("Изменить", icon: "pencil") }
+        Button { editing = Draft(actor: actor.copy) } label: { Label("Сделать копию", icon: "plus.square.on.square") }
+        Button(role: .destructive) { deleting = actor } label: { Label("Удалить", icon: "trash") }
     }
 
     private func load() async {

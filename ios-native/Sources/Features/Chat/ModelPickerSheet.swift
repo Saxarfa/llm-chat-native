@@ -172,7 +172,7 @@ struct ModelPickerSheet: View {
                             HStack {
                                 Text(block.title).lineLimit(1)
                                 Spacer()
-                                Image(systemName: collapsed ? "chevron.right" : "chevron.down").font(.system(size: IconSize.badge, weight: .semibold))
+                                LineIcon(collapsed ? "chevron.right" : "chevron.down", size: IconSize.badge, weight: .semibold)
                             }
                             .font(.system(size: TextSize.note, weight: .medium)).foregroundStyle(Theme.muted)
                             .padding(.horizontal, 14).frame(minHeight: 32).contentShape(Rectangle())
@@ -216,14 +216,14 @@ struct ModelPickerSheet: View {
 
     private func searchField(_ text: Binding<String>) -> some View {
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(Theme.subtle)
+            LineIcon("magnifyingglass", size: IconSize.action).foregroundStyle(Theme.subtle)
             TextField("Поиск моделей", text: text)
                 .foregroundStyle(Theme.ink)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
             if !text.wrappedValue.isEmpty {
                 Button { text.wrappedValue = "" } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted).frame(width: 44, height: 44)
+                    LineIcon("xmark.circle.fill", size: IconSize.action).foregroundStyle(Theme.muted).frame(width: 44, height: 44)
                 }
             }
         }
@@ -249,11 +249,11 @@ struct ModelPickerSheet: View {
                             .padding(.top, 10)
                         cards(images.map { PanelEntry(modelID: $0.id) }, catalog)
                     }
-                    // Облачные сервисы — по разделу на каждый, как вкладка «API» на сайте.
+                    // Облачные сервисы — по разделу на каждый: подписка, затем ключи, как вкладки сайта.
                     ForEach(HostedService.allCases, id: \.self) { service in
                         let list = otherModels.filter { HostedService.of($0.id) == service }
                         if !list.isEmpty {
-                            SectionLabel(service.title)
+                            SectionLabel(service.heading)
                                 .padding(.top, 10)
                             cards(list.map { PanelEntry(modelID: $0.id) }, catalog)
                         }
@@ -286,8 +286,7 @@ struct ModelPickerSheet: View {
                         .foregroundStyle(Theme.muted)
                         .lineLimit(1)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
                     .foregroundStyle(Theme.subtle)
             }
             .padding(.horizontal, RowMetrics.plainLeading)
@@ -312,8 +311,7 @@ struct ModelPickerSheet: View {
                 if !model.phone.downloads.isEmpty {
                     ProgressView().controlSize(.small).tint(Theme.muted)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
                     .foregroundStyle(Theme.subtle)
             }
             .padding(.leading, RowMetrics.leading)

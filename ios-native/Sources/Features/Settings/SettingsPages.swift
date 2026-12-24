@@ -183,7 +183,7 @@ struct ComputerPage: View {
         SettingsCard {
             if tasks.isEmpty {
                 HStack(spacing: 10) {
-                    Image(systemName: "checkmark")
+                    LineIcon("checkmark", size: IconSize.action)
                     Text("Нет активных задач")
                 }
                 .font(.system(size: RowMetrics.text))
@@ -245,8 +245,7 @@ struct ComputerPage: View {
                         if stopping == task.id {
                             ProgressView().controlSize(.small).tint(Theme.muted)
                         } else {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: IconSize.badge, weight: .semibold))
+                            LineIcon("stop.fill", size: IconSize.badge, weight: .semibold)
                         }
                     }
                     .foregroundStyle(Theme.ink)
@@ -308,7 +307,7 @@ struct ModelsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
+                    LineIcon("magnifyingglass", size: IconSize.action)
                         .foregroundStyle(Theme.subtle)
                     TextField("", text: $query, prompt: Text("Название модели").foregroundStyle(Theme.subtle))
                         .font(.system(size: RowMetrics.text))
@@ -363,8 +362,7 @@ struct ModelsPage: View {
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: 8)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: IconSize.badge, weight: .semibold))
+                                LineIcon("chevron.right", size: IconSize.badge, weight: .semibold)
                                     .foregroundStyle(Theme.subtle)
                             }
                             .padding(.horizontal, RowMetrics.plainLeading)
@@ -412,7 +410,7 @@ struct ModelProfilePage: View {
                     Button { editingPortrait = true } label: {
                         ModelPortrait(modelID: modelID, size: 84)
                             .overlay(alignment: .bottomTrailing) {
-                                Image(systemName: "pencil").font(.system(size: IconSize.inline, weight: .medium))
+                                LineIcon("pencil", size: IconSize.inline)
                                     .frame(width: 26, height: 26).background(Theme.card, in: Circle())
                             }
                     }

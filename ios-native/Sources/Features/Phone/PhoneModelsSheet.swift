@@ -39,7 +39,7 @@ struct PhoneModelsSheet: View {
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.sheet)
             // Шапка как у Claude: круглая ✕, заголовок по центру, под ним память и место на диске.
-            .safeAreaInset(edge: .top, spacing: 0) {
+            .sheetTopBar {
                 SheetHeader(title: "Модели на телефоне",
                             subtitle: "Память \(PhoneMemory.gigabytes(phone.limits.app)) · на диске \(PhoneMemory.gigabytes(phone.diskUsed))")
             }
@@ -126,8 +126,7 @@ struct PhoneModelsSheet: View {
                 onChoose(item.chatID)
             } label: {
                 HStack(spacing: 12) {
-                    AvatarView(image: ChatConfig.text(ChatConfig.dict(model.settings.modelProfiles[item.chatID])["avatar"]),
-                               name: name, size: 34)
+                    ModelPortrait(modelID: item.chatID, size: 34)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(name)
                             .font(.system(size: TextSize.body, weight: selected ? .semibold : .regular))
@@ -169,21 +168,20 @@ struct PhoneModelsSheet: View {
             }
             PhonePowerButton(item: item)
             Menu {
-                Button("Выбрать для сессии", systemImage: "bubble.left") { onChoose(item.chatID) }
-                Button("Настройки модели", systemImage: "slider.horizontal.3") { configuring = item }
-                Button("Проверить на этом iPhone", systemImage: "gauge.with.dots.needle.67percent") {
+                Button("Выбрать для сессии", icon: "bubble.left") { onChoose(item.chatID) }
+                Button("Настройки модели", icon: "slider.horizontal.3") { configuring = item }
+                Button("Проверить на этом iPhone", icon: "gauge.with.dots.needle.67percent") {
                     path.append(.memory)
                     Task { await phone.check(item.file) }
                 }
                 .disabled(phone.generating || phone.checking != nil)
                 if phone.visionFile(for: item.file) == nil, item.repo != nil {
-                    Button("Добавить зрение", systemImage: "eye") { Task { await phone.addVision(for: item) } }
+                    Button("Добавить зрение", icon: "eye") { Task { await phone.addVision(for: item) } }
                 }
-                Button("Удалить", systemImage: "trash", role: .destructive) { removing = item }
+                Button("Удалить", icon: "trash", role: .destructive) { removing = item }
                     .disabled(loaded && phone.generating)
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: IconSize.action, weight: .medium))
+                LineIcon("ellipsis", size: IconSize.action)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 36, height: 44)
                     .contentShape(Rectangle())
@@ -233,8 +231,7 @@ struct PhoneModelsSheet: View {
                     Text("Память iPhone")
                         .foregroundStyle(Theme.ink)
                     Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: RowMetrics.chevron, weight: .semibold))
+                    LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
                         .foregroundStyle(Theme.subtle)
                 }
                 .font(.system(size: RowMetrics.text))
@@ -268,7 +265,7 @@ struct PhoneModelsSheet: View {
         @Bindable var search = model.phone
         SectionCaption(text: "Найти на Hugging Face")
         HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
+            LineIcon("magnifyingglass", size: IconSize.action)
                 .foregroundStyle(Theme.subtle)
             TextField("Название модели", text: $search.query)
                 .textInputAutocapitalization(.never)
@@ -310,8 +307,7 @@ struct PhoneModelsSheet: View {
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: IconSize.badge, weight: .semibold))
+                            LineIcon("chevron.right", size: IconSize.badge, weight: .semibold)
                                 .foregroundStyle(Theme.subtle)
                         }
                         .padding(.horizontal, RowMetrics.plainLeading)
@@ -340,7 +336,7 @@ struct PhoneModelsSheet: View {
                 importing = true
             } label: {
                 HStack {
-                    Label("Добавить файл GGUF из «Файлов»", systemImage: "folder")
+                    Label("Добавить файл GGUF из «Файлов»", line: "folder", size: IconSize.row)
                         .foregroundStyle(Theme.ink)
                     Spacer()
                 }
@@ -356,7 +352,7 @@ struct PhoneModelsSheet: View {
                 editingToken = true
             } label: {
                 HStack {
-                    Label("Токен Hugging Face", systemImage: "key")
+                    Label("Токен Hugging Face", line: "key", size: IconSize.row)
                         .foregroundStyle(Theme.ink)
                     Spacer()
                     Text(phone.hasToken ? "Задан" : "Не задан")
@@ -493,8 +489,7 @@ private struct PhonePowerButton: View {
                         ContextRing(share: phone.loadProgress, tint: Theme.accent)
                             .frame(width: 22, height: 22)
                     } else {
-                        Image(systemName: "power")
-                            .font(.system(size: IconSize.action, weight: .medium))
+                        LineIcon("power", size: IconSize.action)
                             .foregroundStyle(loaded ? Theme.ready : Theme.ink)
                     }
                 }
@@ -543,8 +538,7 @@ private struct DownloadRow: View {
                 Button {
                     model.phone.cancelDownload(item.file)
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: IconSize.inline, weight: .semibold))
+                    LineIcon("xmark", size: IconSize.inline, weight: .semibold)
                         .foregroundStyle(Theme.muted)
                         .frame(width: 36, height: 36)
                         .hitPadding(4)
@@ -593,7 +587,7 @@ struct CapabilityBadge: View {
     let symbol: String
 
     var body: some View {
-        Label(text, systemImage: symbol)
+        Label(text, line: symbol, size: IconSize.badge)
             .font(.system(size: TextSize.micro, weight: .medium))
             .foregroundStyle(Theme.muted)
             .padding(.horizontal, 7)
@@ -670,7 +664,7 @@ struct PhoneRepoView: View {
         }
         .background(Theme.sheet)
         // Как страницы шторок Claude: круглая «‹» и название репозитория по центру, автор под ним.
-        .safeAreaInset(edge: .top, spacing: 0) {
+        .sheetTopBar {
             SheetBar(title: HFRepo(id: repo).name, subtitle: HFRepo(id: repo).author,
                      symbol: "chevron.left", label: "Назад", action: { dismiss() })
         }
@@ -705,7 +699,7 @@ struct PhoneRepoView: View {
             }
             Spacer(minLength: 8)
             if installed {
-                Label("На телефоне", systemImage: "checkmark")
+                Label("На телефоне", line: "checkmark", size: IconSize.badge)
                     .font(.system(size: TextSize.caption))
                     .foregroundStyle(Theme.muted)
             } else if let download {

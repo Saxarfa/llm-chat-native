@@ -82,6 +82,7 @@ enum AnswerStats {
 
     private static func ending(_ metrics: [String: Any], limit: Bool) -> String? {
         if (metrics["stopped"] as? Bool) == true { return "Остановлено" }
+        if (metrics["finishReason"] as? String) == "content_filter" { return "Фильтр сервиса" }
         return limit ? "Лимит токенов" : nil
     }
 

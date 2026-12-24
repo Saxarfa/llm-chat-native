@@ -29,14 +29,17 @@ final class MathTextTests: XCTestCase {
 
     func testSpans() {
         XCTAssertEqual(MathText.spans(in: #"модель ($\Lambda$CDM) и ($\Lambda$)"#).map(\.tex), [#"\Lambda"#, #"\Lambda"#])
-        XCTAssertEqual(MathText.spans(in: #"\(x\) и \[y\] и $$z$$"#).map(\.tex), ["x", "y", "z"])
+        XCTAssertEqual(MathText.spans(in: #"\(x\) и \[y=1\] и $$z$$"#).map(\.tex), ["x", "y=1", "z"])
         XCTAssertEqual(MathText.spans(in: "$2x$ и $2 + 2$").map(\.tex), ["2x", "2 + 2"])
+        XCTAssertEqual(MathText.spans(in: #"где$x$ и $ x^2 $ и $\$5 + y$"#).map(\.tex), ["x", "x^2", #"\$5 + y"#])
+        XCTAssertEqual(MathText.spans(in: "$HOME, $PATH, $5 и $x^2$").map(\.tex), ["x^2"])
     }
 
     /// Деньги, код и ссылки — не формулы.
     func testNotMath() {
         for text in ["стоит $5 или $10", "100$ и 200$", "от $10–20 до $30", "`$x$`", #"\$x\$"#, "$ x $", "$HOME и $PATH",
-                     "[цена](https://a.b/$x$)", "незакрытая $x"] {
+                     "[цена](https://a.b/$x$)", "незакрытая $x", "US$ 5 и HK$ 7", #"сноски \[1\] и \[2, 3\]"#, #"- \[x\] дело"#,
+                     #"слова \(в скобках\) и \[ссылка\]"#] {
             XCTAssertEqual(MathText.spans(in: text).map(\.tex), [], text)
         }
     }

@@ -45,15 +45,14 @@ struct StudioRecipePanel: View {
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.interactively)
-        // Кнопка стоит над клавиатурой, а не под ней.
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        // Кнопка стоит над клавиатурой, а не под ней; строки под ней размыты, а не срезаны.
+        .softEdgeBar(edge: .bottom, tint: Theme.canvas) {
             Button(editor.action) { save() }
                 .buttonStyle(PrimaryButtonStyle())
                 .disabled(busy || !editor.canSave)
                 .accessibilityIdentifier("studio.recipe.save")
                 .padding(.horizontal, RowMetrics.cardInset)
                 .padding(.vertical, 10)
-                .background(Theme.canvas)
         }
         .interactiveDismissDisabled(busy)
         .onAppear { if editor.mode != .update { naming = true } }

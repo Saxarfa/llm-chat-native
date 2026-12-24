@@ -44,7 +44,7 @@ struct PanelGroupEditor: View {
                         ForEach(group.entries) { entry in
                             HStack(spacing: 10) {
                                 Button { toggle(entry) } label: {
-                                    Image(systemName: "minus.circle.fill").foregroundStyle(Theme.danger).frame(width: 30, height: 42)
+                                    LineIcon("minus.circle.fill", size: IconSize.row).foregroundStyle(Theme.danger).frame(width: 30, height: 42)
                                 }
                                 ModelPortrait(modelID: entry.modelID, size: 26)
                                 let item = catalog.byID[entry.modelID]
@@ -65,10 +65,10 @@ struct PanelGroupEditor: View {
                 }
                 Section("Добавить модели") {
                     HStack {
-                        Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                        LineIcon("magnifyingglass", size: IconSize.action).foregroundStyle(Theme.muted)
                         TextField("Поиск моделей", text: $query).autocorrectionDisabled().textInputAutocapitalization(.never)
                         if !query.isEmpty {
-                            Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted) }
+                            Button { query = "" } label: { LineIcon("xmark.circle.fill", size: IconSize.action).foregroundStyle(Theme.muted) }
                         }
                     }
                     ForEach(matches) { item in option(item) }
@@ -103,7 +103,7 @@ struct PanelGroupEditor: View {
                         Text(HostedService.of(item.id)?.title ?? item.group.title).font(.system(size: TextSize.caption)).foregroundStyle(Theme.muted)
                     }
                     Spacer(minLength: 0)
-                    Image(systemName: added ? "checkmark.circle.fill" : "plus.circle")
+                    LineIcon(added ? "checkmark.circle.fill" : "plus.circle", size: IconSize.row)
                         .foregroundStyle(added ? Theme.accent : Theme.muted)
                 }
                 .frame(minHeight: 44).contentShape(Rectangle())
@@ -114,13 +114,13 @@ struct PanelGroupEditor: View {
                         ForEach(levels) { level in
                             let preset = PanelEntry(modelID: item.id, level: level.value)
                             Button { toggle(preset) } label: {
-                                if group.entries.contains(preset) { Label(level.label, systemImage: "checkmark") }
+                                if group.entries.contains(preset) { Label(level.label, icon: "checkmark") }
                                 else { Text(level.label) }
                             }
                         }
                     }
                 } label: {
-                    Image(systemName: "lightbulb").foregroundStyle(Theme.accent).frame(width: 40, height: 44)
+                    LineIcon("lightbulb", size: IconSize.action).foregroundStyle(Theme.accent).frame(width: 40, height: 44)
                 }
             }
         }

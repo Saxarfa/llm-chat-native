@@ -128,7 +128,7 @@ struct ModelOption: Identifiable, Equatable {
             case .phone: return "На телефоне"
             case .studio: return "AI Studio"
             case .hosted: return "API"
-            case .claude: return "Claude"
+            case .claude: return "Claude API"
             }
         }
     }
@@ -140,24 +140,30 @@ struct ModelOption: Identifiable, Equatable {
     let loaded: Bool
 }
 
-/// Облачные сервисы по API: OpenAI-совместимые (`hosted_providers.py`) и Claude (только Rust:
-/// `server-rs/src/hosted.rs` + `claude.rs`, Messages API). На сайте — вкладка «API» и
-/// `hostedProviders`/`hostedName` в `domain.ts`; модель — `<сервис>/<id каталога>`.
+/// Облачные сервисы: подписка ChatGPT и сервисы по ключу API — OpenAI-совместимые (`hosted_providers.py`),
+/// Claude и OpenAI (только Rust: `server-rs/src/hosted.rs`). На сайте — вкладки «Подписки» и «API»,
+/// `hostedProviders`/`hostedName` в `domain.ts`; модель — `<сервис>/<id каталога>`. Порядок — как там.
 /// Ключи и выбор моделей настраиваются на сайте; приложение только показывает включённые модели.
 enum HostedService: String, CaseIterable {
-    case nvidia, openrouter, groq, claude, openai, chatgpt, gemini
+    case chatgpt, openai, claude, gemini, openrouter, nvidia, groq
 
     var title: String {
         switch self {
-        case .nvidia: return "NVIDIA"
-        case .openrouter: return "OpenRouter"
-        case .groq: return "Groq"
-        case .claude: return "Claude"
-        case .openai: return "OpenAI"
         case .chatgpt: return "ChatGPT"
-        case .gemini: return "Google"
+        case .openai: return "OpenAI API"
+        case .claude: return "Claude API"
+        case .gemini: return "Gemini API"
+        case .openrouter: return "OpenRouter API"
+        case .nvidia: return "NVIDIA API"
+        case .groq: return "Groq API"
         }
     }
+
+    /// За ответ платят по ключу, а не подпиской: такую модель отмечает `ApiTag`.
+    var byKey: Bool { self != .chatgpt }
+
+    /// Заголовок раздела (`sourceHeading` сайта): у ключа «API» уже в названии.
+    var heading: String { byKey ? title : "\(title) · подписка" }
 
     static func of(_ id: String) -> HostedService? {
         allCases.first { id.hasPrefix($0.rawValue + "/") }

@@ -61,12 +61,10 @@ struct ActorPreset: Identifiable, Equatable {
     private static func supported(_ values: [String: Any]) -> [String: Any] {
         var result = values.filter { keys.contains($0.key) && !($0.value is NSNull) }
         result["max_tokens"] = -1
-        // Таких уровней у пресета сервер не знает: берётся ближайший.
+        // Других уровней у пресета сервер не знает.
         if !["low", "medium", "high", "xhigh"].contains(result["reasoning_effort"] as? String ?? "") { result["reasoning_effort"] = "xhigh" }
         let strength = result["reasoning_strength"] as? String ?? ""
-        if !["minimal", "low", "medium", "high", "xhigh"].contains(strength) {
-            result["reasoning_strength"] = strength == "max" ? "xhigh" : strength == "none" ? "minimal" : "high"
-        }
+        if !["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains(strength) { result["reasoning_strength"] = "high" }
         return result
     }
 

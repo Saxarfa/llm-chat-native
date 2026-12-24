@@ -10,6 +10,12 @@ import SwiftUI
 final class HitchMeter {
     static let shared = HitchMeter()
     nonisolated static let enabled = ProcessInfo.processInfo.arguments.contains("--measure-hitches")
+    /// `--slow-portion`: кадр с порцией ранних сообщений строится дольше полусекунды, как на перегруженном телефоне.
+    nonisolated private static let slowPortion = ProcessInfo.processInfo.arguments.contains("--slow-portion")
+
+    nonisolated static func stallPortion() {
+        if slowPortion { Thread.sleep(forTimeInterval: 0.7) }
+    }
 
     private(set) var report = ""
     @ObservationIgnored private var link: CADisplayLink?

@@ -59,27 +59,27 @@ struct ChatMenuItems: View {
             Haptics.tap()
             Task { await model.setPinned(chat, !chat.pinned) }
         } label: {
-            Label(chat.pinned ? "Открепить" : "Закрепить", systemImage: chat.pinned ? "pin.slash" : "pin")
+            Label(chat.pinned ? "Открепить" : "Закрепить", icon: chat.pinned ? "pin.slash" : "pin")
         }
         FolderMenu(chat: chat)
         Divider()
         Button {
             Task { await ChatShare.share(chat, model: model) }
         } label: {
-            Label("Поделиться", systemImage: "square.and.arrow.up")
+            Label("Поделиться", icon: "square.and.arrow.up")
         }
         Button(action: onRename) {
-            Label("Переименовать", systemImage: "pencil")
+            Label("Переименовать", icon: "pencil")
         }
         Button {
             Haptics.tap()
             Task { await model.generateTitle(chat) }
         } label: {
-            Label("Придумать название", systemImage: "sparkles")
+            Label("Придумать название", icon: "sparkles")
         }
         Divider()
         Button(role: .destructive, action: onDelete) {
-            Label("Удалить", systemImage: "trash")
+            Label("Удалить", icon: "trash")
         }
     }
 }
@@ -230,8 +230,7 @@ struct ChatRowLabel: View {
 
     var body: some View {
         HStack(alignment: showTime ? .top : .center, spacing: gap) {
-            Image(systemName: chat.pinned ? "pin" : "message")
-                .font(.system(size: Self.iconSize, weight: .regular))
+            LineIcon(chat.pinned ? "pin" : "message", size: Self.iconSize)
                 .foregroundStyle(Theme.ink.opacity(0.88))
                 .frame(width: Self.iconFrame)
                 .padding(.top, showTime ? 2 : 0)

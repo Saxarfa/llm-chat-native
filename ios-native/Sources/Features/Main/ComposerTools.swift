@@ -66,7 +66,7 @@ struct ComposerToolsSheet: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .background(Theme.sheet)
-            .safeAreaInset(edge: .top, spacing: 0) { header }
+            .sheetTopBar { header }
             .safeAreaInset(edge: .bottom, spacing: 0) { confirmBar }
             .animation(.spring(response: 0.35, dampingFraction: 0.85), value: chosen.isEmpty)
             .toolbar(.hidden, for: .navigationBar)
@@ -96,7 +96,6 @@ struct ComposerToolsSheet: View {
                 .frame(minWidth: 44, minHeight: 44)
                 .accessibilityIdentifier("tools.photo")
         }
-        .background(Theme.sheet)
     }
 
     /// Подтверждение снизу окна, пока в ленте отмечены снимки: «Добавить N фото».
@@ -209,8 +208,7 @@ struct ToolRowLabel: View {
                         .lineLimit(1)
                 }
                 if let chevron {
-                    Image(systemName: chevron)
-                        .font(.system(size: chevron == "chevron.right" ? RowMetrics.chevron : IconSize.badge, weight: .semibold))
+                    LineIcon(chevron, size: chevron == "chevron.right" ? RowMetrics.chevron : IconSize.badge, weight: .semibold)
                         .foregroundStyle(Theme.subtle)
                 }
             }
@@ -287,8 +285,7 @@ private struct PhotoStrip: View {
     private func tile(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: IconSize.row, weight: .light))
+                LineIcon(symbol, size: IconSize.row)
                 Text(title)
                     .font(.system(size: TextSize.caption))
             }
@@ -394,7 +391,7 @@ private struct ReasoningRow: View {
                 Task { await model.setPanelLevel(value ? "on" : "off", modelID: modelID) }
             }
         case .levels(let levels):
-            ChoiceRow(title: "Рассуждения", choices: levels,
+            ChoiceRow(title: "Рассуждения", symbol: "lightbulb", choices: levels,
                       selected: model.panelLevel) { value in
                 Task { await model.setPanelLevel(value, modelID: modelID) }
             }
@@ -481,8 +478,7 @@ struct KnowledgePicker: View {
                         save(next)
                     } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: IconSize.large))
+                            LineIcon(chosen ? "checkmark.circle.fill" : "circle", size: IconSize.large)
                                 .foregroundStyle(chosen ? Theme.buttonPrimary : Theme.subtle)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(library.name)

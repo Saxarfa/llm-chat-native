@@ -95,7 +95,7 @@ struct FolderMenu: View {
                     Task { await model.move(chat, to: folder.id) }
                 } label: {
                     if chat.folderID == folder.id {
-                        Label(folder.name, systemImage: "checkmark")
+                        Label(folder.name, icon: "checkmark")
                     } else {
                         Text(folder.name)
                     }
@@ -105,17 +105,17 @@ struct FolderMenu: View {
                 Button {
                     Task { await model.move(chat, to: nil) }
                 } label: {
-                    Label("Без папки", systemImage: "folder.badge.minus")
+                    Label("Без папки", icon: "folder.badge.minus")
                 }
             }
             Divider()
             Button {
                 model.folderEdit = .create(chat)
             } label: {
-                Label("Новая папка", systemImage: "folder.badge.plus")
+                Label("Новая папка", icon: "folder.badge.plus")
             }
         } label: {
-            Label("Переместить в папку", systemImage: "folder")
+            Label("Переместить в папку", icon: "folder")
         }
     }
 }
@@ -216,16 +216,14 @@ struct TrashSheet: View {
             }
             Spacer(minLength: 8)
             Button { Task { await restore(item) } } label: {
-                Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: IconSize.action, weight: .medium))
+                LineIcon("arrow.uturn.backward", size: IconSize.action)
                     .foregroundStyle(Theme.ink)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Восстановить")
             Button { purge = .one(item) } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: IconSize.action, weight: .medium))
+                LineIcon("trash", size: IconSize.action)
                     .foregroundStyle(Theme.danger)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())

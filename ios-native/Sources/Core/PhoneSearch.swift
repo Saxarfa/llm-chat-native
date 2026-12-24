@@ -263,12 +263,12 @@ enum PhoneSearch {
     private static let code = regex(#"```[\s\S]*?(?:```|$)|`[^`]*(?:`|$)"#)
     private static let citation = regex(#"\s?\[(\d+(?:\s*[,;]\s*\d+)*)\](?!\()"#)
 
-    /// Убирает из ответа номера источников, которых нет; код не трогает.
+    /// Убирает из ответа номера источников, которых нет. Код, формулы и группы с нулём (`[0, 1]`) — не источники.
     static func checkCitations(_ text: String, sources: Int) -> String {
         guard let citation, text.contains("[") else { return text }
         let source = text as NSString
         var blocked: [NSRange] = code?.matches(in: text, range: NSRange(location: 0, length: source.length)).map(\.range) ?? []
-        blocked.sort { $0.location < $1.location }
+        blocked += MathText.spans(in: text).map { NSRange($0.range, in: text) }
         var out = ""
         var place = 0
         for match in citation.matches(in: text, range: NSRange(location: 0, length: source.length)) {
@@ -276,7 +276,7 @@ enum PhoneSearch {
             let inner = source.substring(with: match.range(at: 1))
             let numbers = inner.split(whereSeparator: { ",; ".contains($0) }).compactMap { Int($0) }
             let good = numbers.filter { $0 >= 1 && $0 <= sources }
-            guard good.count != numbers.count else { continue }
+            guard good.count != numbers.count, !numbers.contains(0) else { continue }
             out += source.substring(with: NSRange(location: place, length: match.range.location - place))
             if !good.isEmpty {
                 let space = source.substring(with: match.range).hasPrefix("[") ? "" : " "

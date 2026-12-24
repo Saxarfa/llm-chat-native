@@ -32,8 +32,7 @@ struct ContextNotes: View {
                 SectionCaption(text: "Заметки")
                 Spacer()
                 Button { editing = .new } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: IconSize.action, weight: .semibold))
+                    LineIcon("plus", size: IconSize.action, weight: .semibold)
                         .foregroundStyle(Theme.ink)
                         .frame(width: 44, height: 40)
                         .contentShape(Rectangle())
@@ -43,15 +42,15 @@ struct ContextNotes: View {
             }
             ForEach(info.notes) { note in
                 card(note.text, menu: {
-                    Button { editing = .note(note) } label: { Label("Изменить", systemImage: "pencil") }
-                    Button(role: .destructive) { change("delete_note", ["id": note.id]) } label: { Label("Удалить", systemImage: "trash") }
+                    Button { editing = .note(note) } label: { Label("Изменить", icon: "pencil") }
+                    Button(role: .destructive) { change("delete_note", ["id": note.id]) } label: { Label("Удалить", icon: "trash") }
                 })
             }
             if !info.pins.isEmpty {
                 SectionCaption(text: "Закреплённые сообщения")
                 ForEach(info.pins) { pin in
                     card(pin.text, caption: pin.isUser ? "Ваше сообщение" : "Ответ модели", lines: 4, menu: {
-                        Button { change("unpin", ["id": pin.id]) } label: { Label("Снять закрепление", systemImage: "pin.slash") }
+                        Button { change("unpin", ["id": pin.id]) } label: { Label("Снять закрепление", icon: "pin.slash") }
                     })
                 }
             }
@@ -106,8 +105,7 @@ struct ContextNotes: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 6)
             Menu { menu() } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: IconSize.action, weight: .medium))
+                LineIcon("ellipsis", size: IconSize.action)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 40, height: 36)
                     .contentShape(Rectangle())

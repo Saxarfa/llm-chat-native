@@ -229,11 +229,14 @@ struct AgentStatus: Equatable {
         return style != "classic" || (!started && styleChosen == nil)
     }
 
+    /// Модель идёт по ключу API, а не по подписке и не на ПК.
+    var byKey: Bool { providers[model] == "claude" }
+
     /// Модели по источникам, как в меню сайта. Показ и порядок моделей Claude Code — из «Порядка и видимости» (`order`).
     func groups(_ order: ([String]) -> [String] = { $0 }) -> [(title: String, models: [String])] {
         let all = models.isEmpty ? [model] : models
         guard !providers.isEmpty else { return [("", all)] }
-        return [("local", "Локальные"), ("chatgpt", "ChatGPT"), ("claude_code", "Claude Code"), ("claude", "Claude API")].compactMap { id, title in
+        return [("chatgpt", "ChatGPT · подписка"), ("claude_code", "Claude Code · подписка"), ("claude", "Claude API"), ("local", "Локальные")].compactMap { id, title in
             var list = all.filter { (providers[$0] ?? "claude") == id }
             if id == "claude_code" {
                 let shown = order(list)

@@ -38,7 +38,7 @@ struct ModelPanelEditor: View {
                             ForEach(PanelPreferences.Template.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         }
                     } label: {
-                        Label(draft.template.rawValue, systemImage: "rectangle.3.group").lineLimit(1)
+                        Label(draft.template.rawValue, line: "rectangle.3.group", size: IconSize.action).lineLimit(1)
                     }
                     .accessibilityIdentifier("panel.template")
                     Spacer(minLength: 0)
@@ -86,7 +86,7 @@ struct ModelPanelEditor: View {
     private var addBlock: some View {
         let blocks = draft.layout.blocks
         return Menu {
-            Button("Своя группа", systemImage: "folder.badge.plus") { group = PanelBlock(.custom) }
+            Button("Своя группа", icon: "folder.badge.plus") { group = PanelBlock(.custom) }
             Divider()
             ForEach(PanelBlock.Kind.allCases, id: \.self) { kind in
                 if kind != .custom && !blocks.contains(where: { $0.kind == kind }) {
@@ -94,7 +94,7 @@ struct ModelPanelEditor: View {
                 }
             }
         } label: {
-            Label("Блок", systemImage: "plus").foregroundStyle(Theme.accent).frame(minHeight: 44)
+            Label("Блок", line: "plus", size: IconSize.inline).foregroundStyle(Theme.accent).frame(minHeight: 44)
         }
         .accessibilityIdentifier("panel.add")
     }
@@ -147,15 +147,15 @@ struct ModelPanelEditor: View {
                 changed.visible.toggle()
                 save(changed)
             } label: {
-                Image(systemName: block.visible ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: IconSize.large)).foregroundStyle(block.visible ? Theme.accent : Theme.subtle)
+                LineIcon(block.visible ? "checkmark.circle.fill" : "circle", size: IconSize.large)
+                    .foregroundStyle(block.visible ? Theme.accent : Theme.subtle)
                     .frame(width: 30, height: 44).contentShape(Rectangle())
             }
             if block.kind == .custom {
                 Button { group = block } label: {
                     HStack(spacing: 6) {
                         Text(block.title)
-                        Image(systemName: "pencil").font(.system(size: IconSize.inline))
+                        LineIcon("pencil", size: IconSize.inline)
                     }
                 }
             } else {
@@ -173,14 +173,14 @@ struct ModelPanelEditor: View {
                     }
                     Divider()
                     Button(block.collapsed ? "Открывать развёрнутым" : "Открывать свёрнутым",
-                           systemImage: block.collapsed ? "chevron.down" : "chevron.right") {
+                           icon: block.collapsed ? "chevron.down" : "chevron.right") {
                         var changed = block
                         changed.collapsed.toggle()
                         save(changed)
                     }
                     if block.kind == .custom {
-                        Button("Изменить группу", systemImage: "pencil") { group = block }
-                        Button("Удалить группу", systemImage: "trash", role: .destructive) {
+                        Button("Изменить группу", icon: "pencil") { group = block }
+                        Button("Удалить группу", icon: "trash", role: .destructive) {
                             removing = block
                             confirmDelete = true
                         }
@@ -188,7 +188,7 @@ struct ModelPanelEditor: View {
                 } label: {
                     HStack(spacing: 4) {
                         Text(block.style.rawValue)
-                        Image(systemName: "chevron.up.chevron.down").font(.system(size: IconSize.badge))
+                        LineIcon("chevron.up.chevron.down", size: IconSize.badge)
                     }
                     .font(.system(size: TextSize.caption)).foregroundStyle(Theme.muted).frame(minHeight: 44)
                 }
@@ -230,13 +230,14 @@ private struct PanelToolsEditor: View {
                     ForEach(layout.tools, id: \.self) { tool in
                         HStack(spacing: 12) {
                             if tool == .model {
-                                Image(systemName: "lock").frame(width: 28).foregroundStyle(Theme.subtle)
+                                LineIcon("lock", size: IconSize.row).frame(width: 28).foregroundStyle(Theme.subtle)
                             } else {
                                 Button { layout.tools.removeAll { $0 == tool } } label: {
-                                    Image(systemName: "minus.circle.fill").foregroundStyle(Theme.danger).frame(width: 28, height: 42)
+                                    LineIcon("minus.circle.fill", size: IconSize.row).foregroundStyle(Theme.danger)
+                                        .frame(width: 28).hitPadding(.vertical, 12)
                                 }
                             }
-                            Label(tool.title, systemImage: tool.symbol)
+                            Label(tool.title, line: tool.symbol, size: IconSize.row)
                                 .accessibilityIdentifier("panel.tool.\(tool.rawValue)")
                         }
                     }
@@ -247,8 +248,9 @@ private struct PanelToolsEditor: View {
                     ForEach(PanelTool.allCases.filter { !layout.tools.contains($0) }, id: \.self) { tool in
                         Button { layout.tools.append(tool) } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: "plus.circle.fill").foregroundStyle(Theme.ready).frame(width: 28, height: 42)
-                                Label(tool.title, systemImage: tool.symbol)
+                                LineIcon("plus.circle.fill", size: IconSize.row).foregroundStyle(Theme.ready)
+                                    .frame(width: 28).hitPadding(.vertical, 12)
+                                Label(tool.title, line: tool.symbol, size: IconSize.row)
                             }
                         }
                     }
@@ -260,7 +262,7 @@ private struct PanelToolsEditor: View {
     }
 
     private func glyph(_ symbol: String, send: Bool = false) -> some View {
-        Image(systemName: symbol).font(.system(size: IconSize.action)).foregroundStyle(send ? .white : Theme.ink)
+        LineIcon(symbol, size: IconSize.action).foregroundStyle(send ? .white : Theme.ink)
             .frame(width: 34, height: 34).background(send ? Theme.send : Theme.capsuleControl, in: Circle())
     }
 }

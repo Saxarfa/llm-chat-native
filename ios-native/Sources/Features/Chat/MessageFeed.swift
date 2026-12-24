@@ -190,20 +190,13 @@ struct MessageFeed: View {
                     return
                 }
                 let count = min(skip, 40)
-                load.anchor = items[skip].id
-                load.started = .now
+                let anchor = items[skip].id
+                load.anchor = anchor
                 #if DEBUG
                 HitchMeter.shared.mark("start:\(count)")
                 #endif
                 hidden = skip - count
-                // Порция встаёт со следующим кадром (`EarlierLoad.landed` снимает якорь). Ждём по числу проверок, а не
-                // по часам: сам кадр с порцией может строиться дольше полусекунды.
-                var checks = 0
-                while load.anchor != nil, checks < 60 {
-                    try? await Task.sleep(for: .milliseconds(8))
-                    checks += 1
-                }
-                load.anchor = nil
+                await load.settle(anchor)
             }
         }
     }
@@ -220,12 +213,8 @@ struct MessageFeed: View {
     /// анимацией, и сдвиг посреди неё затёрся бы — тогда порция ждёт, пока лента встанет. `settled` — повторная
     /// проверка после паузы.
     private func loadEarlier(settled: Bool = false) {
-        guard let view = scroll.view, !earlier.toStart else { return }
-        if earlier.anchor != nil {
-            // Сдвиг прежней порции не пришёл — дольше полсекунды его не ждём.
-            guard Date.now.timeIntervalSince(earlier.started) > 0.5 else { return }
-            earlier.anchor = nil
-        }
+        // Прежняя порция ещё встаёт: новая поверх неё сбила бы сдвиг (`EarlierLoad.settle`).
+        guard let view = scroll.view, !earlier.toStart, earlier.anchor == nil else { return }
         let items = current.items
         let skip = Self.skip(hidden, items: items)
         guard skip > 0, skip < items.count else { return }
@@ -252,12 +241,13 @@ struct MessageFeed: View {
             return
         }
         let count = FeedBudget.count(items, before: skip, budget: FeedBudget.portion, least: 2, most: 20)
-        earlier.anchor = items[skip].id
-        earlier.started = .now
+        let load = earlier, anchor = items[skip].id
+        load.anchor = anchor
         #if DEBUG
         HitchMeter.shared.mark("earlier:\(count)")
         #endif
         hidden = skip - count
+        Task { @MainActor in await load.settle(anchor) }
     }
 
     /// Конец переписки на экране — кнопка «вниз» не нужна. Низ считается видимый — над полем ввода и
@@ -617,7 +607,6 @@ enum FeedBudget {
 private final class EarlierLoad {
     /// Первое сообщение ленты до порции. Пока порции нет, оно стоит у верха столбца (0); новое место — высота порции.
     var anchor: String?
-    var started = Date.distantPast
     /// Раньше этого времени не достраиваем: доигрывает вход в сессию.
     var notBefore = Date.distantPast
     /// Проверка «лента у верха стоит» уже запланирована; `offset` — где лента была в момент планирования.
@@ -640,6 +629,18 @@ private final class EarlierLoad {
         scroll.view?.contentOffset.y += top
         FeedMotion.ownShift += top
     }
+
+    /// Порция встаёт со следующим кадром — тогда `landed` снимает якорь. Если не встала, якорь снимается здесь. Счёт —
+    /// проверками, а не часами: кадр с порцией может строиться дольше полусекунды, и раньше лента в том же кадре
+    /// брала следующую порцию, а сдвиг этой терялся — лента прыгала на её высоту (UI-тест 0.22.1).
+    func settle(_ id: String) async {
+        var checks = 0
+        while anchor == id, checks < 60 {
+            try? await Task.sleep(for: .milliseconds(8))
+            checks += 1
+        }
+        if anchor == id { anchor = nil }
+    }
 }
 
 /// Якорь подгрузки: сообщает новое место бывшего первого сообщения в столбце ленты. `load` — только у якоря.
@@ -650,7 +651,10 @@ private struct PrependMark: ViewModifier {
     let space: String
 
     func body(content: Content) -> some View {
-        content.background {
+        #if DEBUG
+        if load != nil { HitchMeter.stallPortion() }
+        #endif
+        return content.background {
             if let load {
                 Color.clear
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(space)).minY } action: { top in
@@ -780,8 +784,7 @@ struct FeedDownButton: UIViewRepresentable {
             config.background.strokeWidth = 1
         }
         config.cornerStyle = .capsule
-        config.image = UIImage(systemName: "arrow.down",
-                               withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .regular))
+        config.image = LineIcon.image("arrow.down", size: IconSize.row)
         config.baseForegroundColor = UIColor(Theme.ink)
         config.contentInsets = .zero
         let coordinator = context.coordinator
@@ -1135,7 +1138,7 @@ private struct UserMessageView: View {
                             guard !DrawerSwipe.blocksTaps else { return }
                             open(file)
                         } label: {
-                            Label(file.name, systemImage: file.symbol)
+                            Label(file.name, line: file.symbol, size: IconSize.inline)
                                 .font(.system(size: TextSize.caption))
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
@@ -1189,32 +1192,32 @@ private struct UserMessageView: View {
             Button {
                 UIPasteboard.general.string = message.text
             } label: {
-                Label("Скопировать", systemImage: "doc.on.doc")
+                Label("Скопировать", icon: "doc.on.doc")
             }
         }
         if canEdit {
             Button {
                 model.editing = message
             } label: {
-                Label("Изменить", systemImage: "pencil")
+                Label("Изменить", icon: "pencil")
             }
             Button {
                 Task { await model.forkBranch(at: message) }
             } label: {
-                Label("Новая ветка отсюда", systemImage: "arrow.triangle.branch")
+                Label("Новая ветка отсюда", icon: "arrow.triangle.branch")
             }
             if model.canPin {
                 let pinned = model.isPinned(message)
                 Button {
                     Task { await model.togglePin(message) }
                 } label: {
-                    Label(pinned ? "Снять закрепление" : "Закрепить в контексте", systemImage: pinned ? "pin.slash" : "pin")
+                    Label(pinned ? "Снять закрепление" : "Закрепить в контексте", icon: pinned ? "pin.slash" : "pin")
                 }
             }
             Button(role: .destructive) {
                 model.pendingDelete = message
             } label: {
-                Label("Удалить сообщение", systemImage: "trash")
+                Label("Удалить сообщение", icon: "trash")
             }
         }
     }
@@ -1267,7 +1270,7 @@ private struct AssistantMessageView: View {
                     }
                     .textSelection(.enabled)
                 if canRegenerate {
-                    AnswerPill(title: "Повторить", symbol: "arrow.clockwise", identifier: "answer.retry") {
+                    AnswerPill(title: "Повторить", symbol: "arrow.counterclockwise", identifier: "answer.retry") {
                         await model.regenerate(message)
                     }
                 }
@@ -1298,7 +1301,7 @@ private struct AssistantMessageView: View {
                             Haptics.tap()
                             ChatShare.present(message.copyText)
                         } label: {
-                            AnswerIcon(glyph: .share)
+                            AnswerIcon(symbol: "square.and.arrow.up")
                         }
                         .buttonStyle(PressScaleStyle())
                         .accessibilityLabel("Поделиться")
@@ -1309,7 +1312,7 @@ private struct AssistantMessageView: View {
                             guard !DrawerSwipe.blocksTaps else { return }
                             Task { await model.regenerate(message) }
                         } label: {
-                            AnswerIcon(glyph: .regenerate)
+                            AnswerIcon(symbol: "arrow.counterclockwise")
                         }
                         .buttonStyle(PressScaleStyle())
                         .disabled(model.branchBusy)
@@ -1361,13 +1364,14 @@ enum FeedMetrics {
     static let actionsOverlap: CGFloat = 14
 }
 
-/// Значок в ряду под ответом: свой глиф (`AnswerGlyph`) вторичным цветом, шаг 32 pt, зона нажатия 32 × 44.
+/// Значок в ряду под ответом: общая сетка 18 pt, вторичный цвет, шаг 32 pt, зона нажатия 32 × 44.
 private struct AnswerIcon: View {
-    let glyph: AnswerGlyph
+    let symbol: String
     var active = false
 
     var body: some View {
-        AnswerGlyphView(glyph: glyph, color: active ? Theme.accent : Theme.muted)
+        LineIcon(symbol, box: IconSize.row)
+            .foregroundStyle(active ? Theme.accent : Theme.muted)
             .frame(width: 32, height: 44)
             .contentShape(Rectangle())
     }
@@ -1384,7 +1388,7 @@ private struct AnswerPill: View {
 
     var body: some View {
         Button(action: run) {
-            Label(title, systemImage: symbol)
+            Label(title, line: symbol, size: IconSize.inline)
                 .font(.system(size: TextSize.note, weight: .medium))
                 .foregroundStyle(Theme.ink)
                 .padding(.horizontal, 14)
@@ -1418,7 +1422,7 @@ private struct ReadAloudButton: View {
             Haptics.tap()
             reader.toggle(id: id, text: text)
         } label: {
-            AnswerIcon(glyph: speaking ? .stop : .play, active: speaking)
+            AnswerIcon(symbol: speaking ? "stop.fill" : "play", active: speaking)
         }
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel(speaking ? "Остановить чтение" : "Прочитать вслух")
@@ -1507,8 +1511,7 @@ private struct VariantStepper: View {
             guard !DrawerSwipe.blocksTaps else { return }
             Task { await model.selectVariant(message, index: index) }
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: IconSize.badge, weight: .semibold))
+            LineIcon(symbol, size: IconSize.badge, weight: .semibold)
                 .foregroundStyle(possible && enabled ? Theme.muted : Theme.subtle.opacity(0.5))
                 .frame(width: 32, height: 44)
                 .contentShape(Rectangle())
@@ -1532,28 +1535,28 @@ private struct AnswerMoreMenu: View {
                 Text("Ответила: " + model.settings.modelName(message.model))
             }
             Button { showStats = true } label: {
-                Label("Статистика", systemImage: "chart.bar")
+                Label("Статистика", icon: "chart.bar")
             }
             Button {
                 Task { await model.forkBranch(at: message) }
             } label: {
-                Label("Новая ветка отсюда", systemImage: "arrow.triangle.branch")
+                Label("Новая ветка отсюда", icon: "arrow.triangle.branch")
             }
             if model.canPin {
                 let pinned = model.isPinned(message)
                 Button {
                     Task { await model.togglePin(message) }
                 } label: {
-                    Label(pinned ? "Снять закрепление" : "Закрепить в контексте", systemImage: pinned ? "pin.slash" : "pin")
+                    Label(pinned ? "Снять закрепление" : "Закрепить в контексте", icon: pinned ? "pin.slash" : "pin")
                 }
             }
             Button(role: .destructive) {
                 model.pendingDelete = message
             } label: {
-                Label("Удалить ответ", systemImage: "trash")
+                Label("Удалить ответ", icon: "trash")
             }
         } label: {
-            AnswerIcon(glyph: .more)
+            AnswerIcon(symbol: "ellipsis")
         }
         // Меню открывается системой на отрыве пальца, без действия, где проверить свайп, — поэтому
         // пока шторку ведут или она доезжает, «⋯» выключено.
@@ -1641,8 +1644,7 @@ private struct ReasoningView: View {
                     }
                     if !text.isEmpty {
                         // Шеврон встаёт сразу, не поворачивается (значки не анимируются, как на сайте).
-                        Image(systemName: open ? "chevron.down" : "chevron.right")
-                            .font(.system(size: IconSize.badge, weight: .semibold))
+                        LineIcon(open ? "chevron.down" : "chevron.right", size: IconSize.badge, weight: .semibold)
                             .foregroundStyle(Theme.subtle)
                             .frame(width: 12)
                             .transaction { $0.animation = nil }

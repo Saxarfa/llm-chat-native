@@ -73,8 +73,7 @@ struct KnowledgeSheet: View {
                                     path.append(library.id)
                                 } label: {
                                     HStack(spacing: 12) {
-                                        Image(systemName: "books.vertical")
-                                            .font(.system(size: IconSize.action))
+                                        LineIcon("books.vertical", size: IconSize.action)
                                             .foregroundStyle(Theme.muted)
                                             .frame(width: 22)
                                         VStack(alignment: .leading, spacing: 3) {
@@ -87,8 +86,7 @@ struct KnowledgeSheet: View {
                                                 .foregroundStyle(Theme.subtle)
                                         }
                                         Spacer(minLength: 8)
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: IconSize.inline, weight: .semibold))
+                                        LineIcon("chevron.right", size: IconSize.inline, weight: .semibold)
                                             .foregroundStyle(Theme.subtle)
                                     }
                                     .padding(.horizontal, RowMetrics.plainLeading)
@@ -181,16 +179,15 @@ private struct LibraryView: View {
                         newName = library.name
                         renaming = true
                     } label: {
-                        Label("Переименовать", systemImage: "pencil")
+                        Label("Переименовать", icon: "pencil")
                     }
                     Button(role: .destructive) {
                         confirmDelete = true
                     } label: {
-                        Label("Удалить базу", systemImage: "trash")
+                        Label("Удалить базу", icon: "trash")
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: Theme.headerGlyph, weight: .medium))
+                    LineIcon("ellipsis", size: Theme.headerGlyph)
                         .foregroundStyle(Theme.ink.opacity(0.92))
                         .frame(width: Theme.headerButton, height: Theme.headerButton)
                         .glassChrome(Circle())
@@ -294,8 +291,7 @@ private struct LibraryView: View {
         HStack(spacing: 4) {
             Button { reading = document } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: document.status == "error" ? "exclamationmark.triangle" : "doc.text")
-                        .font(.system(size: IconSize.action))
+                    LineIcon(document.status == "error" ? "exclamationmark.triangle" : "doc.text", size: IconSize.action)
                         .foregroundStyle(document.status == "error" ? Theme.danger : Theme.muted)
                         .frame(width: 22)
                         .padding(.trailing, 8)
@@ -329,17 +325,16 @@ private struct LibraryView: View {
                     Button {
                         Task { await perform { try await model.retryDocument(document) } }
                     } label: {
-                        Label("Обработать заново", systemImage: "arrow.clockwise")
+                        Label("Обработать заново", icon: "arrow.clockwise")
                     }
                 }
                 Button(role: .destructive) {
                     deleting = document
                 } label: {
-                    Label("Удалить", systemImage: "trash")
+                    Label("Удалить", icon: "trash")
                 }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: IconSize.inline, weight: .medium))
+                LineIcon("ellipsis", size: IconSize.inline)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 44, height: 48)
                     .contentShape(Rectangle())
@@ -560,7 +555,7 @@ struct WideButton: View {
             Haptics.tap()
             action()
         } label: {
-            Label(title, systemImage: symbol)
+            Label(title, line: symbol, size: IconSize.action)
                 .font(.system(size: TextSize.note, weight: .medium))
                 .foregroundStyle(Theme.ink)
                 .frame(maxWidth: .infinity, minHeight: 48)

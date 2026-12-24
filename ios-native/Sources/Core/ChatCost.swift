@@ -187,10 +187,10 @@ struct ChatCost: Equatable {
         return many
     }
 
-    /// Имя модели в окне: облачная — с названием сервиса, если его нет в имени (`pricedModelName` сайта).
+    /// Имя модели в окне: облачная — с названием сервиса, Claude узнаётся по имени (`pricedModelName` сайта).
     static func modelTitle(_ id: String, profiles: [String: Any]) -> String {
         let name = ChatConfig.modelName(id, profiles: profiles)
-        guard let service = HostedService.of(id), !name.hasPrefix(service.title) else { return name }
+        guard let service = HostedService.of(id), service != .claude, !name.hasPrefix(service.title) else { return name }
         return "\(name) · \(service.title)"
     }
 }

@@ -32,20 +32,20 @@ struct AnswerMenu: ViewModifier {
     @ViewBuilder
     private var items: some View {
         Button(action: copy) {
-            Label("Скопировать", systemImage: "doc.on.doc")
+            Label("Скопировать", icon: "doc.on.doc")
         }
         Button {
             selecting = true
         } label: {
-            Label("Выделить текст", systemImage: "selection.pin.in.out")
+            Label("Выделить текст", icon: "selection.pin.in.out")
         }
         Button(action: share) {
-            Label("Поделиться", systemImage: "square.and.arrow.up")
+            Label("Поделиться", icon: "square.and.arrow.up")
         }
         if canRegenerate {
             Divider()
             Button(action: regenerate) {
-                Label("Ответить заново", systemImage: "arrow.clockwise")
+                Label("Ответить заново", icon: "arrow.counterclockwise")
             }
             .disabled(model.branchBusy)
         }
@@ -162,7 +162,7 @@ private struct SelectableText: UIViewRepresentable {
             let text = (textView.text as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, text.utf16.count <= SelectedText.limit else { return nil }
             let own = SelectionAction.allCases.map { action in
-                UIAction(title: action.title, image: UIImage(systemName: action.symbol)) { [weak self] _ in self?.onAction(action, text) }
+                UIAction(title: action.title, image: LineIcon.menuImage(action.symbol)) { [weak self] _ in self?.onAction(action, text) }
             }
             return UIMenu(children: own + suggestedActions)
         }

@@ -99,6 +99,9 @@ final class PhoneSearchTests: XCTestCase {
         XCTAssertEqual(PhoneSearch.checkCitations("Так [1, 9] вот", sources: 1), "Так [1] вот")
         XCTAssertEqual(PhoneSearch.checkCitations("код `a[9]` и ссылка [5](http://a)", sources: 0), "код `a[9]` и ссылка [5](http://a)")
         XCTAssertEqual(PhoneSearch.checkCitations("без номеров", sources: 0), "без номеров")
+        for text in ["на отрезке [0, 1]", "a[0] и b[0]", #"$x \in [1, 9]$ и \([7]\)"#] {
+            XCTAssertEqual(PhoneSearch.checkCitations(text, sources: 1), text)
+        }
     }
 
     // MARK: - Адреса

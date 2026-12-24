@@ -156,7 +156,11 @@ struct ChatMessage {
     static func outcome(_ metrics: [String: Any]) -> String {
         guard ChatConfig.text(metrics["error"]) == nil else { return "" }
         if (metrics["stopped"] as? Bool) == true { return "Ответ остановлен" }
-        return (metrics["finishReason"] as? String) == "length" ? "Достигнут лимит ответа" : ""
+        switch metrics["finishReason"] as? String {
+        case "length": return "Достигнут лимит ответа"
+        case "content_filter": return "Ответ оборван фильтром сервиса"
+        default: return ""
+        }
     }
 
     static func attachmentKey(message: String, index: Int) -> String {

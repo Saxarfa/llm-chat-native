@@ -27,8 +27,7 @@ struct AttachmentThumb: View {
                         .resizable()
                         .scaledToFill()
                 } else {
-                    Image(systemName: "photo")
-                        .font(.system(size: IconSize.large))
+                    LineIcon("photo", size: IconSize.large)
                         .foregroundStyle(Theme.subtle)
                 }
             }
@@ -144,7 +143,7 @@ struct ArtView: View {
     var body: some View {
         if art.isSVG {
             if let svg {
-                ShareLink(item: svg) { Label("Сохранить SVG", systemImage: "square.and.arrow.up") }
+                ShareLink(item: svg) { Label("Сохранить SVG", line: "square.and.arrow.up", size: IconSize.action) }
             } else {
                 Button(failed ? "Повторить загрузку SVG" : "Скачать SVG") {
                     Task {
@@ -226,8 +225,7 @@ struct ArtView: View {
 
     private func placeholder(_ text: String, symbol: String) -> some View {
         VStack(spacing: 10) {
-            Image(systemName: symbol)
-                .font(.system(size: IconSize.row, weight: .medium))
+            LineIcon(symbol, size: IconSize.row)
             Text(text)
                 .font(.system(size: TextSize.caption))
                 .multilineTextAlignment(.center)
@@ -237,7 +235,7 @@ struct ArtView: View {
     }
 
     private func note(_ text: String, symbol: String) -> some View {
-        Label(text, systemImage: symbol)
+        Label(text, line: symbol, size: IconSize.inline)
             .font(.system(size: TextSize.caption))
             .foregroundStyle(Theme.subtle)
     }
@@ -269,8 +267,7 @@ private struct VideoArtView: View {
                             if loading {
                                 ProgressView().tint(.white)
                             } else {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: IconSize.large, weight: .semibold))
+                                LineIcon("play.fill", size: IconSize.large, weight: .semibold)
                                     .foregroundStyle(.white)
                                     .frame(width: 56, height: 56)
                                     .background(Color.black.opacity(0.55), in: Circle())
@@ -302,7 +299,7 @@ private struct VideoArtView: View {
             GenerationTile(ratio: art.ratio, progress: art.progress, status: art.statusText)
                 .frame(maxWidth: 340)
         } else {
-            Label(art.statusText, systemImage: "film")
+            Label(art.statusText, line: "film", size: IconSize.inline)
                 .font(.system(size: TextSize.caption))
                 .foregroundStyle(Theme.subtle)
         }
@@ -358,8 +355,7 @@ struct VideoViewer: View {
                 CircleIconButton(symbol: "xmark", label: "Закрыть") { dismiss() }
                 Spacer()
                 ShareLink(item: url) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: IconSize.action, weight: .medium))
+                    LineIcon("square.and.arrow.up", size: IconSize.action)
                         .foregroundStyle(Theme.ink)
                         .frame(width: 40, height: 40)
                         .background(Theme.fill, in: Circle())
@@ -476,8 +472,7 @@ struct DraftAttachmentStrip: View {
                     .frame(width: 64, height: 64)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Image(systemName: FeedAttachment(id: "", name: item.name, kind: item.kind).symbol)
-                        .font(.system(size: IconSize.action))
+                    LineIcon(FeedAttachment(id: "", name: item.name, kind: item.kind).symbol, size: IconSize.action)
                         .foregroundStyle(Theme.muted)
                     Text(item.name)
                         .font(.system(size: TextSize.caption))
@@ -500,8 +495,7 @@ struct DraftAttachmentStrip: View {
                 Haptics.tap()
                 model.removeAttachment(item)
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: IconSize.badge, weight: .bold))
+                LineIcon("xmark", size: IconSize.badge, weight: .bold)
                     .foregroundStyle(Theme.ink)
                     .frame(width: 22, height: 22)
                     .background(Color.black.opacity(0.72), in: Circle())

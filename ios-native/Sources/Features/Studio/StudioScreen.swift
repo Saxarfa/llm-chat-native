@@ -254,25 +254,25 @@ private struct StudioStage: View {
             Button {
                 Task { await studio.saveToPhotos(job) }
             } label: {
-                Label("Сохранить в «Фото»", systemImage: "square.and.arrow.down")
+                Label("Сохранить в «Фото»", icon: "square.and.arrow.down")
             }
             Button {
                 Task { await studio.share(job) }
             } label: {
-                Label("Поделиться", systemImage: "square.and.arrow.up")
+                Label("Поделиться", icon: "square.and.arrow.up")
             }
             Button {
                 UIPasteboard.general.string = job.prompt
                 Haptics.success()
                 studio.show("Промпт скопирован")
             } label: {
-                Label("Скопировать промпт", systemImage: "doc.on.doc")
+                Label("Скопировать промпт", icon: "doc.on.doc")
             }
             if !job.isCloud, job.seed != nil {
                 Button {
                     studio.reuse(job, keepSeed: true)
                 } label: {
-                    Label("Взять настройки и seed", systemImage: "lock")
+                    Label("Взять настройки и seed", icon: "lock")
                 }
                 .disabled(!studio.canReuse)
             }
@@ -280,32 +280,31 @@ private struct StudioStage: View {
             Button {
                 Task { await studio.toggleFavorite(job) }
             } label: {
-                Label(favorite ? "Убрать из избранного" : "В избранное", systemImage: favorite ? "star.slash" : "star")
+                Label(favorite ? "Убрать из избранного" : "В избранное", icon: favorite ? "star.slash" : "star")
             }
             if studio.klein {
                 Button {
                     studio.addReference(job)
                 } label: {
-                    Label("В референс", systemImage: "photo.badge.plus")
+                    Label("В референс", icon: "photo.badge.plus")
                 }
                 .disabled(!studio.canReuse)
             }
             Button(action: onDetails) {
-                Label("Об этом арте", systemImage: "info.circle")
+                Label("Об этом арте", icon: "info.circle")
             }
             Divider()
             Button(role: .destructive) {
                 Task { await studio.delete(job) }
             } label: {
-                Label("Удалить", systemImage: "trash")
+                Label("Удалить", icon: "trash")
             }
         }
     }
 
     private var empty: some View {
         VStack(spacing: 10) {
-            Image(systemName: "photo.badge.plus")
-                .font(.system(size: IconSize.hero, weight: .light))
+            LineIcon("photo.badge.plus", size: IconSize.hero)
                 .foregroundStyle(Theme.muted)
                 .frame(height: 40)
         }
@@ -465,8 +464,7 @@ private struct QueueTile: View {
         shape.fill(Theme.surface)
             .overlay {
                 if job.status == "queued" {
-                    Image(systemName: "clock")
-                        .font(.system(size: IconSize.action))
+                    LineIcon("clock", size: IconSize.action)
                         .foregroundStyle(Theme.muted)
                         .accessibilityHidden(true)
                 }
@@ -477,8 +475,7 @@ private struct QueueTile: View {
                 Button {
                     Task { await model.studio.stop(job) }
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: IconSize.badge, weight: .bold))
+                    LineIcon("xmark", size: IconSize.badge, weight: .bold)
                         .foregroundStyle(Theme.ink)
                         .frame(width: 20, height: 20)
                         .background(Theme.fillActive, in: Circle())
@@ -579,8 +576,7 @@ struct SmallIconButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: IconSize.action, weight: .medium))
+            LineIcon(symbol, size: IconSize.action)
                 .foregroundStyle(Theme.ink)
                 .frame(width: 36, height: 36)
                 .background(Theme.fill, in: Circle())
@@ -658,8 +654,7 @@ private struct StudioComposer: View {
                 Button {
                     onPanel(.settings)
                 } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: IconSize.action, weight: .medium))
+                    LineIcon("slider.horizontal.3", size: IconSize.action)
                         .foregroundStyle(Theme.ink)
                         .frame(width: 40, height: 36)
                         .background(Theme.fill, in: Capsule())
@@ -723,8 +718,7 @@ private struct StudioComposer: View {
         if !recent.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: IconSize.inline, weight: .medium))
+                    LineIcon("clock.arrow.circlepath", size: IconSize.inline)
                         .foregroundStyle(Theme.subtle)
                     ForEach(recent, id: \.self) { text in
                         Button {
@@ -811,8 +805,7 @@ private struct StudioComposer: View {
                         Haptics.tap()
                         studio.edit { $0.prompt = "" }
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: IconSize.row))
+                        LineIcon("xmark.circle.fill", size: IconSize.row)
                             .foregroundStyle(Theme.subtle)
                             .frame(width: 44, height: 44)
                             .contentShape(Rectangle())
@@ -834,10 +827,8 @@ private struct StudioComposer: View {
         Button {
             studio.toggleSeedLock()
         } label: {
-            Image(systemName: studio.seedLocked ? "lock.fill" : "lock.open")
-                .font(.system(size: IconSize.row, weight: .semibold))
+            IconSwap(studio.seedLocked ? "lock.fill" : "lock.open", size: IconSize.row)
                 .foregroundStyle(studio.seedLocked ? Theme.buttonPrimaryText : Theme.ink)
-                .contentTransition(.symbolEffect(.replace))
                 .frame(width: 52, height: 52)
                 .background(studio.seedLocked ? Theme.buttonPrimary : Theme.fill,
                             in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
@@ -853,8 +844,7 @@ private struct StudioComposer: View {
         Button {
             Task { await studio.toggleLoop() }
         } label: {
-            Image(systemName: "repeat")
-                .font(.system(size: IconSize.row, weight: .semibold))
+            LineIcon("repeat", size: IconSize.row)
                 .foregroundStyle(studio.loop ? Theme.buttonPrimaryText : Theme.ink)
                 .frame(width: 52, height: 52)
                 .background(studio.loop ? Theme.buttonPrimary : Theme.fill,
@@ -881,7 +871,7 @@ private struct StudioComposer: View {
                 if studio.busy {
                     ProgressView().tint(Theme.buttonPrimaryText)
                 } else {
-                    Image(systemName: studio.loop ? "stop.fill" : "sparkles")
+                    LineIcon(studio.loop ? "stop.fill" : "sparkles", size: IconSize.row)
                 }
                 Text(createTitle)
             }
@@ -948,8 +938,7 @@ private struct ChipLabel: View {
                 .font(.system(size: TextSize.caption, weight: .medium))
                 .lineLimit(1)
             if let symbol {
-                Image(systemName: symbol)
-                    .font(.system(size: IconSize.badge, weight: .bold))
+                LineIcon(symbol, size: IconSize.badge, weight: .bold)
                     .foregroundStyle(active ? Theme.buttonPrimaryText : Theme.muted)
             }
         }
@@ -973,12 +962,12 @@ private struct StudioRecipeMenu: View {
         Menu {
             list
             Divider()
-            Button("Сохранить как пресет", systemImage: "plus") { onPanel(.recipeCreate) }
+            Button("Сохранить как пресет", icon: "plus") { onPanel(.recipeCreate) }
             if let current = studio.recipe {
-                Button("Обновить «\(current.name)»", systemImage: "arrow.clockwise") { onPanel(.recipeUpdate) }
-                Button("Переименовать", systemImage: "pencil") { onPanel(.recipeRename) }
-                Button("Не использовать пресет", systemImage: "xmark") { studio.recipeID = nil }
-                Button("Удалить пресет", systemImage: "trash", role: .destructive) { deleting = current }
+                Button("Обновить «\(current.name)»", icon: "arrow.clockwise") { onPanel(.recipeUpdate) }
+                Button("Переименовать", icon: "pencil") { onPanel(.recipeRename) }
+                Button("Не использовать пресет", icon: "xmark") { studio.recipeID = nil }
+                Button("Удалить пресет", icon: "trash", role: .destructive) { deleting = current }
             }
         } label: {
             ChipLabel(title: title, symbol: "chevron.down")
@@ -1004,7 +993,7 @@ private struct StudioRecipeMenu: View {
         let studio = model.studio
         if let failure = studio.recipesError {
             Section(failure) {
-                Button("Обновить список", systemImage: "arrow.clockwise") { Task { await studio.loadRecipes() } }
+                Button("Обновить список", icon: "arrow.clockwise") { Task { await studio.loadRecipes() } }
             }
         } else if !studio.recipesReady {
             Text("Загружаю пресеты…")
@@ -1016,7 +1005,7 @@ private struct StudioRecipeMenu: View {
                 Task { await studio.applyRecipe(recipe) }
             } label: {
                 if recipe.id == studio.recipeID {
-                    Label(recipe.name, systemImage: "checkmark")
+                    Label(recipe.name, icon: "checkmark")
                 } else {
                     Text(recipe.name)
                 }
