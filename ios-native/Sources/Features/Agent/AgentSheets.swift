@@ -1,0 +1,345 @@
+import SwiftUI
+
+/// Проекты агента и их сессии. Выбранная откроется и на ПК.
+struct AgentSessionsSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let onFolders: () -> Void
+    @State private var expanded: Set<String> = []
+    @State private var renaming: AgentSession?
+    @State private var folder = ""
+    @State private var name = ""
+    @State private var deleting: AgentSession?
+
+    private static let limit = 5
+
+    var body: some View {
+        let agent = model.agent
+        VStack(spacing: 0) {
+            SheetHeader(title: "Сессии агента", busy: agent.opening)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(agent.projects) { project in
+                        section(project)
+                    }
+                    SettingsCard {
+                        ToolRow(title: "Открыть папку…", symbol: "folder", action: onFolders)
+                            .accessibilityIdentifier("agent.folders")
+                    }
+                    .padding(.top, 8)
+                }
+                .animation(Theme.appear, value: agent.projects)
+                .animation(Theme.appear, value: expanded)
+                .padding(.horizontal, RowMetrics.cardInset)
+                .padding(.bottom, 24)
+            }
+            .refreshable { await agent.loadProjects() }
+        }
+        .task { await agent.loadProjects() }
+        .alert("Название сессии", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("", text: $name)
+            Button("Сохранить") {
+                if let session = renaming {
+                    let title = name, place = folder
+                    Task { await agent.rename(session, in: place, to: title) }
+                }
+            }
+            Button("Отмена", role: .cancel) {}
+        }
+        .confirmationDialog("Удалить сессию?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible) {
+            Button("Удалить", role: .destructive) {
+                if let id = deleting?.id { Task { await agent.forget(id) } }
+            }
+            Button("Отмена", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private func section(_ project: AgentProject) -> some View {
+        let agent = model.agent
+        let all = expanded.contains(project.id) || project.sessions.count <= Self.limit
+        HStack(spacing: 8) {
+            Text(project.name)
+                .font(.system(size: TextSize.note))
+                .foregroundStyle(Theme.muted)
+                .lineLimit(1)
+                .padding(.leading, RowMetrics.plainLeading)
+            Spacer(minLength: 0)
+            Button {
+                Haptics.tap()
+                Task {
+                    await agent.renew(in: project.folder)
+                    if agent.problem == nil { dismiss() }
+                }
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: IconSize.action))
+                    .foregroundStyle(Theme.ink)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+            .disabled(agent.opening)
+            .accessibilityLabel("Новая сессия в \(project.name)")
+        }
+        .padding(.top, 6)
+        .padding(.bottom, -6)
+        if !project.sessions.isEmpty {
+            SettingsCard {
+                ForEach(Array((all ? project.sessions : Array(project.sessions.prefix(Self.limit))).enumerated()), id: \.element.id) { index, session in
+                    if index > 0 { CardDivider() }
+                    row(session, project)
+                }
+                if !all {
+                    CardDivider()
+                    Button { expanded.insert(project.id) } label: {
+                        Text("Показать все")
+                            .font(.system(size: TextSize.note))
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RowPressStyle())
+                }
+            }
+        }
+    }
+
+    private func row(_ session: AgentSession, _ project: AgentProject) -> some View {
+        let agent = model.agent
+        let current = session.id == agent.session
+        let working = agent.running.contains(session.id) || (current && agent.busy)
+        let own = AgentText.sameFolder(project.folder, agent.folder)
+        return Button {
+            Haptics.tap()
+            Task { if await agent.open(project.folder, session: session.id) || agent.question != nil { dismiss() } }
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        if session.pinned { Image(systemName: "pin.fill").font(.system(size: IconSize.badge)).foregroundStyle(Theme.subtle) }
+                        if session.parent != nil { Image(systemName: "arrow.triangle.branch").font(.system(size: IconSize.badge)).foregroundStyle(Theme.subtle) }
+                        Text(session.title)
+                            .font(.system(size: RowMetrics.text))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                    }
+                    Text(RelativeTime.text(session.changed))
+                        .font(.system(size: TextSize.caption))
+                        .foregroundStyle(Theme.subtle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if working { AtomIndicator(size: 16, orbits: true) }
+                if current { SelectedMark() }
+            }
+            .padding(.horizontal, RowMetrics.plainLeading)
+            .frame(minHeight: 58)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+        .disabled(agent.opening)
+        .accessibilityIdentifier("agent.session")
+        .contextMenu {
+            Button("Переименовать", systemImage: "pencil") {
+                name = session.title
+                folder = project.folder
+                renaming = session
+            }
+            Button(session.pinned ? "Открепить" : "Закрепить", systemImage: session.pinned ? "pin.slash" : "pin") {
+                Task { await agent.togglePin(session, in: project.folder) }
+            }
+            // Удалять сервер умеет только сессии открытой папки.
+            if own {
+                Button("Удалить", systemImage: "trash", role: .destructive) { deleting = session }
+                    .disabled(working)
+            }
+        }
+    }
+}
+
+/// Модель и усилие открытой сессии.
+struct AgentModelSheet: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let agent = model.agent
+        let status = agent.status
+        VStack(spacing: 0) {
+            SheetHeader(title: "Модель", busy: agent.tuning)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let status, !status.efforts.isEmpty {
+                        SettingsCard {
+                            ChoiceRow(title: "Рассуждения", choices: status.efforts.map { Choice($0, AgentText.efforts[$0] ?? $0) },
+                                      selected: status.effort) { value in
+                                Task { await agent.choose(effort: value) }
+                            }
+                        }
+                    }
+                    ForEach(Array((status?.groups(model.pickerPreferences.agentModels) ?? []).enumerated()), id: \.offset) { _, group in
+                        if !group.title.isEmpty { SectionCaption(text: group.title) }
+                        SettingsCard {
+                            ForEach(Array(group.models.enumerated()), id: \.element) { index, id in
+                                if index > 0 { CardDivider() }
+                                row(id, chosen: id == status?.model)
+                            }
+                        }
+                    }
+                }
+                .disabled(agent.tuning || agent.busy || !agent.ready)
+                .padding(.horizontal, RowMetrics.cardInset)
+                .padding(.bottom, 24)
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func row(_ id: String, chosen: Bool) -> some View {
+        Button {
+            guard !chosen else { return }
+            Haptics.selection()
+            Task { await model.agent.choose(model: id) }
+        } label: {
+            HStack {
+                Text(model.agentModelName(id))
+                    .font(.system(size: RowMetrics.text))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if chosen { SelectedMark() }
+            }
+            .padding(.horizontal, RowMetrics.plainLeading)
+            .frame(minHeight: RowMetrics.height)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+    }
+}
+
+/// Папки ПК: проект выбирается без ввода пути.
+struct AgentFoldersSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var path: String?
+    @State private var parent: String?
+    @State private var folders: [String] = []
+    @State private var loading = false
+    @State private var problem: String?
+
+    var body: some View {
+        let agent = model.agent
+        VStack(spacing: 0) {
+            SheetHeader(title: path.map(AgentText.folderName) ?? "Папки компьютера", subtitle: path, busy: loading || agent.opening)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let problem = problem ?? agent.problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
+                    SettingsCard {
+                        if path != nil {
+                            ToolRow(title: "Наверх", symbol: "arrow.up") { Task { await go(parent) } }
+                            CardDivider(inset: RowMetrics.textInset)
+                        }
+                        if folders.isEmpty, !loading {
+                            SettingsNote(text: "Папок нет")
+                        }
+                        ForEach(Array(folders.enumerated()), id: \.element) { index, name in
+                            if index > 0 { CardDivider(inset: RowMetrics.textInset) }
+                            ToolRow(title: name, symbol: "folder") {
+                                Task { await go(path.map { AgentText.inside($0, name) } ?? name) }
+                            }
+                        }
+                    }
+                    .disabled(loading)
+                    .id(path)
+                    .transition(.opacity)
+                }
+                .animation(Theme.appear, value: path)
+                .padding(.horizontal, RowMetrics.cardInset)
+                .padding(.bottom, 12)
+            }
+            if let path {
+                WideButton(title: "Открыть эту папку", symbol: "folder.badge.gearshape") {
+                    Task { if await agent.open(path) || agent.question != nil { dismiss() } }
+                }
+                .disabled(agent.opening)
+                .padding(.horizontal, RowMetrics.cardInset)
+                .padding(.bottom, 12)
+                .accessibilityIdentifier("agent.folder.open")
+            }
+        }
+        .task { await go(nil) }
+    }
+
+    private func go(_ next: String?) async {
+        loading = true
+        problem = nil
+        do {
+            let place = try await model.agent.browse(next)
+            path = place.path
+            parent = place.parent
+            folders = place.folders
+        } catch {
+            problem = (error as? APIError)?.message ?? "Не удалось открыть папку."
+        }
+        loading = false
+    }
+}
+
+/// Доверять ли папке и передавать ли её AGENTS.md модели.
+struct AgentTrustSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let question: AgentQuestion
+    @State private var instructions = true
+    @State private var busy = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SheetHeader(title: question.trusted ? "AGENTS.md изменился" : "Доверять папке?", subtitle: question.folder, busy: busy)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let text = question.instructions {
+                        SettingsCard {
+                            ToggleRow(title: "Передавать AGENTS.md", isOn: instructions) { instructions = $0 }
+                        }
+                        Text(text)
+                            .font(.system(size: TextSize.caption, design: .monospaced))
+                            .foregroundStyle(Theme.caption)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                    }
+                    if let problem = model.agent.problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
+                }
+                .padding(.horizontal, RowMetrics.cardInset)
+            }
+            VStack(spacing: 8) {
+                Button(question.trusted ? "Продолжить" : "Доверять") { answer(true) }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .accessibilityIdentifier("agent.trust")
+                if !question.trusted {
+                    Button("Открыть без доверия") { answer(false) }
+                        .font(.system(size: TextSize.note))
+                        .foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+            }
+            .disabled(busy)
+            .padding(.horizontal, RowMetrics.cardInset)
+            .padding(.vertical, 12)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.sheet)
+        .presentationCornerRadius(Radius.panel)
+    }
+
+    private func answer(_ trusted: Bool) {
+        busy = true
+        Task {
+            await model.agent.trust(question, trusted: trusted, instructions: trusted && instructions)
+            busy = false
+        }
+    }
+}

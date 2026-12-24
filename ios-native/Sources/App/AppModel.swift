@@ -1,0 +1,718 @@
+import Foundation
+import Observation
+import UIKit
+
+/// Состояние приложения: адрес ПК, вход, список диалогов.
+enum MainScreen: Equatable {
+    case chat, studio, recents, agent
+}
+
+@MainActor
+@Observable
+final class AppModel {
+    enum Phase: Equatable {
+        case launching, needsServer, needsLogin, offline, ready
+    }
+
+    var phase: Phase = .launching
+    var serverURL: URL? {
+        didSet { if serverURL != oldValue, user != nil { restorePanel() } }
+    }
+    var user: User? {
+        didSet {
+            guard user?.id != oldValue?.id else { return }
+            restorePanel()
+            openDrafts()
+        }
+    }
+    var chats: [ChatSummary] = []
+    var chatsLoading = false
+    var chatsError: String?
+    var folders: [ChatFolder] = []
+    /// Папка, которую сейчас называют или удаляют (`SessionOverlays`).
+    var folderEdit: FolderEdit?
+    var folderDelete: ChatFolder?
+    /// Только что удалённая сессия: восемь секунд её можно вернуть.
+    var undoDelete: ChatSummary?
+    @ObservationIgnored var undoTask: Task<Void, Never>?
+    /// Растёт с событием `chat_trash_updated`: открытая корзина перечитывает список.
+    var trashRevision = 0
+    /// Сообщение, к которому лента подойдёт после открытия найденного.
+    var searchTarget: SearchTarget?
+    /// Ошибка действия над чатом в шторке (переименование, закрепление, удаление).
+    var chatsNotice: String?
+    var activeChatID: String? {
+        didSet {
+            guard oldValue != activeChatID else { return }
+            // Правка относится к сообщению прежней сессии.
+            if editing != nil { editing = nil }
+            // Новая сессия начинается с модели по умолчанию, как на сайте (`newChat`).
+            if activeChatID == nil { draftModel = "" }
+            #if DEBUG
+            HitchMeter.shared.mark("open:" + (activeChatID ?? "new"))
+            #endif
+            // Ушли из сессии «Инкогнито» — она закрывается на сервере и больше не открывается (как на сайте).
+            if let old = oldValue, chats.first(where: { $0.id == old })?.temporary == true {
+                closeTemporary(old)
+                incognito = false
+            }
+            markSeen()
+        }
+    }
+    /// «Инкогнито» для новой сессии: первый вопрос создаст временную сессию сервера,
+    /// которая не попадает в историю, память и поиск (`POST /api/temporary-chats`).
+    var incognito = false
+    /// Сессии, ответ в которых пришёл, пока их не открывали: синяя точка в шторке и «Недавних».
+    var unread: Set<String> = Set(UserDefaults.standard.stringArray(forKey: AppModel.unreadKey) ?? []) {
+        didSet {
+            guard preview == nil, unread != oldValue else { return }
+            UserDefaults.standard.set(Array(unread), forKey: AppModel.unreadKey)
+        }
+    }
+
+    enum ThreadState: Equatable {
+        case idle, loading, loaded, failed(String)
+    }
+
+    /// Лента открытого чата.
+    var thread: [FeedMessage] = []
+    var threadState: ThreadState = .idle
+    /// Чей это `thread`: пока не совпал с `activeChatID`, лента показывает загрузку.
+    var threadChatID: String?
+
+    /// Идущий ответ модели в чате: этап, флаги, картинки. Текст приходит целиком с каждым событием сервера,
+    /// но хранится не здесь, а в `content` (`LiveText`): он меняется ~30 раз в секунду, и, лежи он в `lives`,
+    /// каждый шаг вывода пересчитывал бы всё, что читает `lives`, — ленту целиком и поле ввода (аудит 20.11.2026).
+    struct LiveState: Equatable {
+        var phase = "Обработка запроса…"
+        /// Показанный текст, его разметка и рассуждения. Объект общий у всех копий этого состояния,
+        /// поэтому новый текст не меняет само состояние в `lives`.
+        let content = LiveText()
+        var text: String {
+            get { content.text }
+            nonmutating set { content.text = newValue }
+        }
+        var blocks: [MarkdownBlock] {
+            get { content.blocks }
+            nonmutating set { content.blocks = newValue }
+        }
+        var reasoning: String {
+            get { content.reasoning }
+            nonmutating set { content.reasoning = newValue }
+        }
+        var isThinking = false
+        var stopping = false
+        /// Запрос на отправку ещё не подтверждён сервером.
+        var sending = false
+        var panelChoice: PanelEntry?
+        /// Вопрос, показанный в ленте до ответа сервера.
+        var pendingUserID: String?
+        /// Картинки, которые модель создаёт в этом ответе.
+        var arts: [FeedArt] = []
+        /// Ответ, который перегенерируется: в ленте его временно заменяет живая строка.
+        var replacingID: String?
+    }
+
+    /// Ответы, которые сейчас пишутся, по id чата.
+    var lives: [String: LiveState] = [:]
+    /// Ответ дописан, но сохранённое сообщение ещё не пришло в ленту: до тех пор лента показывает его
+    /// на месте живого. Иначе на этот промежуток ответ пропадал, лента укорачивалась на всю его высоту,
+    /// и читающего начало выбрасывало в другую часть чата (замечание 18.11.2026).
+    var settling: [String: LiveState] = [:]
+    /// Ошибка отправки или генерации — показывается над полем ввода.
+    var sendError: String?
+    var models: [ModelOption] = []
+    var modelsLoading = false
+    var panel = PanelPreferences()
+    var recentModels: [String] = []
+    /// Быстрые режимы живут только в памяти; пустой ключ — до первого вопроса.
+    var panelChoices: [String: PanelEntry] = [:]
+    var catalogSpecs: [String: PanelSpecs] = [:]
+    /// Модель, выбранная для новой сессии до первого вопроса; пусто — модель по умолчанию, общая с сайтом.
+    var draftModel = ""
+    var settings = ServerSettings()
+    /// Неотправленные тексты и вложения сессий (`composerText`, `draftAttachments`).
+    @ObservationIgnored let drafts = ComposerDrafts()
+    var attachmentsBusy = false
+    /// Картинка, открытая на весь экран.
+    var viewer: ViewerItem?
+    /// Своё сообщение, которое сейчас правится в поле ввода.
+    var editing: FeedMessage? {
+        didSet { if editing?.id != oldValue?.id { editingText = editing?.text ?? "" } }
+    }
+    /// Текст правки: черновик сессии на это время остаётся нетронутым.
+    var editingText = ""
+    /// Параметры открытых чатов: веб-поиск и базы знаний (меню «+» у поля ввода), ветка.
+    var chatMeta: [String: ChatMeta] = [:]
+    /// Параметры нового чата до первой отправки.
+    var draftOverrides: [String: Any] = [:]
+    /// Сколько контекста модели занимает чат (по id чата).
+    var contextUsage: [String: ContextUsage] = [:]
+    /// Где сейчас сжимается переписка и сколько кусков готово (по id чата).
+    var compacting: [String: CompactProgress] = [:]
+    /// Заметки и закрепления открывавшихся сессий (по id чата).
+    var contextInfos: [String: CompactInfo] = [:]
+    /// Растёт, когда выжимка появилась или убрана: окно «Контекст» перечитывает её.
+    var summaryRevision = 0
+    /// Вопросы, отправленные, пока модель ещё отвечала (по id чата).
+    var queued: [String: [QueuedMessage]] = [:]
+    /// Описание моделей картинок AI Studio: соотношения сторон, размеры, возможности.
+    var imageCatalog: [String: [String: Any]] = [:]
+    /// Ошибка сохранения параметров или настроек.
+    var settingsNotice: String?
+    /// Идёт смена ветки или варианта ответа: кнопки под ответами недоступны.
+    var branchBusy = false
+    /// Сообщение, удаление которого ждёт подтверждения.
+    var pendingDelete: FeedMessage?
+    /// Растут с событиями `memory_updated` / `knowledge_updated` — открытые окна перечитывают данные.
+    var presetRevision = 0
+    var memoryRevision = 0
+    var knowledgeRevision = 0
+    /// Базы знаний аккаунта (для выбора в «Параметрах чата»).
+    var knowledgeLibraries: [KnowledgeLibrary] = []
+    /// Последнее удалённое из баз знаний: его можно вернуть.
+    var knowledgeUndo: KnowledgeUndo?
+    /// Что открыто справа от шторки: чат или студия картинок.
+    var screen: MainScreen = .chat {
+        didSet { if screen != oldValue { markSeen() } }
+    }
+    /// Тема (Настройки → Внешний вид). В режиме снимков не сохраняется.
+    var appearance: Appearance = .dark {
+        didSet {
+            guard preview == nil else { return }
+            UserDefaults.standard.set(appearance.rawValue, forKey: Appearance.key)
+        }
+    }
+    /// Тактильный отклик (Настройки → Приложение).
+    var haptics = true {
+        didSet {
+            guard preview == nil else { return }
+            UserDefaults.standard.set(haptics, forKey: Haptics.key)
+        }
+    }
+    /// Отклик при выводе ответа (Настройки → Приложение): лёгкие толчки по мере появления текста.
+    var streamHaptics = true {
+        didSet {
+            guard preview == nil else { return }
+            UserDefaults.standard.set(streamHaptics, forKey: Haptics.streamKey)
+        }
+    }
+    /// Студия картинок; своё наблюдаемое состояние.
+    @ObservationIgnored let studio = StudioModel()
+    /// «Агент» ПК; своё наблюдаемое состояние.
+    @ObservationIgnored let agent = AgentModel()
+    /// Модели на самом iPhone (этап 8); своё наблюдаемое состояние.
+    @ObservationIgnored let phone = PhoneModels()
+    /// Сообщения чатов в том виде, как их хранит сервер: ответ модели телефона
+    /// дописывается к ним и уходит на ПК целиком (`PUT /api/chats/{id}`).
+    @ObservationIgnored var rawChats: [String: RawChat] = [:]
+    /// Чаты, где сейчас отвечает модель телефона (и готовится ответить), и что именно она делает.
+    @ObservationIgnored var phoneRuns: Set<String> = []
+    @ObservationIgnored var phoneTasks: [String: PhoneTask] = [:]
+    /// Чаты, которые ждут, пока другая модель телефона допишет свой ответ.
+    @ObservationIgnored var phoneWaiting: Set<String> = []
+    /// Отправка сессии на ПК: у каждой — одна за раз.
+    @ObservationIgnored var uploads: [String: Task<PushResult, Never>] = [:]
+    /// Сессии, удалённые посреди отправки: на ПК их тоже не должно остаться.
+    @ObservationIgnored var dropped: Set<String> = []
+    /// Вопросы из очереди сессии, которая так и не началась: вернутся в поле.
+    @ObservationIgnored var orphans: [QueuedMessage] = []
+    /// Работа модели телефона между ответами: сжатие заранее, название, чтение нового начала. Вопрос её прерывает.
+    @ObservationIgnored var phoneIdle: Task<Void, Never>?
+    /// Готовые куски прерванного сжатия (по чату и отпечатку): второй раз не пишутся.
+    @ObservationIgnored var summaryDrafts: [String: [String: PhoneSummary.Block]] = [:]
+    /// Сбор сведений к вопросу (поиск, чтение страниц): «Стоп» прерывает и его.
+    @ObservationIgnored var phoneFinding: [String: Task<PhoneFindings, Never>] = [:]
+    /// ПК не ответил при запуске: работают только модели телефона и их чаты (этап 8.2).
+    var offline = false
+    /// Чаты телефона и снимок входа на самом телефоне.
+    @ObservationIgnored let store: PhoneStore
+    @ObservationIgnored var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored var syncing = false
+
+    struct RawChat {
+        var messages: [[String: Any]]
+        var updatedAt: Double
+        var title: String? = nil
+    }
+
+    let preview: PreviewScene?
+    @ObservationIgnored var api: APIClient?
+    /// Уже открывавшиеся чаты показываются сразу, пока идёт обновление с сервера.
+    @ObservationIgnored var threadCache: [String: [FeedMessage]] = [:]
+    /// Последние открытые сессии, новые — в конце: по ним `trimCaches` решает, чьи ленты держать в памяти.
+    @ObservationIgnored var recentChatIDs: [String] = []
+    /// Картинки модели, которые сейчас качаются: одна загрузка на арт, сколько бы мест её ни ждало.
+    @ObservationIgnored var artLoads: [String: Task<UIImage?, Never>] = [:]
+    @ObservationIgnored var chatSync = ChatSync()
+    /// Очередь ждёт сверки кэша с сервером после возврата в сессию.
+    var checkingThread: [String: UUID] = [:]
+    @ObservationIgnored var modelRead = UUID()
+    @ObservationIgnored var settingsRead = UUID()
+    @ObservationIgnored var chatsRead = UUID()
+    @ObservationIgnored var eventsTask: Task<Void, Never>?
+    @ObservationIgnored var eventsConnectedOnce = false
+    /// Последний текст потока; в `lives` переносится не чаще нескольких раз в секунду.
+    @ObservationIgnored var liveRaw: [String: (text: String, reasoning: String)] = [:]
+    @ObservationIgnored var liveFlushScheduled = false
+    /// Ответ закончен на сервере, но лента ещё дописывает его последний кусок.
+    @ObservationIgnored var pendingFinish: [String: (chat: [String: Any]?, notify: Bool, here: Bool)] = [:]
+    @ObservationIgnored var lastEventAt: [String: Date] = [:]
+    @ObservationIgnored var watching: [String: UUID] = [:]
+    /// Сессии, в которых ответ запросили с этого телефона: только их готовый ответ отмечается
+    /// непрочитанным (ответы, начатые на сайте, точку не ставят).
+    @ObservationIgnored var askedHere: Set<String> = []
+
+    static let unreadKey = "unread_chats"
+
+    private static let serverKey = "server_url"
+    private static let tokenKey = "token"
+
+    /// `store` — своё хранилище в тестах, вместо папки приложения.
+    init(preview: PreviewScene? = PreviewScene.current, store: PhoneStore? = nil) {
+        self.preview = preview
+        self.store = store ?? PhoneStore(folder: preview == nil ? PhoneStore.defaultFolder : nil)
+        studio.app = self
+        agent.app = self
+        phone.app = self
+        appearance = preview?.appearance ?? Appearance.saved
+        haptics = preview == nil ? Haptics.enabled : true
+        streamHaptics = preview == nil ? Haptics.streamSetting : true
+    }
+
+    /// Модели для выбора: с ПК и с самого телефона.
+    var allModels: [ModelOption] { models + phone.options }
+
+    var activeChat: ChatSummary? {
+        chats.first { $0.id == activeChatID }
+    }
+
+    /// Сессии для шторки, «Недавних» и поиска — без временной («Инкогнито»).
+    var listedChats: [ChatSummary] {
+        chats.filter { !$0.temporary }
+    }
+
+    /// Открыта сессия «Инкогнито» или новая сессия в этом режиме.
+    var incognitoMode: Bool {
+        activeChatID == nil ? incognito : activeChat?.temporary == true
+    }
+
+    /// Адрес без схемы — для подписи на экране входа.
+    var serverLabel: String {
+        guard let url = serverURL, let host = url.host else { return "" }
+        if let port = url.port { return "\(host):\(port)" }
+        return host
+    }
+
+    func bootstrap() async {
+        if let preview {
+            applyPreview(preview)
+            return
+        }
+        guard let saved = UserDefaults.standard.string(forKey: Self.serverKey),
+              let url = APIClient.normalize(saved) else {
+            phase = .needsServer
+            return
+        }
+        serverURL = url
+        guard let token = Keychain.get(Self.tokenKey), !token.isEmpty else {
+            api = APIClient(baseURL: url)
+            phase = .needsLogin
+            return
+        }
+        api = APIClient(baseURL: url, token: token)
+        await restoreSession()
+    }
+
+    /// Проверяет сохранённый вход; сервер заодно выдаёт свежий токен.
+    func restoreSession() async {
+        guard let api else {
+            phase = .needsServer
+            return
+        }
+        do {
+            let auth = try await api.me()
+            accept(auth)
+            await refreshChats()
+            startSession()
+        } catch let error as APIError where error.status == 401 {
+            Keychain.set(nil, for: Self.tokenKey)
+            api.token = nil
+            phase = .needsLogin
+        } catch {
+            // Вход на этом телефоне уже был — работаем с моделями телефона, пока ПК не ответит.
+            if !enterOffline() { phase = .offline }
+        }
+    }
+
+    func connect(to raw: String) async throws {
+        guard let url = APIClient.normalize(raw) else {
+            throw APIError(status: 0, message: "Введите адрес компьютера, например 192.168.1.5:8000.")
+        }
+        let client = APIClient(baseURL: url)
+        try await client.probe()
+        UserDefaults.standard.set(url.absoluteString, forKey: Self.serverKey)
+        Keychain.set(nil, for: Self.tokenKey)
+        serverURL = url
+        api = client
+        phase = .needsLogin
+    }
+
+    func login(username: String, password: String) async throws {
+        guard let api else { throw APIError.unreachable }
+        let auth = try await api.login(username: username, password: password)
+        accept(auth)
+        await refreshChats()
+        startSession()
+    }
+
+    /// Выход из аккаунта. `forget: false` — вход просто перестал действовать: сессии телефона остаются и уйдут на ПК после
+    /// нового входа.
+    func logout(forget: Bool = true) async {
+        // Модель телефона работает без ПК: истёкший вход её ответ не обрывает — он допишется, сохранится здесь
+        // и уйдёт на ПК после нового входа. «Инкогнито» закрывается вместе с приложением чата.
+        let running: Set<String> = forget ? [] : phoneRuns.filter { store.chats[$0]?.isTemporary == false }
+        if forget {
+            for task in uploads.values { task.cancel() }
+            dropped = []
+        }
+        eventsTask?.cancel()
+        eventsTask = nil
+        eventsConnectedOnce = false
+        chatSync = ChatSync()
+        checkingThread = [:]
+        modelRead = UUID()
+        settingsRead = UUID()
+        chatsRead = UUID()
+        modelsLoading = false
+        chatsLoading = false
+        if forget { await api?.logout() }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        offline = false
+        if forget { store.clear() }
+        lives = lives.filter { running.contains($0.key) }
+        liveRaw = liveRaw.filter { running.contains($0.key) }
+        pendingFinish = [:]
+        lastEventAt = [:]
+        watching = [:]
+        askedHere = []
+        incognito = false
+        unread = []
+        chatMeta = chatMeta.filter { running.contains($0.key) }
+        draftOverrides = [:]
+        imageCatalog = [:]
+        settingsNotice = nil
+        branchBusy = false
+        pendingDelete = nil
+        knowledgeLibraries = []
+        knowledgeUndo = nil
+        studio.reset()
+        agent.reset()
+        stopIdleWork()
+        summaryDrafts = [:]
+        for (id, task) in phoneFinding where !running.contains(id) { task.cancel() }
+        phone.reset(forget: forget, unload: running.isEmpty)
+        if running.isEmpty { phone.cancel() } else { for id in phoneRuns where !running.contains(id) { phone.cancel(id) } }
+        phoneRuns = running
+        phoneTasks = phoneTasks.filter { running.contains($0.key) }
+        phoneWaiting = phoneWaiting.intersection(running)
+        orphans = []
+        settling = [:]
+        queued = [:]
+        rawChats = rawChats.filter { running.contains($0.key) }
+        screen = .chat
+        models = []
+        catalogSpecs = [:]
+        draftModel = ""
+        // Настройки моделей нужны ответу, который ещё пишется; после входа придут свежие.
+        if running.isEmpty { settings = ServerSettings() }
+        sendError = nil
+        if forget { drafts.forget() }
+        viewer = nil
+        editing = nil
+        Keychain.set(nil, for: Self.tokenKey)
+        api?.token = nil
+        user = nil
+        folders = []
+        contextInfos = [:]
+        undoDelete = nil
+        searchTarget = nil
+        chats = []
+        activeChatID = nil
+        thread = []
+        threadState = .idle
+        threadChatID = nil
+        threadCache = [:]
+        recentChatIDs = []
+        artLoads = [:]
+        phase = .needsLogin
+    }
+
+    func changeServer() {
+        phase = .needsServer
+    }
+
+    func refreshChats() async {
+        guard preview == nil, !offline, let api else { return }
+        let read = UUID()
+        chatsRead = read
+        chatsLoading = true
+        defer { if chatsRead == read { chatsLoading = false } }
+        do {
+            let result = try await api.chats()
+            guard !Task.isCancelled, chatsRead == read else { return }
+            for item in result { meetServer(item.id, title: item.title, model: item.modelID) }
+            let fresh = mergeLocal(result)
+            // Список мог уйти на сервер раньше, чем только что отправленный вопрос создал чат
+            // (например, при возврате в приложение): такой чат не теряем и не закрываем —
+            // иначе вопрос исчезал и открывался пустой чат (баг 13.11.2026).
+            let known = Set(fresh.map(\.id))
+            let now = Date().timeIntervalSince1970 * 1000
+            // Временную сессию («Инкогнито») сервер в списке не отдаёт — она остаётся, пока открыта.
+            let creating = chats.filter { chat in
+                !known.contains(chat.id)
+                    && (chat.temporary || lives[chat.id] != nil || queued[chat.id]?.isEmpty == false
+                        || (chat.id == activeChatID && now - chat.updatedAt < 120_000))
+            }
+            chats = creating + fresh
+            chatsError = nil
+            // Точки у сессий, которых больше нет (удалены на сайте), не копятся.
+            let alive = Set(chats.map(\.id))
+            if !unread.isSubset(of: alive) { unread = unread.intersection(alive) }
+            if let active = activeChatID, !chats.contains(where: { $0.id == active }) {
+                activeChatID = nil
+            }
+        } catch let error as APIError where error.status == 401 {
+            if chatsRead == read, !Task.isCancelled { await logout(forget: false) }
+        } catch {
+            guard !Task.isCancelled, chatsRead == read else { return }
+            chatsError = (error as? APIError)?.message ?? "Не удалось загрузить сессии."
+        }
+    }
+
+    func accept(_ auth: AuthResponse) {
+        api?.token = auth.token
+        Keychain.set(auth.token, for: Self.tokenKey)
+        user = auth.user
+        // На этом телефоне вошёл другой человек: сессии прежнего ему не показываются.
+        if preview == nil, let before = store.loadSession()?.user, before.id != auth.user.id {
+            for id in phoneRuns {
+                stopRun(id)
+                forgetChatState(id)
+                lives[id] = nil
+                liveRaw[id] = nil
+            }
+            store.clear()
+            LlamaRunner.removeStates()
+        }
+        if preview == nil { store.saveSession(user: auth.user, settings: nil) }
+        phase = .ready
+    }
+
+    private func applyPreview(_ scene: PreviewScene) {
+        serverURL = URL(string: "http://192.168.1.5:8000")
+        switch scene {
+        case .connect:
+            phase = .needsServer
+        case .login:
+            phase = .needsLogin
+        case .offline:
+            phase = .offline
+        case .phoneOffline:
+            user = PreviewScene.user
+            phone.loadPreview(scene)
+            store.seed(PreviewScene.localChats)
+            chats = store.summaries
+            offline = true
+            draftModel = PhoneModelID.make(file: PreviewScene.phoneInstalled[0].file)
+            activeChatID = store.summaries.first?.id
+            if let id = activeChatID { showLocal(id) }
+            phase = .ready
+        case .chat, .sidebar, .thread, .threadTop, .streaming, .models, .media, .parameters, .nano, .settings,
+             .branches, .memory, .knowledge, .omni, .studio, .studioSettings, .studioHistory, .studioArt,
+             .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .phoneMemory, .phoneLoading, .context, .tools, .queue,
+             .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost, .longThread, .math,
+             .agent, .agentSessions, .agentLive, .agentStart, .agentModel, .agentSteps, .agentTrust,
+             .trash, .actors, .modelOrder, .dataPage, .modelTools,
+             .studioRecipe, .studioReferences, .studioBoxes, .studioComparison, .studioLoras, .studioTranslator:
+            user = PreviewScene.user
+            chats = PreviewScene.chats
+            models = PreviewScene.modelOptions
+            draftModel = "qwen4-35b-a3b"
+            if scene == .parameters {
+                activeChatID = "7"
+                thread = PreviewScene.feed
+                threadState = .loaded
+                threadChatID = "7"
+                chatMeta["7"] = ChatMeta(overrides: [:], branch: "main")
+                settings.modelConfigs["qwen4-35b-a3b"] = ["temperature": 0.9]
+            }
+            if scene == .nano {
+                draftModel = "aistudio/gemini-nano-banana-3"
+                imageCatalog = ["aistudio/gemini-nano-banana-3": PreviewScene.nanoCatalog]
+            }
+            if scene == .media || scene == .nano {
+                activeChatID = "3"
+                thread = PreviewScene.mediaFeed()
+                threadState = .loaded
+                threadChatID = "3"
+                draftAttachments = PreviewScene.mediaDraft()
+            }
+            if scene == .recents || scene == .trash { screen = .recents }
+            // Точка «новый ответ» у второй сессии — в шторке и на «Недавних».
+            if scene == .sidebar || scene == .recents, chats.count > 2 { unread = [chats[2].id] }
+            if scene == .incognito { incognito = true }
+            if scene == .sources {
+                activeChatID = "7"
+                thread = PreviewScene.sourcesFeed
+                threadState = .loaded
+                threadChatID = "7"
+                chatMeta["7"] = ChatMeta(overrides: ["searchMode": "auto"], branch: "main")
+            }
+            if [.thread, .threadTop, .streaming, .tools, .queue, .light, .cost, .context, .phoneLoading].contains(scene) {
+                activeChatID = "7"
+                thread = scene == .streaming || scene == .queue ? Array(PreviewScene.feed.prefix(3)) : PreviewScene.feed
+                threadState = .loaded
+                threadChatID = "7"
+                chatMeta["7"] = ChatMeta(overrides: ["searchMode": "auto"], branch: "main")
+            }
+            if scene == .math {
+                activeChatID = "7"
+                thread = PreviewScene.mathFeed
+                threadState = .loaded
+                threadChatID = "7"
+            }
+            if scene == .longThread {
+                // Две длинные сессии: вторая уже в кэше, как недавно открытая. Строчная разметка разобрана заранее —
+                // как у сессий с сервера (`InlineMarkdown.warm` в `apply`).
+                let wal = PreviewScene.longFeed("wal"), cover = PreviewScene.longFeed("cover")
+                InlineMarkdown.warm(wal[...])
+                InlineMarkdown.warm(cover[...])
+                activeChatID = "7"
+                thread = wal
+                threadState = .loaded
+                threadChatID = "7"
+                threadCache["3"] = cover
+            }
+            if scene == .streaming || scene == .queue {
+                lives["7"] = PreviewScene.live
+            }
+            if scene == .queue {
+                queued["7"] = [QueuedMessage(text: "А что взять из еды на два дня?", attachments: [])]
+            }
+            if [.tools, .thread, .light].contains(scene) {
+                contextUsage["7"] = ContextUsage(used: 9_840, capacity: 32_768, estimated: false)
+            }
+            if scene == .context || scene == .phoneLoading {
+                contextUsage["7"] = ContextUsage(used: 9_504, capacity: 16_384, estimated: false)
+            }
+            if scene == .queue {
+                contextUsage["7"] = ContextUsage(used: 23_310, capacity: 32_768, estimated: false, instruction: 640, summary: 2_180)
+            }
+            if scene == .branches {
+                activeChatID = "7"
+                thread = PreviewScene.variantFeed
+                threadState = .loaded
+                threadChatID = "7"
+                chatMeta["7"] = ChatMeta(overrides: [:], branch: "b2", branches: PreviewScene.branchSample)
+            }
+            if scene == .omni {
+                draftModel = "aistudio/gemini-omni-1.2-flash"
+                imageCatalog = ["aistudio/gemini-omni-1.2-flash": PreviewScene.omniCatalog]
+                activeChatID = "3"
+                thread = PreviewScene.omniFeed()
+                threadState = .loaded
+                threadChatID = "3"
+            }
+            if scene == .parameters || scene == .knowledge || scene == .tools {
+                knowledgeLibraries = PreviewScene.libraries
+            }
+            if scene == .tools {
+                chatMeta["7"]?.overrides["knowledge"] = ["enabled": true, "collections": ["l1"], "strict": false] as [String: Any]
+                settings.modelConfigs["qwen4-35b-a3b"] = ["thinking": true]
+            }
+            if scene.rawValue.hasPrefix("studio") {
+                screen = .studio
+                studio.loadPreview()
+                if scene == .studioReferences || scene == .studioBoxes { studio.previewKlein() }
+            }
+            if scene.rawValue.hasPrefix("agent") {
+                screen = .agent
+                agent.showSample(scene)
+            }
+            if [.models, .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .phoneMemory, .phoneLoading].contains(scene) {
+                phone.loadPreview(scene)
+            }
+            if scene == .phoneParameters {
+                settings.modelConfigs[PhoneModelID.make(file: PreviewScene.phoneInstalled[0].file)] = ["thinking": true, "temperature": 0.6]
+            }
+            if scene == .phoneChat || scene == .phoneParameters || scene == .phoneLoading {
+                draftModel = PhoneModelID.make(file: PreviewScene.phoneInstalled[0].file)
+            }
+            if scene == .phoneLoading, let index = chats.firstIndex(where: { $0.id == "7" }) { chats[index].modelID = draftModel }
+            if scene == .parameters {
+                chatMeta["7"]?.overrides["knowledge"] = ["enabled": true, "collections": ["l1"], "strict": false] as [String: Any]
+            }
+            phase = .ready
+        }
+    }
+}
+
+/// Текст идущего ответа: показанная часть, её разметка и рассуждения. Отдельный наблюдаемый объект —
+/// новые куски перерисовывают только строку живого ответа (`LiveAnswerView`), а не всё, что читает `lives`.
+@Observable
+final class LiveText {
+    var usage: ContextUsage?
+    var sources: [FeedSource] = []
+    var webSteps: [WebStep] = []
+    var text = ""
+    var blocks: [MarkdownBlock] = []
+    var reasoning = ""
+    /// Слова сейчас выводятся: у конца ответа мягкий край (`StreamTail`). Гаснет, если новых слов нет ~0,4 с
+    /// (`AppModel.settleFlow`), — при паузе модели конец ответа не остаётся бледным.
+    var flowing = false
+    /// Когда вывод последний раз показал новые знаки.
+    @ObservationIgnored var lastReveal = Date.distantPast
+    /// Сколько символов (`Character`) в `text`; −1 — ещё не посчитано. Вывод по шагам не пересчитывает
+    /// длину всего текста на каждом шаге.
+    @ObservationIgnored var shownCount = -1
+    /// Полученный текст, из которого идёт вывод, и его длина в символах (считается раз на событие сервера).
+    @ObservationIgnored var source = ""
+    @ObservationIgnored var sourceCount = 0
+    /// Темп вывода, знаков в секунду: меняется плавно, чтобы рывки сети не становились рывками текста.
+    @ObservationIgnored var pace = 0.0
+    /// Сколько знаков вывод может показать сейчас; уходит в минус, когда показано целое длинное слово.
+    @ObservationIgnored var credit = 0.0
+    /// Когда был прошлый шаг вывода.
+    @ObservationIgnored var lastStep: Date?
+    @ObservationIgnored private var stream = MarkdownStream()
+
+    /// Новый показанный текст. Разметка разбирается только для чата на экране (`parse`) и только с начала
+    /// предпоследнего блока (`MarkdownStream`); `count` — длина `value` в символах, если уже известна.
+    func show(_ value: String, count: Int? = nil, parse: Bool) {
+        if let count { shownCount = count }
+        if value == text, !parse || !blocks.isEmpty || value.isEmpty { return }
+        if value != text {
+            text = value
+            if count == nil { shownCount = -1 }
+        }
+        if parse {
+            let next = stream.update(value)
+            if next != blocks { blocks = next }
+        } else if !blocks.isEmpty {
+            blocks = []
+            stream.reset()
+        }
+    }
+
+    /// Рассуждения; одинаковый текст не перерисовывает строку заново.
+    func setReasoning(_ value: String) {
+        if value != reasoning { reasoning = value }
+    }
+}
+
+extension LiveText: Equatable {
+    /// Один и тот же ответ — один и тот же объект.
+    static func == (left: LiveText, right: LiveText) -> Bool { left === right }
+}

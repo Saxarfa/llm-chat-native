@@ -1,0 +1,1291 @@
+import PhotosUI
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Экран чата: шапка, лента сообщений (или приветствие нового чата) и поле ввода у клавиатуры.
+struct ChatScreen: View {
+    @Environment(AppModel.self) private var model
+    let onMenu: DrawerAction
+    // Состояние редактирования приходит от самого UITextView: FocusState внутри
+    // safeAreaBar в проверенной версии iOS не обновлялся при появлении курсора.
+    @State private var composerFocused = false
+    /// Приветствие нового чата и капсула появились (см. `playArrival`). Изначально true: если
+    /// что-то пойдёт не так, экран остаётся видимым.
+    @State private var arrived = true
+    @State private var capsuleArrived = true
+    @State private var showParameters = false
+    @State private var showBranches = false
+    /// Фрагмент базы знаний, открытый по номеру в тексте ответа.
+    @State private var chunk: FeedSource?
+    /// Сессия, стоимость которой открыта: id запоминается при открытии, и окно не пустеет, если сессию тем
+    /// временем закрыли (например, удалили на сайте).
+    @State private var costChat: CostChat?
+    @State private var renaming: ChatSummary?
+    @State private var deleting: ChatSummary?
+
+    var body: some View {
+        @Bindable var bound = model
+        Group {
+            if model.activeChatID == nil {
+                // Без прокрутки: приветствие стоит по центру свободного места и вместе с ним
+                // плавно поднимается за клавиатурой и опускается обратно, как у Claude
+                // (внутри ScrollView с containerRelativeFrame оно прыгало). Смахивание вниз убирает клавиатуру.
+                welcome
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { Keyboard.hide() }
+                    .gesture(DragGesture(minimumDistance: 12).onEnded { value in
+                        if value.translation.height > 30 { Keyboard.hide() }
+                    })
+                    // Части приветствия появляются сами («Восход», `playArrival`), поэтому здесь только проявление.
+                    .transition(.opacity)
+            } else {
+                MessageFeed()
+                    .environment(\.openURL, OpenURLAction { url in
+                        guard url.scheme == FeedSource.chunkScheme, let id = url.host else { return .systemAction }
+                        chunk = model.source(ofChunk: id)
+                        return .handled
+                    })
+                    .contentShape(Rectangle())
+                    .onTapGesture { Keyboard.hide() }
+                    // Свой экземпляр ленты на каждый чат: позиция прокрутки не переносится.
+                    .id(model.activeChatID)
+                    // Переход между чатами: прежний уходит сразу, текст нового быстро проступает сам
+                    // (`FeedEntrance` в `MessageFeed`). Две ленты разом, одна сквозь другую, здесь не рисуются.
+                    .transition(.identity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: model.activeChatID)
+        // Закрытие клавиатуры привязано только к содержимому, не к контейнеру панелей.
+        .softEdgeBar(edge: .top, tint: Theme.canvas, hasScrollContent: model.activeChatID != nil) {
+            VStack(spacing: 0) {
+                header
+                if model.offline {
+                    OfflineBanner()
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: model.activeChatID != nil) {
+            // Привязка замыканиями: набор текста перерисовывает только капсулу, а не весь экран.
+            ComposerBar(text: Binding(get: { model.composerText }, set: { model.composerText = $0 }),
+                        focused: $composerFocused, onCost: { costChat = CostChat(id: $0) })
+                // В новом чате капсула проявляется после логотипа; в открытом чате стоит всегда.
+                // (только при запуске: при переходе из открытого чата капсула уже на экране и не мигает).
+                .opacity(capsuleArrived ? 1 : 0)
+                .offset(y: capsuleArrived ? 0 : 12)
+                .animation(.spring(response: 0.5, dampingFraction: 0.86).delay(0.4), value: capsuleArrived)
+        }
+        .onAppear {
+            // Один раз за запуск: при возврате из студии или «Недавних» экран создаётся заново,
+            // и появление с миганием капсулы повторялось бы. В режиме снимков не играем вовсе —
+            // тесты снимают экран через секунду, приветствие к этому времени ещё не доиграно.
+            guard model.activeChatID == nil, model.preview == nil, !Arrival.played else { return }
+            Arrival.played = true
+            playArrival(capsule: true)
+        }
+        .onChange(of: model.activeChatID == nil) { _, fresh in
+            guard fresh else { return }
+            // Новая сессия: следующий вход в любой чат снова играет въезд сообщений.
+            FeedEntry.lastChat = nil
+            if model.preview == nil { playArrival(capsule: false) }
+        }
+        .task(id: model.activeChatID) {
+            model.editing = nil
+            await model.loadThread()
+        }
+        // Картинка — поверх экрана (под ней размыт сам чат); видео — отдельным окном с плеером.
+        .overlay {
+            if let item = model.viewer, !item.isVideo {
+                ImageViewer(item: item) { model.viewer = nil }
+                    .id(item.id)
+            }
+        }
+        .fullScreenCover(item: Binding(get: { model.viewer?.isVideo == true ? model.viewer : nil },
+                                       set: { bound.viewer = $0 })) { item in
+            if case .video(_, let url) = item.source {
+                VideoViewer(url: url)
+            }
+        }
+        .sheet(isPresented: $showParameters) {
+            ModelSettingsSheet()
+        }
+        .sheet(isPresented: $showBranches) {
+            BranchesSheet()
+        }
+        .sheet(item: $chunk) { KnowledgeSourceSheet(source: $0) }
+        .sheet(item: $costChat) { chat in
+            ChatCostSheet(chatID: chat.id)
+        }
+        .chatActions(renaming: $renaming, deleting: $deleting)
+        .confirmationDialog(model.pendingDelete?.isUser == true ? "Удалить сообщение?" : "Удалить ответ?",
+                            isPresented: Binding(get: { model.pendingDelete != nil },
+                                                 set: { if !$0 { model.pendingDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("Удалить", role: .destructive) {
+                if let message = model.pendingDelete {
+                    Task { await model.deleteMessage(message) }
+                }
+                model.pendingDelete = nil
+            }
+            Button("Отмена", role: .cancel) { model.pendingDelete = nil }
+        }
+        .onAppear {
+            if [.parameters, .nano, .omni, .phoneParameters].contains(model.preview) { showParameters = true }
+            if model.preview == .branches { showBranches = true }
+            if model.preview == .cost, let id = model.activeChatID { costChat = CostChat(id: id) }
+        }
+    }
+
+    /// Шапка как у Claude (замер 16.11.2026): стеклянные кнопки 44 pt в 20 pt от краёв, центр — в 22 pt
+    /// ниже безопасной зоны. Слева меню; в открытой сессии справа «Новая сессия» и «⋯» в общей капсуле;
+    /// в новой — «Настройки модели» и призрак «Инкогнито»; в режиме инкогнито — заголовок
+    /// «Инкогнито» и светлый круг с призраком (нажатие выходит из режима). Названия сессии нет.
+    private var header: some View {
+        let incognito = model.incognitoMode
+        return ZStack {
+            if incognito {
+                Text("Инкогнито")
+                    .font(.system(size: TextSize.body, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .transition(.opacity)
+                    .accessibilityIdentifier("chat.incognitoTitle")
+            }
+            HStack(spacing: 8) {
+                CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
+                Spacer()
+                if let chat = model.activeChat, !chat.temporary {
+                    openChatCapsule(chat)
+                        .transition(.opacity.combined(with: .scale(scale: 0.86, anchor: .trailing)))
+                } else if !incognito {
+                    newChatCapsule
+                        .transition(.opacity.combined(with: .scale(scale: 0.86, anchor: .trailing)))
+                } else {
+                    incognitoButton
+                        .transition(.opacity.combined(with: .scale(scale: 0.86, anchor: .trailing)))
+                }
+            }
+        }
+        .animation(Theme.spring, value: model.activeChatID == nil)
+        .animation(Theme.spring, value: incognito)
+        .padding(.horizontal, Theme.headerInset)
+        .frame(height: Theme.headerButton)
+    }
+
+    /// Открытая сессия: «Новая сессия» и «⋯» в общей стеклянной капсуле (у Claude ~97×44 pt).
+    private func openChatCapsule(_ chat: ChatSummary) -> some View {
+        HStack(spacing: 0) {
+            headerIcon(label: "Новая сессия", action: { model.activeChatID = nil }) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: Theme.headerGlyph, weight: .regular))
+                    // Квадрат «карандаша» тяжелее слева-снизу: оптическая поправка к центру половины капсулы.
+                    .offset(x: 1.5, y: -1)
+            }
+            Menu {
+                Button {
+                    openParameters()
+                } label: {
+                    Label("Настройки модели", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    Keyboard.hide()
+                    showBranches = true
+                } label: {
+                    Label("Ветки сессии", systemImage: "arrow.triangle.branch")
+                }
+                // Как «Стоимость» в меню чата на сайте: журнал токенов облачных моделей по ценам с сайта.
+                if Prices.shown {
+                    Button {
+                        Keyboard.hide()
+                        costChat = CostChat(id: chat.id)
+                    } label: {
+                        Label("Стоимость", systemImage: "dollarsign.circle")
+                    }
+                }
+                Divider()
+                ChatMenuItems(chat: chat, onRename: { renaming = chat }, onDelete: { deleting = chat })
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: Theme.headerGlyph, weight: .medium))
+                    .foregroundStyle(Theme.ink.opacity(0.92))
+                    .frame(width: 48, height: Theme.headerButton)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Ещё")
+            .accessibilityIdentifier("chat.more")
+        }
+        .glassChrome(Capsule())
+    }
+
+    /// Новая сессия: «Настройки модели» и призрак «Инкогнито» в общей капсуле.
+    private var newChatCapsule: some View {
+        HStack(spacing: 0) {
+            headerIcon(label: "Настройки модели", action: { openParameters() }) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: Theme.headerGlyph - 1, weight: .regular))
+            }
+            .accessibilityIdentifier("chat.parameters")
+            headerIcon(label: "Инкогнито", action: { model.toggleIncognito() }) {
+                GhostGlyph(lineWidth: 1.5)
+                    .frame(width: 17, height: 19)
+            }
+            .accessibilityIdentifier("chat.incognito")
+        }
+        .glassChrome(Capsule())
+    }
+
+    /// Режим «Инкогнито»: светлый круг с призраком, как у Claude; нажатие выходит из режима.
+    private var incognitoButton: some View {
+        Button {
+            model.toggleIncognito()
+        } label: {
+            GhostGlyph(lineWidth: 1.6)
+                .frame(width: 17, height: 19)
+                .foregroundStyle(Theme.buttonPrimaryText)
+                .frame(width: Theme.headerButton, height: Theme.headerButton)
+                .glassChrome(Circle(), tint: Theme.buttonPrimary)
+                .contentShape(Circle())
+        }
+        .glassPressStyle()
+        .accessibilityLabel(model.activeChatID == nil ? "Выключить инкогнито" : "Закрыть сессию инкогнито")
+        .accessibilityIdentifier("chat.incognitoOff")
+    }
+
+    /// Половина капсулы шапки: 48×44, глиф ~18 pt.
+    private func headerIcon<Glyph: View>(label: String, action: @escaping () -> Void,
+                                        @ViewBuilder content: () -> Glyph) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            content()
+                .foregroundStyle(Theme.ink.opacity(0.92))
+                .frame(width: 48, height: Theme.headerButton)
+                .contentShape(Rectangle())
+        }
+        .glassPressStyle()
+        .accessibilityLabel(label)
+    }
+
+    private func openParameters() {
+        Keyboard.hide()
+        Haptics.tap()
+        showParameters = true
+    }
+
+    /// Приветствие новой сессии; в режиме «Инкогнито» — призрак и пояснение, как у Claude.
+    private var welcome: some View {
+        ZStack {
+            if model.incognito {
+                VStack(spacing: 16) {
+                    GhostGlyph(filled: true)
+                        .frame(width: 30, height: 33)
+                        .foregroundStyle(Theme.ink)
+                    Text("Сессия без истории")
+                        .font(.system(size: TextSize.note))
+                        .foregroundStyle(Theme.muted)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 8)
+                .accessibilityIdentifier("chat.incognitoWelcome")
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            } else {
+                // С клавиатурой («Вместе с клавиатурой», выбрано пользователем 23.11.2026) логотип и приветствие
+                // остаются: стоят по центру свободного места, поднимаются с ним и чуть уменьшаются. Ничего не гаснет
+                // и не подменяется — прежний переезд приветствия в поле ввода требовал совпадения двух текстов.
+                VStack(spacing: 12) {
+                    Wordmark(size: 30, shown: arrived)
+                    GreetingLine(text: Self.greeting(model), shown: arrived)
+                }
+                .scaleEffect(typing ? 0.92 : 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .animation(Theme.keyboardMorph, value: typing)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.22), value: model.incognito)
+    }
+
+    /// Печатают в новой сессии: приветствие чуть уменьшается.
+    private var typing: Bool { composerFocused && !model.incognito }
+
+    /// Появление нового чата «Восход»: волна, из-за неё луна, имя, приветствие по словам, капсула
+    /// проявляется и чуть поднимается. Прячем без анимации, показываем следующим тактом — тогда
+    /// отложенные анимации играют только на появление.
+    private func playArrival(capsule: Bool) {
+        var instant = Transaction()
+        instant.disablesAnimations = true
+        withTransaction(instant) {
+            arrived = false
+            if capsule { capsuleArrived = false }
+        }
+        DispatchQueue.main.async {
+            arrived = true
+            capsuleArrived = true
+        }
+    }
+
+    static func greeting(_ model: AppModel) -> String {
+        if let actor = model.activeActor { return actor.greeting.isEmpty ? actor.name : actor.greeting }
+        guard let name = model.user?.shownName, !name.isEmpty else { return "Чем займёмся?" }
+        return "Чем займёмся, \(name)?"
+    }
+}
+
+/// Сессия для окна «Стоимость» (`sheet(item:)`).
+struct CostChat: Identifiable {
+    let id: String
+}
+
+/// Появление нового чата при запуске уже сыграно (см. `ChatScreen.playArrival`).
+enum Arrival {
+    static var played = false
+}
+
+/// Приветствие нового чата: при появлении проступает по словам. Если слова в строку не помещаются
+/// (длинное имя) — обычный текст в несколько строк, проявляется целиком.
+private struct GreetingLine: View {
+    let text: String
+    let shown: Bool
+
+    var body: some View {
+        let words = text.split(separator: " ").map(String.init)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 5.5) {
+                ForEach(words.indices, id: \.self) { index in
+                    Text(words[index])
+                        .opacity(shown ? 1 : 0)
+                        .animation(.easeOut(duration: 0.4).delay(0.6 + Double(index) * 0.12), value: shown)
+                }
+            }
+            .fixedSize()
+            Text(text)
+                .multilineTextAlignment(.center)
+                .opacity(shown ? 1 : 0)
+                .animation(.easeOut(duration: 0.4).delay(0.6), value: shown)
+        }
+        .font(Theme.display(21))
+        .foregroundStyle(Theme.muted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+}
+
+/// Поле ввода, как у Claude. Без клавиатуры — строка-капсула: «+», подсказка, микрофон, «Отправить».
+/// С клавиатурой (или когда уже есть текст и вложения) — карточка в две строки: сверху текст,
+/// снизу «+», модель, микрофон и «Отправить»; пока модель отвечает — «Стоп», а набранный вопрос
+/// встаёт в очередь.
+struct ComposerBar: View {
+    @Environment(AppModel.self) private var model
+    @Binding var text: String
+    @Binding var focused: Bool
+    let onCost: (String) -> Void
+    @State private var showModels = false
+    @State private var showPhotos = false
+    @State private var showCamera = false
+    @State private var showFiles = false
+    @State private var showTools = false
+    /// Что выбрали в меню «+»: открывается, когда меню закрылось.
+    @State private var pendingSource: ComposerToolsSheet.Source?
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var dictation = Dictation()
+    /// Окно моделей открыли при клавиатуре: карточка не складывается в строку, пока оно открыто,
+    /// а с его закрытием клавиатура возвращается (просьба пользователя 18.11.2026).
+    @State private var returnFocus = false
+    /// Подпись чипа, замороженная на время окна выбора: под окном смену не видно, поэтому новая
+    /// подпись встаёт после его закрытия, с анимацией (`chipMotion`).
+    @State private var heldChip: ChipLabel?
+    /// Ошибка неушедшего сообщения, которое вернулось в поле целиком: пока плашка показывает её,
+    /// в плашке есть «Повторить».
+    @State private var retryError: String?
+    @State private var showContext = false
+    @State private var showModelSettings = false
+
+    /// Смена модели из окна выбора — «счётчик уровня» (выбор пользователя 23.11.2026): название
+    /// перетекает через размытие, уровень прокручивается, ширина чипа идёт той же пружиной.
+    private static let chipMotion = Animation.spring(response: 0.42, dampingFraction: 0.72)
+    /// Пауза после начала закрытия окна, чтобы смена пришлась на уже открывшийся чип.
+    private static let chipDelay: Duration = .milliseconds(180)
+
+    /// Модель телефона читает текст, код и документы: их текст достаёт сам телефон.
+    private static let phoneTypes: [UTType] = {
+        var types: [UTType] = [.text, .plainText, .sourceCode, .json, .xml, .commaSeparatedText, .html, .rtf, .pdf,
+                               .png, .jpeg, .webP, .heic]
+        for kind in ["md", "markdown", "docx", "xlsx", "csv", "log", "yaml", "yml", "toml", "ini"] {
+            if let type = UTType(filenameExtension: kind) { types.append(type) }
+        }
+        return types
+    }()
+
+    private var fileTypes: [UTType] {
+        let id = model.activeModelID
+        if PhoneModelID.isPhone(id) { return Self.phoneTypes }
+        // UTType для редких расширений создаём только при открытии «Файлов», а не при каждом вводе.
+        guard showFiles else { return [.data] }
+        return [.text, .sourceCode, .json, .xml] + AttachmentPrep.extensions(for: id).sorted().compactMap { UTType(filenameExtension: $0) }
+    }
+
+    private var attachmentProblem: String? {
+        model.editing == nil ? AttachmentPrep.problem(model.draftAttachments, model: model.activeModelID) : nil
+    }
+
+    private var hasText: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (model.editing == nil && !model.draftPastes.isEmpty)
+    }
+
+    private var canSend: Bool {
+        if model.attachmentsBusy || attachmentProblem != nil || model.branchBusy { return false }
+        if let id = model.activeChatID, model.threadChatID != id || model.threadState == .loading { return false }
+        if let editing = model.editing { return hasText || !editing.attachments.isEmpty }
+        return hasText || !model.draftAttachments.isEmpty
+    }
+
+    /// Карточка в две строки — когда печатают или уже есть что отправить; иначе строка-капсула.
+    private var expanded: Bool {
+        focused || hasText || model.editing != nil || !model.draftAttachments.isEmpty
+            || model.attachmentsBusy || dictation.active || returnFocus
+    }
+
+    /// Подпись чипа целиком: модель и уровень рассуждений. Смена не из окна выбора (другая сессия)
+    /// не анимируется — новая подпись встаёт сразу (просьба пользователя 22.11.2026).
+    private var chipText: String { model.activeModelName + "·" + (reasoning.text ?? "") }
+
+    private var liveChip: ChipLabel {
+        let id = model.activeModelID
+        let thinking = reasoning
+        var label = ChipLabel(modelID: id, name: model.activeModelName, short: model.activeModelName, level: thinking.text, bulb: thinking.toggle)
+        guard PhoneModelID.isPhone(id) else { return label }
+        let file = PhoneModelID.file(of: id)
+        if label.name == PhoneModelNames.display(id) { label.short = PhoneModelNames.title(file) }
+        if model.phone.loadingFile == file {
+            label.memory = .loading
+        } else {
+            label.memory = model.phone.loadedFile == file ? .ready : .away
+        }
+        return label
+    }
+
+    /// От чего зависит занятость контекста: поменялось — кружок пересчитывается.
+    private var contextKey: [String] {
+        [model.activeChatID ?? "", model.activeModelID, model.activeBranchID, String(model.summaryRevision),
+         model.panelChoice?.level ?? "", String(model.thread.count), model.activeLive == nil ? "" : "live",
+         model.threadState == .loaded ? "loaded" : "", model.phone.loadedFile ?? "", String(model.phone.contextSize)]
+    }
+
+    /// Окно выбора закрывается — замороженная подпись отпускается с анимацией.
+    private func releaseChip() {
+        Task {
+            try? await Task.sleep(for: Self.chipDelay)
+            guard !showModels else { return }
+            withAnimation(Self.chipMotion) { heldChip = nil }
+        }
+    }
+
+    var body: some View {
+        let live = model.activeLive
+        let expanded = self.expanded
+        // Низ строки-капсулы — ровно по безопасной зоне, как у Claude (замер: 34 pt от низа экрана).
+        let resting: CGFloat = Screen.bottomInset > 0 ? 0 : 8
+        VStack(spacing: 8) {
+            if let problem = attachmentProblem {
+                Text(problem)
+                    .font(.system(size: TextSize.note))
+                    .foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let error = model.sendError {
+                errorBanner(error, onRetry: canRetry(error) ? submit : nil)
+            }
+            if let problem = dictation.problem {
+                errorBanner(problem, onClose: { dictation.problem = nil })
+            }
+            ForEach(model.activeQueue) { item in
+                queuedRow(item)
+            }
+            VStack(spacing: 0) {
+                card(live: live, expanded: expanded)
+                if Prices.shown || model.preview == .cost, let chat = model.activeChat, !chat.temporary, !model.offline {
+                    SessionCostBadge(chat: chat, open: onCost)
+                        .id(chat.id)
+                }
+            }
+        }
+        .padding(.horizontal, expanded ? 8 : 15)
+        .padding(.top, 6)
+        .padding(.bottom, focused ? 8 : (expanded ? 2 : resting))
+        // Размытием под капсулой управляет softEdgeBar родительского экрана.
+        .animation(Theme.keyboardMorph, value: expanded)
+        .animation(Theme.keyboardMorph, value: focused)
+        .animation(.easeOut(duration: 0.15), value: canSend)
+        .animation(.easeOut(duration: 0.18), value: model.sendError)
+        .animation(.easeOut(duration: 0.18), value: model.draftAttachments)
+        .animation(.easeOut(duration: 0.18), value: model.activeQueue)
+        .sheet(isPresented: $showModels, onDismiss: confirmFocus) {
+            ModelPickerSheet(height: model.panel.layout.height)
+        }
+        // Окно начало закрываться — клавиатура возвращается сразу, вместе с его уходом.
+        .onChange(of: showModels) { _, open in
+            guard !open else { return }
+            if returnFocus { focused = true }
+            releaseChip()
+        }
+        .sheet(isPresented: $showTools, onDismiss: openPending) {
+            ComposerToolsSheet { source in pendingSource = source }
+        }
+        .sheet(isPresented: $showContext, onDismiss: confirmFocus) {
+            ContextSheet()
+        }
+        .sheet(isPresented: $showModelSettings) {
+            ModelSettingsSheet()
+        }
+        .onChange(of: showContext) { _, open in
+            if !open, returnFocus { focused = true }
+        }
+        // Поставили курсор — модель телефона грузится, пока пишется вопрос.
+        .onChange(of: focused) { _, focused in
+            if focused { model.phone.preload(model.activeModelID) }
+        }
+        .task(id: contextKey) {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            await model.measureContext()
+        }
+        // Закончили с «+» — капсула поднимается вместе с клавиатурой (просьба пользователя 18.11.2026):
+        // сразу, как меню начало уходить, а если из него открыли камеру, «Фото» или «Файлы» — после них.
+        .onChange(of: showTools) { _, open in
+            if !open, returnFocus, pendingSource == nil { focused = true }
+        }
+        .onChange(of: showPhotos) { _, open in if !open { finishTools() } }
+        .onChange(of: showFiles) { _, open in if !open { finishTools() } }
+        .onChange(of: showCamera) { _, open in if !open { finishTools() } }
+        .photosPicker(isPresented: $showPhotos, selection: $picked, matching: .images)
+        .fileImporter(isPresented: $showFiles,
+                      allowedContentTypes: fileTypes,
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result {
+                Task { await model.addFiles(urls) }
+            }
+        }
+        // Модель дописала ответ (или открыт другой чат) — уходит следующий вопрос из очереди.
+        .onChange(of: model.queueDestination, initial: true) { _, ready in
+            if ready != nil { model.runQueue() }
+        }
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker { image in
+                showCamera = false
+                if let image { Task { await model.addCamera(image) } }
+            }
+            .ignoresSafeArea()
+        }
+        .onAppear {
+            if [.models, .phoneModels, .phoneSettings, .phoneMemory, .actors].contains(model.preview) { showModels = true }
+            if model.preview == .tools { showTools = true }
+            if model.preview == .context { showContext = true }
+            if model.preview == .phoneLoading { focused = true }
+        }
+        .onChange(of: model.draftKey) { _, _ in dictation.stop() }
+        .onChange(of: model.editing) { _, message in
+            if message != nil { focused = true }
+        }
+        .onChange(of: picked) { _, items in
+            guard !items.isEmpty else { return }
+            picked = []
+            Task { await model.addPhotos(items) }
+        }
+    }
+
+    // Размеры сняты со снимков приложения Claude на этом же iPhone (3 px = 1 pt):
+    // строка — высота 50, кнопки 36 с полем 7–8; карточка с клавиатурой — высота 96,
+    // текст 16 pt сверху (поле 16), ряд кнопок 36 снизу (поле 7).
+    private func card(live: AppModel.LiveState?, expanded: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : 25, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            if model.editing != nil {
+                editBanner
+                    .padding(.horizontal, 8)
+                    .padding(.top, 6)
+            } else if !model.draftAttachments.isEmpty || !model.draftPastes.isEmpty || model.attachmentsBusy {
+                DraftAttachmentStrip()
+                    .padding(.horizontal, 10)
+                    .padding(.top, 10)
+            }
+            // Одно и то же поле в обоих видах (меняются только отступы) — фокус не теряется.
+            ZStack(alignment: .bottom) {
+                ComposerInput(text: $text, focused: $focused, placeholder: placeholder,
+                              maximumLines: expanded ? 8 : 1, onPaste: model.editing == nil ? { model.draftPastes.append($0) } : nil)
+                    .overlay(alignment: .topLeading) {
+                        if text.isEmpty {
+                            Text(placeholder)
+                                .font(.system(size: TextSize.reading))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                                // Новая подсказка (правка сообщения, открытая сессия) въезжает сверху.
+                                .id(placeholder)
+                                .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: -16)),
+                                                        removal: .opacity))
+                        }
+                    }
+                    // UIKit уже показывает первый символ — подсказка не должна таять поверх него.
+                    .animation(nil, value: text.isEmpty)
+                    // Пока поле не в фокусе, текст подсказки не ловит касания: иначе палец «таскал»
+                    // её вверх-вниз (внутренняя прокрутка поля). Нажатие ловит подложка карточки.
+                    .allowsHitTesting(focused)
+                    .padding(.leading, expanded ? 13 : (model.panel.layout.tools.contains(.attach) ? 58 : 18))
+                    .padding(.trailing, expanded ? 13 : (model.panel.layout.tools.contains(.mic) ? 96 : 54))
+                    .padding(.top, expanded ? 16 : 15.5)
+                    .padding(.bottom, expanded ? 61 : 15.5)
+                    .accessibilityIdentifier("chat.input")
+                controls(live: live, expanded: expanded)
+            }
+        }
+        // Подложка ставит фокус. Она под кнопками, поэтому нажатие «Отправить» не возвращает клавиатуру.
+        .background {
+            shape.fill(expanded ? Theme.capsuleOpen : Theme.capsule)
+                .onTapGesture { focused = true }
+        }
+        .overlay(shape.strokeBorder(Theme.capsuleLine).allowsHitTesting(false))
+        .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+    }
+
+    /// На узкой капсуле оставляем место для остановки и отправки даже с шестью инструментами.
+    private func controls(live: AppModel.LiveState?, expanded: Bool) -> some View {
+        var tools = model.panel.layout.tools
+        // Если панель изменили во время диктовки, кнопка остановки нужна до её завершения.
+        if dictation.active && !tools.contains(.mic) { tools.append(.mic) }
+        let dense = tools.count > 4 || (live != nil && hasText)
+        return HStack(spacing: expanded && dense ? 4 : 8) {
+            if expanded {
+                ForEach(tools, id: \.self) { tool in
+                    switch tool {
+                    case .model:
+                        modelButton
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .transition(.opacity)
+                    case .attach:
+                        if model.editing == nil { attachButton }
+                    case .mic:
+                        if model.editing == nil { micButton }
+                    case .context:
+                        if let share = model.activeContext?.fraction { contextButton(share, compact: dense) }
+                    case .search:
+                        if !ChatParameters.isNano(model.activeModelID) { searchMenu }
+                    case .reasoning:
+                        if !model.panelLevels(model.activeModelID).isEmpty { levelMenu }
+                    }
+                }
+            } else {
+                if tools.contains(.attach) { attachButton }
+                Spacer(minLength: 4)
+                if tools.contains(.mic) { micButton }
+            }
+            if live != nil {
+                roundAction(symbol: "stop.fill", label: "Остановить ответ", style: .stop,
+                            active: live?.stopping != true) {
+                    Task { await model.stop() }
+                }
+                if model.editing == nil && (hasText || !model.draftAttachments.isEmpty) {
+                    roundAction(symbol: "arrow.up", label: "Добавить в очередь", style: .send,
+                                active: canSend, action: submit)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            } else {
+                roundAction(symbol: model.editing == nil ? "arrow.up" : "checkmark",
+                            label: model.editing == nil ? "Отправить" : "Сохранить правку",
+                            style: canSend ? .send : .idle, active: canSend, action: submit)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 7)
+    }
+
+    private var searchMenu: some View {
+        let id = model.activeModelID
+        let title = ChatParameters.usesGoogleSearch(id) ? "Google Search" : "Веб-поиск"
+        return Menu {
+            Picker(title, selection: Binding(get: { model.activeSearchMode }, set: { value in
+                Haptics.tap()
+                Task { await model.setSearchMode(value) }
+            })) {
+                ForEach(ChatParameters.searchModes) { Text($0.label).tag($0.value) }
+            }
+        } label: {
+            toolIcon("globe", active: model.activeSearchMode == "forced")
+                .opacity(model.activeSearchMode == "disabled" ? 0.55 : 1)
+        }
+        .disabled(model.activeChatID != nil && model.activeChatID.flatMap { model.chatMeta[$0] } == nil)
+        .accessibilityIdentifier("composer.search")
+    }
+
+    private var levelMenu: some View {
+        let id = model.activeModelID
+        return Menu {
+            Picker("Рассуждения", selection: Binding(get: { model.panelLevel }, set: { value in
+                Haptics.selection()
+                Task { await model.setPanelLevel(value, modelID: id) }
+            })) {
+                ForEach(model.panelLevels(id)) { Text($0.label).tag($0.value) }
+            }
+            if model.panelChoice != nil {
+                Button("По настройкам модели") { model.panelChoices[model.activeChatID ?? ""] = nil }
+            }
+        } label: {
+            toolIcon("lightbulb", active: !["off", "none"].contains(model.panelLevel))
+        }
+        .accessibilityIdentifier("composer.reasoning")
+    }
+
+    private func toolIcon(_ name: String, active: Bool) -> some View {
+        Image(systemName: name)
+            .font(.system(size: IconSize.action)).foregroundStyle(active ? Theme.accent : Theme.ink)
+            .frame(width: 36, height: 36)
+            .background(active ? Theme.accent.opacity(0.16) : Theme.capsuleControl, in: Circle())
+            .modifier(ControlHit(size: 36))
+    }
+
+    /// «Повторить» в плашке — когда в поле снова то же неушедшее сообщение и его можно отправить.
+    private func canRetry(_ error: String) -> Bool {
+        retryError == error && canSend && model.activeLive == nil && model.editing == nil
+    }
+
+    /// Плашка ошибки: касание по ней или крестик прячут её; у неушедшего сообщения есть «Повторить».
+    private func errorBanner(_ error: String, onRetry: (() -> Void)? = nil,
+                             onClose: (() -> Void)? = nil) -> some View {
+        let close = {
+            if let onClose { onClose() } else { model.sendError = nil }
+        }
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+        return HStack(spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: "exclamationmark.circle")
+                Text(error)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.system(size: TextSize.note))
+            .foregroundStyle(Theme.danger)
+            .padding(.vertical, 12)
+            if let onRetry {
+                Button(action: onRetry) {
+                    Text("Повторить")
+                        .font(.system(size: TextSize.note, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(Theme.fill, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle())
+                .accessibilityIdentifier("composer.retry")
+            }
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: IconSize.badge, weight: .semibold))
+                    .foregroundStyle(Theme.muted)
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Скрыть сообщение")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 2)
+        .background(Theme.surface, in: shape)
+        .contentShape(shape)
+        .onTapGesture(perform: close)
+        .transition(.opacity)
+    }
+
+    private var editBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "pencil")
+                .font(.system(size: IconSize.inline, weight: .medium))
+            Text("Правка сообщения")
+                .font(.system(size: TextSize.caption, weight: .medium))
+            Spacer(minLength: 8)
+            Button {
+                model.editing = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: IconSize.badge, weight: .semibold))
+                    .frame(width: 44, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+            .accessibilityLabel("Отменить правку")
+        }
+        .foregroundStyle(Theme.muted)
+        .padding(.leading, 6)
+    }
+
+    private var attachButton: some View {
+        Button {
+            // Карточка ввода держится, пока открыто меню, а после него возвращается клавиатура.
+            returnFocus = true
+            Keyboard.hide()
+            Haptics.tap()
+            showTools = true
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: IconSize.row, weight: .light))
+                .foregroundStyle(Theme.ink.opacity(0.9))
+                .frame(width: 36, height: 36)
+                .background(Theme.capsuleControl, in: Circle())
+                .modifier(ControlHit(size: 36))
+        }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityLabel("Вложения и инструменты")
+        .accessibilityIdentifier("composer.tools")
+    }
+
+    /// Окно ушло совсем. Фокус ставится ещё в начале его ухода, но поле ждёт лишь ~1,2 с (`ComposerInput.retryFocus`):
+    /// если окно закрывалось дольше, клавиатура возвращается здесь.
+    private func confirmFocus() {
+        // Уже открыли следующее окно — клавиатуру вернёт оно.
+        guard !showModels, !showTools, !showContext else { return }
+        if returnFocus { focused = true }
+        returnFocus = false
+    }
+
+    /// Открытый из меню «+» выбор фото, камера или файлы закрылись: клавиатура обратно.
+    private func finishTools() {
+        guard returnFocus else { return }
+        returnFocus = false
+        focused = true
+    }
+
+    private func openPending() {
+        guard let source = pendingSource else {
+            // Меню закрыли без камеры/фото/файлов.
+            confirmFocus()
+            return
+        }
+        pendingSource = nil
+        switch source {
+        case .camera: showCamera = true
+        case .photo: showPhotos = true
+        case .file: showFiles = true
+        }
+    }
+
+    /// Вопрос в очереди над полем ввода: отменить или (если не ушёл) повторить.
+    private func queuedRow(_ item: QueuedMessage) -> some View {
+        let title = item.text.isEmpty ? item.attachments.first?.name ?? "Вложение" : item.text
+        let sameBranch = model.activeBranchID == item.branch
+        let label = !sameBranch ? "В другой ветке" : item.failed ? "Не ушло" : "В очереди"
+        return HStack(spacing: 8) {
+            Image(systemName: item.failed ? "exclamationmark.circle" : "clock")
+                .font(.system(size: IconSize.inline, weight: .medium))
+            Text("\(label): «\(title)»")
+                .font(.system(size: TextSize.caption))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if item.failed {
+                Button {
+                    guard text.isEmpty, model.draftAttachments.isEmpty, model.draftPastes.isEmpty, model.editing == nil else { return }
+                    model.cancelQueued(item)
+                    model.sendError = nil
+                    text = item.text
+                    model.draftAttachments = item.attachments
+                    focused = true
+                } label: {
+                    Image(systemName: "pencil").frame(width: 38, height: 40).contentShape(Rectangle())
+                }
+                .disabled(!text.isEmpty || !model.draftAttachments.isEmpty || !model.draftPastes.isEmpty || model.editing != nil || model.attachmentsBusy)
+                Button {
+                    model.retryQueued(item)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: IconSize.inline, weight: .semibold))
+                        .frame(width: 44, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .disabled(!sameBranch)
+                .accessibilityLabel("Повторить")
+            }
+            Button {
+                model.cancelQueued(item)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: IconSize.badge, weight: .semibold))
+                    .frame(width: 44, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Убрать из очереди")
+        }
+        .foregroundStyle(item.failed ? Theme.danger : Theme.muted)
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .frame(minHeight: 40)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Theme.line))
+        .accessibilityIdentifier("composer.queued")
+        .transition(.opacity)
+    }
+
+    /// Подсказка в пустом поле. Без имени модели: «Ответьте Gemini 4 Hydrogen» читалось криво
+    /// (замечание пользователя 13.11.2026); модель и так видна на чипе.
+    private var placeholder: String {
+        if model.editing != nil { return "Исправьте сообщение" }
+        guard model.activeChatID == nil else { return "Напишите сообщение" }
+        return "Спросите что-нибудь"
+    }
+
+    /// Рассуждения рядом с названием модели: уровень словом («Средний») или «вкл/выкл» — лампочкой.
+    private var reasoning: (text: String?, toggle: Bool) {
+        let id = model.activeModelID
+        if let choice = model.panelChoice {
+            return (model.panelLevelName(choice), false)
+        }
+        let config = model.activeConfig
+        if PhoneModelID.isPhone(id) {
+            return (config["thinking"] as? Bool) == true ? ("Рассуждения", true) : (nil, false)
+        }
+        switch model.settings.reasoning(id) {
+        case .toggle:
+            return (config["thinking"] as? Bool) ?? true ? ("Рассуждения", true) : (nil, false)
+        case .levels(let levels):
+            let value = ChatParameters.level(id, config: config)
+            return (levels.first { $0.value == value }?.label, false)
+        case nil:
+            return (nil, false)
+        }
+    }
+
+    private var modelButton: some View {
+        let live = liveChip
+        var shown = heldChip ?? live
+        // Точка и ход загрузки — всегда настоящие: замораживаются только название и уровень.
+        shown.memory = live.memory
+        return Button {
+            // Состояние читается текущее (не снятое при отрисовке): капсула уже свернулась —
+            // значит, это касание по тающему чипу, и оно должно открыть клавиатуру.
+            guard self.expanded else { focused = true; return }
+            returnFocus = focused
+            heldChip = live
+            Keyboard.hide()
+            Haptics.tap()
+            showModels = true
+        } label: {
+            // Сначала убираем квантование. Если места всё ещё мало, переносим уровень
+            // под название в пределах тех же 36 pt: с аватаром от «Qwen4» оставалось «Qw…».
+            ViewThatFits(in: .horizontal) {
+                ModelChip(label: shown, name: shown.name).fixedSize()
+                if shown.short != shown.name {
+                    ModelChip(label: shown, name: shown.short).fixedSize()
+                }
+                ModelChip(label: shown, name: shown.short, compact: true)
+            }
+            // Смена не из окна выбора — без анимации: подпись и ширина чипа встают сразу.
+            // Из окна выбора подпись отпускает `releaseChip`, когда `chipText` уже не меняется.
+            .animation(nil, value: chipText)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .padding(.vertical, -7)
+        }
+        .buttonStyle(PressScaleStyle())
+        .contentShape(.contextMenuPreview, Capsule())
+        // Если блок параметров скрыт, к ним всё равно можно перейти из капсулы.
+        .contextMenu {
+            chipMenu(live.memory)
+        }
+        .layoutPriority(1)
+        .accessibilityLabel("Модель: \(live.name)" + (live.level.map { ", \($0)" } ?? ""))
+        .accessibilityHint("Выбрать модель")
+    }
+
+    @ViewBuilder
+    private func chipMenu(_ memory: ChipLabel.Memory) -> some View {
+        let file = PhoneModelID.file(of: model.activeModelID)
+        switch memory {
+        case .ready:
+            Button("Выгрузить из памяти", systemImage: "power") {
+                Haptics.tap()
+                Task { await model.phone.unload() }
+            }
+            .disabled(model.phone.generating)
+        case .loading:
+            Button("Отменить загрузку", systemImage: "xmark") {
+                Haptics.tap()
+                model.phone.cancelLoad()
+            }
+        case .none: EmptyView()
+        case .away:
+            Button("Загрузить в память", systemImage: "power") {
+                Haptics.tap()
+                Task { await model.loadPhone(file) }
+            }
+            .disabled(model.phone.generating)
+        }
+        Button("Настройки модели", systemImage: "slider.horizontal.3") {
+            Keyboard.hide()
+            showModelSettings = true
+        }
+    }
+
+    /// Кружок контекста с процентами: нажатие открывает окно «Контекст».
+    private func contextButton(_ share: Double, compact: Bool) -> some View {
+        Button {
+            guard self.expanded else { focused = true; return }
+            returnFocus = focused
+            Keyboard.hide()
+            Haptics.tap()
+            showContext = true
+        } label: {
+            HStack(spacing: 5) {
+                ContextRing(share: share, spinning: model.activeChatID.flatMap { model.compacting[$0] } != nil)
+                    .frame(width: 20, height: 20)
+                    // Модель предложила заметку и ждёт решения.
+                    .overlay(alignment: .topTrailing) {
+                        if model.activeChatID.flatMap({ model.contextInfos[$0]?.pending.isEmpty }) == false {
+                            Circle().fill(Theme.accent).frame(width: 7, height: 7).offset(x: 2, y: -2)
+                        }
+                    }
+                if !compact {
+                    Text(ContextSheet.percent(share))
+                        .font(.system(size: TextSize.caption).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .contentTransition(.numericText())
+                        .animation(.easeOut(duration: 0.3), value: share)
+                }
+            }
+            .fixedSize()
+            // Зона нажатия — кружок вместе с процентами, 44 pt по высоте; место в ряду прежнее.
+            .padding(.horizontal, 4)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .padding(.horizontal, -4)
+            .padding(.vertical, -4)
+        }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityLabel("Контекст: \(ContextSheet.percent(share))")
+        .accessibilityIdentifier("composer.context")
+    }
+
+    /// Микрофон: диктовка в поле ввода (речь распознаёт iOS).
+    private var micButton: some View {
+        Button {
+            Task {
+                // Продиктованное остаётся в той сессии, где начали говорить.
+                let place = model.draftKey
+                await dictation.toggle(current: text) { value in
+                    if model.draftKey == place { text = value }
+                }
+            }
+        } label: {
+            Image(systemName: dictation.active ? "waveform" : "mic")
+                .font(.system(size: IconSize.action, weight: .regular))
+                .foregroundStyle(dictation.active ? Theme.accent : Theme.ink.opacity(0.75))
+                .symbolEffect(.variableColor.iterative, isActive: dictation.active)
+                .frame(width: 36, height: 36)
+                .background(dictation.active ? Theme.accent.opacity(0.16) : Theme.capsuleControl, in: Circle())
+                .modifier(ControlHit(size: 36))
+        }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityLabel(dictation.active ? "Остановить диктовку" : "Диктовка")
+        .accessibilityIdentifier("composer.mic")
+    }
+
+    private enum ActionStyle {
+        /// Есть что отправить — коралловая; нечего — светлая с бледной стрелкой; «Стоп» — серая.
+        case send, idle, stop
+    }
+
+    private func roundAction(symbol: String, label: String, style: ActionStyle, active: Bool,
+                             action: @escaping () -> Void) -> some View {
+        let ink: Color = style == .send ? .white : style == .stop ? Theme.ink : Theme.buttonPrimaryText.opacity(0.4)
+        let face: Color = style == .send ? Theme.send : style == .stop ? Theme.capsuleControl : Theme.buttonPrimary
+        return Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: style == .stop ? IconSize.badge : IconSize.action, weight: style == .stop ? .bold : .medium))
+                .foregroundStyle(ink)
+                .frame(width: 36, height: 36)
+                .background(face, in: Circle())
+                .opacity(active || style == .idle ? 1 : 0.5)
+                .modifier(ControlHit(size: 36))
+        }
+        .buttonStyle(PressScaleStyle())
+        .disabled(!active)
+        .accessibilityLabel(label)
+    }
+
+    private func submit() {
+        guard canSend else { return }
+        dictation.stop()
+        // Как у Claude: после отправки клавиатура уходит, капсула сворачивается в строку.
+        returnFocus = false
+        focused = false
+        Keyboard.hide()
+        let typed = text, pastes = model.editing == nil ? model.draftPastes : []
+        let message = LongText.compose(typed, pastes: pastes)
+        let session = model.activeChatID
+        let branch = model.activeBranchID
+        let selectedModel = model.activeModelID
+        if model.activeLive != nil || model.activeSettling != nil, model.editing == nil {
+            // Модель ещё отвечает: вопрос уйдёт сразу после ответа.
+            model.enqueue(message, attachments: model.draftAttachments)
+            text = ""
+            model.draftPastes = []
+            model.draftAttachments = []
+            return
+        }
+        if let editing = model.editing {
+            // Сначала закрываем правку (в поле вернётся отложенный черновик), потом отправляем.
+            model.editing = nil
+            Task {
+                guard model.activeChatID == session, model.activeBranchID == branch, model.activeModelID == selectedModel else { return }
+                let sent = await model.edit(editing, text: message)
+                if !sent, text.isEmpty, model.activeChatID == session { text = message }
+            }
+            return
+        }
+        let files = model.draftAttachments
+        // Не ушедший вопрос возвращается в черновик своей сессии, даже если тем временем открыли другую.
+        let home = model.draftKey
+        let incognito = model.incognitoMode
+        Task {
+            guard model.activeChatID == session, model.activeBranchID == branch, model.activeModelID == selectedModel,
+                  model.incognitoMode == incognito, text == typed, model.draftPastes == pastes, model.draftAttachments == files else { return }
+            text = ""
+            model.draftPastes = []
+            model.draftAttachments = []
+            retryError = nil
+            // Не ушло — текст и вложения возвращаются в поле, вместе с тем, что успели написать.
+            let sent = await model.send(message, attachments: files)
+            if !sent {
+                let rest = model.orphans
+                model.orphans = []
+                // Сессию «Инкогнито» уже закрыли — вопрос уходит вместе с ней.
+                guard home != ComposerDrafts.temporary || model.incognitoMode else { return }
+                let since = model.drafts.text(home), added = model.drafts.attachments(home)
+                let whole = since.isEmpty && added.isEmpty && rest.isEmpty
+                model.drafts.setPastes(pastes + model.drafts.pastes(home), for: home)
+                model.drafts.setText(([typed] + rest.map(\.text) + [since]).filter { !$0.isEmpty }.joined(separator: "\n\n"),
+                                     for: home)
+                model.drafts.setAttachments(files + rest.flatMap(\.attachments) + added, for: home)
+                // «Повторить» отправит то, что в поле, — поэтому только если там одно это сообщение.
+                retryError = whole && home == model.draftKey ? model.sendError : nil
+            }
+        }
+    }
+}
+
+/// Круглая кнопка капсулы: видимый размер `size`, зона нажатия шире и 44 по высоте.
+private struct ControlHit: ViewModifier {
+    let size: CGFloat
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: size + 10, height: 44)
+            .contentShape(Rectangle())
+            .padding(.horizontal, -5)
+            .padding(.vertical, -(44 - size) / 2)
+    }
+}
+
+/// Подпись чипа модели в капсуле: название, рассуждения и — у модели телефона — готова ли она.
+private struct ChipLabel: Equatable {
+    /// Модель телефона: не в памяти, грузится, готова. У остальных точки нет.
+    enum Memory: Equatable {
+        case none, away, loading, ready
+    }
+
+    let modelID: String
+    var name: String
+    /// Название без квантования — когда полное не помещается.
+    var short: String
+    var level: String?
+    /// Рассуждения «вкл/выкл» — лампочкой: слово рядом с кружком контекста не помещается.
+    var bulb = false
+    var memory = Memory.none
+}
+
+/// Чип модели. Ход загрузки читает сам: иначе каждый её процент перерисовывал бы всю капсулу.
+private struct ModelChip: View {
+    @Environment(AppModel.self) private var model
+    let label: ChipLabel
+    let name: String
+    var compact = false
+
+    private var title: some View {
+        Text(name)
+            .fontWeight(.medium)
+            .foregroundStyle(Theme.ink)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .contentTransition(.interpolate)
+    }
+
+    var body: some View {
+        let loading = label.memory == .loading
+        let progress = loading ? model.phone.loadProgress : 0
+        HStack(spacing: 7) {
+            ModelPortrait(modelID: label.modelID, size: 20)
+                .overlay(alignment: .bottomTrailing) {
+                    if label.memory != .none { dot }
+                }
+            if compact, let level = label.level, !label.bulb, !loading {
+                VStack(alignment: .leading, spacing: 0) {
+                    title.font(.system(size: TextSize.caption))
+                    Text(level)
+                        .font(.system(size: TextSize.micro))
+                        .foregroundStyle(Theme.muted)
+                        .lineLimit(1)
+                        .contentTransition(.numericText())
+                }
+            } else {
+                title
+            }
+            if loading {
+                Text(ContextSheet.percent(progress))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.muted)
+                    .fixedSize()
+                    .layoutPriority(1)
+            } else if label.bulb {
+                Image(systemName: "lightbulb")
+                    .font(.system(size: IconSize.inline))
+                    .foregroundStyle(Theme.muted)
+                    .layoutPriority(1)
+            } else if !compact, let level = label.level {
+                Text(level)
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(1)
+                    .contentTransition(.numericText())
+            }
+        }
+        .font(.system(size: TextSize.caption))
+        .padding(.horizontal, compact ? 10 : (label.memory == .none ? 16 : 14))
+        .frame(height: 36)
+        .background {
+            GeometryReader { proxy in
+                Theme.accent.opacity(0.38)
+                    .frame(width: proxy.size.width * progress)
+            }
+            .opacity(loading ? 1 : 0)
+            .background(Theme.capsuleControl)
+            .clipShape(Capsule())
+            .animation(.linear(duration: 0.15), value: progress)
+        }
+    }
+
+    /// Пустая — не загружена, синяя — грузится, зелёная — в памяти.
+    private var dot: some View {
+        ZStack {
+            if label.memory == .ready {
+                Circle().fill(Theme.ready)
+            } else {
+                Circle().strokeBorder(label.memory == .loading ? Theme.accent : Theme.subtle, lineWidth: 1.5)
+            }
+        }
+        .frame(width: 7, height: 7)
+    }
+}
