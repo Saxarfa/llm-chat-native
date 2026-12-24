@@ -7,8 +7,9 @@ struct AgentFeedView: View {
     @State private var scroll = ScrollHolder()
     @State private var pace = AgentScrollPace()
     @State private var atBottom = true
-    /// Сколько последних частей построено: длинная сессия целиком не строится.
-    @State private var limit = Self.portion
+    /// Сколько первых частей не построено: длинная сессия целиком не строится. Начало построенного запоминается: иначе каждая
+    /// новая часть в конце убирала бы верхнюю, и лента прыгала бы у того, кто читает выше.
+    @State private var hidden: Int?
     /// Вход в сессию: текст проступает за 0,1 с, как в чате.
     @State private var entered = false
 
@@ -19,7 +20,7 @@ struct AgentFeedView: View {
     var body: some View {
         let agent = model.agent
         let blocks = agent.blocks
-        let shown = blocks.suffix(limit)
+        let shown = blocks[skip(blocks.count)...]
         GeometryReader { box in
             ScrollViewReader { proxy in
                 ScrollView {
@@ -41,6 +42,12 @@ struct AgentFeedView: View {
                 .onChange(of: box.size.height - box.safeAreaInsets.bottom) { _, _ in
                     guard pace.following else { return }
                     DispatchQueue.main.async { toEnd(animated: true) }
+                }
+                .onChange(of: blocks.count) { _, count in
+                    // У конца ленты лишнее сверху убирается порцией, у читающего выше — никогда.
+                    guard pace.following, count - skip(count) > Self.portion * 2 else { return }
+                    hidden = count - Self.portion
+                    DispatchQueue.main.async { toEnd(animated: false) }
                 }
                 .onChange(of: blocks.last?.id) { _, _ in
                     // Своё сообщение — всегда к концу, даже если лента была отлистана.
@@ -100,7 +107,16 @@ struct AgentFeedView: View {
         .animation(AgentMotion.appear, value: agent.failure)
         .opacity(entered ? 1 : 0)
         .animation(.easeOut(duration: 0.1), value: entered)
-        .onAppear { entered = true }
+        .onAppear {
+            hidden = skip(blocks.count)
+            entered = true
+        }
+    }
+
+    /// Частей могло стать меньше (вернулись к прежнему сообщению) — тогда снова видны последние.
+    private func skip(_ count: Int) -> Int {
+        guard let hidden, hidden < count else { return max(0, count - Self.portion) }
+        return hidden
     }
 
     /// Свой вопрос поднимается от поля ввода, как в чате; готовый ответ сменяет живой без движения.
@@ -154,7 +170,7 @@ struct AgentFeedView: View {
         Haptics.tap()
         pace.following = false
         pace.jumpUntil = Date().addingTimeInterval(0.4)
-        limit += Self.portion
+        hidden = max(0, skip(model.agent.blocks.count) - Self.portion)
         guard let id else { return }
         DispatchQueue.main.async { proxy.scrollTo(id, anchor: .top) }
     }

@@ -35,6 +35,12 @@ enum PhoneFiles {
         return String(text.prefix(maxCharacters))
     }
 
+    /// Файл из вопроса модели ПК: тип главнее имени.
+    fileprivate static func text(_ file: Whole) -> String? {
+        guard file.url.utf8.count <= maxBytes / 3 * 4 + 200, let data = ImageStore.decode(dataURL: file.url) else { return nil }
+        return try? text(data, name: file.kind.map { "файл." + $0 } ?? file.name)
+    }
+
     /// Обычный текст в UTF-8, UTF-16 или Windows-1251; `nil` — это не текст.
     static func plain(_ data: Data) -> String? {
         if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) { return String(data: data, encoding: .utf16) }
@@ -57,6 +63,7 @@ enum PhoneFiles {
         }
         // Текста в файле нет — это скан: читаем картинки страниц.
         let scanned = pages.prefix(maxPages).enumerated().compactMap { index, page -> String? in
+            guard !Task.isCancelled else { return nil }
             let box = page.bounds(for: .mediaBox)
             let scale = 1800 / max(1, max(box.width, box.height))
             let image = page.thumbnail(of: CGSize(width: box.width * scale, height: box.height * scale), for: .mediaBox)
@@ -102,24 +109,79 @@ enum PhoneFiles {
 
     // MARK: - В запросе
 
-    private static let markdown = "data:text/markdown;base64,"
+    /// Файл, который лежит в переписке целиком: так их прикладывают к вопросам моделям ПК.
+    struct Whole: Sendable {
+        let key: String
+        let name: String
+        let kind: String?
+        let url: String
+    }
 
-    private static let cache: NSCache<NSString, NSString> = {
+    private static let office = "data:application/vnd.openxmlformats-officedocument."
+    private static let kinds = [("data:application/pdf;", "pdf"), (office + "wordprocessingml.document;", "docx"),
+                                (office + "spreadsheetml.sheet;", "xlsx"), (office + "presentationml.presentation;", "pptx")]
+
+    private static func store(_ megabytes: Int) -> NSCache<NSString, NSString> {
         let cache = NSCache<NSString, NSString>()
-        cache.totalCostLimit = 8 << 20
+        cache.totalCostLimit = megabytes << 20
         return cache
-    }()
+    }
+
+    private static let cache = store(8)
+    /// Текст из файлов, которые лежат целиком; пустой — прочитать не вышло.
+    private static let texts = store(16)
+
+    /// Файл лежит целиком: текста в переписке у него нет.
+    static func kind(whole url: String) -> String? { kinds.first { url.hasPrefix($0.0) }?.1 }
+
+    private static func name(_ item: [String: Any]) -> String {
+        (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Файл"
+    }
+
+    private static func whole(_ message: [String: Any], _ index: Int, _ item: [String: Any]) -> Whole? {
+        guard item["text"] == nil, let url = item["dataUrl"] as? String, let kind = kind(whole: url) else { return nil }
+        let key = "\((message["id"] as? String) ?? "")|\(index)|\(name(item))|\(url.utf8.count)"
+        return Whole(key: key, name: name(item), kind: kind, url: url)
+    }
+
+    /// Из каких файлов этих сообщений текст ещё не достали.
+    static func unread(_ messages: [[String: Any]]) -> [Whole] {
+        messages.flatMap { message in
+            ((message["attachments"] as? [[String: Any]]) ?? []).enumerated().compactMap { whole(message, $0.offset, $0.element) }
+        }
+        .filter { texts.object(forKey: $0.key as NSString) == nil }
+    }
+
+    /// Достаёт из них текст — один раз, дальше он берётся готовым. Отмена прерывает чтение, недочитанное не запоминается.
+    static func read(_ files: [Whole]) async {
+        for file in files {
+            let work = Task.detached(priority: .userInitiated) { () -> String? in
+                let text = PhoneFiles.text(file) ?? ""
+                return Task.isCancelled ? nil : text
+            }
+            guard let text = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() }) else { return }
+            texts.setObject(text as NSString, forKey: file.key as NSString, cost: text.utf16.count * 2)
+        }
+    }
+
+    /// Текст и код: у вопросов моделям ПК они лежат как `text/plain`, у вопросов телефона — как `text/markdown`.
+    private static func typed(_ url: String) -> String? {
+        guard ["data:text/", "data:application/json;", "data:application/xml;"].contains(where: { url.hasPrefix($0) }),
+              let data = ImageStore.decode(dataURL: url) else { return nil }
+        let text = plain(data) ?? String(decoding: data, as: UTF8.self)
+        return text.utf8.count > maxCharacters ? String(text.prefix(maxCharacters)) : text
+    }
 
     /// Файлы сообщения с их текстом.
     static func contents(_ message: [String: Any]) -> [(name: String, text: String)] {
-        ((message["attachments"] as? [[String: Any]]) ?? []).compactMap { item -> (name: String, text: String)? in
-            let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Файл"
+        ((message["attachments"] as? [[String: Any]]) ?? []).enumerated().compactMap { index, item -> (name: String, text: String)? in
+            let name = name(item)
             if let text = item["text"] as? String {
                 return ("\(name) (текст с фото)", text.isEmpty ? "Текста на фото нет, само изображение модель не видит." : text)
             }
-            guard let url = item["dataUrl"] as? String, url.hasPrefix(markdown),
-                  let data = Data(base64Encoded: String(url.dropFirst(markdown.count))) else { return nil }
-            return (name, String(decoding: data, as: UTF8.self))
+            if let text = (item["dataUrl"] as? String).flatMap(typed) { return (name, text) }
+            guard let file = whole(message, index, item), let text = texts.object(forKey: file.key as NSString) as String? else { return nil }
+            return (name, text.isEmpty ? "Прочитать этот файл не удалось." : text)
         }
     }
 
@@ -131,7 +193,8 @@ enum PhoneFiles {
         let key = "\((message["id"] as? String) ?? "")|\(capacity)|\(question.hashValue)" as NSString
         if let ready = cache.object(forKey: key) { return ready as String }
         let made = block(contents(message), question: question, budget: capacity * share / 100)
-        cache.setObject(made as NSString, forKey: key, cost: made.utf16.count * 2)
+        // Файл ещё не прочитан — текст неполный, запоминать его нельзя.
+        if unread([message]).isEmpty { cache.setObject(made as NSString, forKey: key, cost: made.utf16.count * 2) }
         return made
     }
 

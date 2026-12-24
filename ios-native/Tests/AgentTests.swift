@@ -35,6 +35,77 @@ final class AgentTests: XCTestCase {
         XCTAssertNil(feed.phase())
     }
 
+    /// Запрос повторён после обрыва: ответ пишется сначала и не склеивается с началом прежнего.
+    func testRepeatedRequestStartsTheAnswerOver() {
+        var feed = AgentFeed()
+        feed.apply(["type": "snapshot", "items": [["id": "u1", "kind": "user", "text": "Поправь"]], "status": ["session": "s", "busy": true]])
+        feed.apply(["type": "live", "text": "Сейчас по"])
+        feed.apply(["type": "items", "items": [["id": "n4", "kind": "note", "text": "Файл изменён"]]])
+        XCTAssertEqual(feed.live, "Сейчас по", "другая заметка ответу не мешает")
+        for _ in 0..<2 {
+            feed.apply(["type": "items", "items": [["id": "r3", "kind": "note", "text": "Повтор запроса"]]])
+            XCTAssertTrue(feed.restarted)
+            XCTAssertEqual(feed.live, "")
+            feed.apply(["type": "live", "text": "Сейчас посмотрю"])
+            XCTAssertFalse(feed.restarted)
+            XCTAssertEqual(feed.live, "Сейчас посмотрю")
+        }
+    }
+
+    /// Скорость локальной модели приходит пустым событием: новым словом она не считается, и статус «Работает» виден.
+    func testSpeedIsNotAWord() {
+        var feed = AgentFeed()
+        let start = Date()
+        feed.apply(["type": "snapshot", "items": [[String: Any]](), "status": ["session": "s", "busy": true]], now: start)
+        feed.apply(["type": "live", "text": "Готово"], now: start)
+        for second in 1...4 {
+            feed.apply(["type": "live", "text": "", "tokensPerSecond": 31.5], now: start.addingTimeInterval(Double(second)))
+        }
+        XCTAssertEqual(feed.phase(start.addingTimeInterval(4)), "Работает")
+        feed.apply(["type": "thinking"], now: start)
+        feed.apply(["type": "live", "text": "", "tokensPerSecond": 31.5], now: start)
+        XCTAssertTrue(feed.thinking, "и размышлений не прерывает")
+    }
+
+    /// «Стоп» уходит сразу, картинки очереди скачиваются потом и встают по порядку; о потерянных сказано.
+    @MainActor
+    func testStopDoesNotWaitForPictures() async {
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        let server = StubServer { _, path, _ in
+            if path.hasSuffix("/b2") { throw APIError(status: 404, message: "Нет картинки") }
+            return ["path": path]
+        }
+        app.api = server.api
+        let agent = app.agent
+        let picture: (String) -> [String: Any] = { ["blob": $0, "media": "image/png"] }
+        agent.receive(["type": "snapshot", "items": [[String: Any]](), "status": ["session": "s", "folder": "D:\\a", "busy": true, "queued": [
+            ["id": "u8", "kind": "user", "text": "раз", "pictures": [picture("b1"), picture("b2")]] as [String: Any],
+            ["id": "u9", "kind": "user", "text": "два", "pictures": [picture("b3")]] as [String: Any],
+        ]] as [String: Any]])
+        await agent.stop()
+        let calls = server.log.filter { $0.contains("/withdraw") || $0.contains("/stop") || $0.contains("/picture/") }
+        XCTAssertEqual(Array(calls.prefix(3)), ["POST /api/agent/withdraw", "POST /api/agent/withdraw", "POST /api/agent/stop"])
+        XCTAssertEqual(Set(calls.dropFirst(3)), ["GET /api/agent/picture/b1", "GET /api/agent/picture/b2", "GET /api/agent/picture/b3"])
+        XCTAssertEqual(agent.draft, "раз\n\nдва")
+        XCTAssertEqual(agent.pictures.map { String(decoding: $0.data, as: UTF8.self).contains("b1") }, [true, false])
+        XCTAssertEqual(agent.problem, "Вернулись не все картинки: 2 из 3.")
+    }
+
+    /// Только что начатой сессии в списке проекта ещё нет — переименовать её всё равно можно.
+    @MainActor
+    func testNewSessionIsRenamed() async {
+        var sent: [String: Any] = [:]
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        let server = StubServer { _, path, body in
+            if path == "/api/agent/rename" { sent = body }
+            return ["ok": true]
+        }
+        app.api = server.api
+        await app.agent.rename("s9", in: "D:\\a", to: " Поиск ")
+        XCTAssertEqual(sent["session"] as? String, "s9")
+        XCTAssertEqual(sent["title"] as? String, "Поиск")
+    }
+
     func testCardAndQuestionWaitForThePerson() {
         var feed = AgentFeed()
         feed.apply(["type": "snapshot", "items": [["id": "c5.1", "kind": "question", "state": "run",

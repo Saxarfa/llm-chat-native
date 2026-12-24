@@ -184,9 +184,7 @@ struct AgentScreen: View {
 
     private func rename() {
         let agent = model.agent
-        guard let folder = agent.folder,
-              let session = agent.projects.first(where: { AgentText.sameFolder($0.folder, folder) })?.sessions.first(where: { $0.id == agent.session })
-        else { return }
+        guard let folder = agent.folder, let session = agent.session else { return }
         let title = name
         Task { await agent.rename(session, in: folder, to: title) }
     }

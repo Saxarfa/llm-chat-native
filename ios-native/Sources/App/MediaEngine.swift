@@ -99,6 +99,24 @@ extension AppModel {
         }
     }
 
+    /// Картинка вложения из ленты. Знакомую сессию сервер присылает ответом «без изменений», поэтому вытесненные из памяти
+    /// байты берутся из самой переписки, а у ещё не принятого вопроса — из него.
+    func attachmentImage(_ key: String, thumb: Bool) async -> UIImage? {
+        let source = attachmentSource(key)
+        return await Task.detached(priority: .userInitiated) {
+            ImageStore.attachmentImage(key, thumb: thumb, source: source)
+        }.value
+    }
+
+    private func attachmentSource(_ key: String) -> String? {
+        guard let id = activeChatID else { return nil }
+        if let found = ChatMessage.attachment(key, in: rawChats[id]?.messages ?? []) { return found.dataURL }
+        guard let item = outgoing[id] else { return nil }
+        return item.attachments.enumerated().first {
+            ChatMessage.attachmentKey(message: item.messageID, index: $0.offset) == key
+        }?.element.dataURL
+    }
+
     /// Файл из отправленного вопроса — для просмотра: под своим именем, во временной папке.
     func attachmentFile(_ key: String) async -> URL? {
         guard let id = activeChatID, let found = ChatMessage.attachment(key, in: rawChats[id]?.messages ?? []) else { return nil }
@@ -128,25 +146,28 @@ extension AppModel {
 
     /// Картинка, созданная моделью: `preview` — уменьшенная для ленты, иначе оригинал.
     /// Одновременные запросы одного арта (лента, сцена студии, просмотр) ждут одну загрузку.
-    func artImage(_ id: String, preview small: Bool) async -> UIImage? {
+    func artImage(_ id: String, preview small: Bool) async -> UIImage? { try? await loadArt(id, preview: small) }
+
+    /// То же с причиной отказа: по ней видно, поможет ли повтор.
+    func loadArt(_ id: String, preview small: Bool) async throws -> UIImage {
         let key = "art:\(id):" + (small ? "p" : "o")
         if let ready = ImageStore.image(key) { return ready }
-        if let running = artLoads[key] { return await running.value }
-        guard let api else { return nil }
+        if let running = artLoads[key] { return try await running.value }
+        guard let api else { throw APIError.unreachable }
         let path = "/api/images/\(APIClient.pathSafe(id))/image/0" + (small ? "?preview=true&preview_size=960" : "")
-        let load = Task { () -> UIImage? in
-            guard let data = try? await api.data(path) else { return nil }
+        let load = Task { () throws -> UIImage in
+            let data = try await api.data(path)
             let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 guard let decoded = UIImage(data: data) else { return nil }
                 return decoded.preparingForDisplay() ?? decoded
             }.value
-            if let image { ImageStore.put(image, key: key) }
+            guard let image else { throw APIError(status: 415, message: "Файл арта не читается.") }
+            ImageStore.put(image, key: key)
             return image
         }
         artLoads[key] = load
-        let image = await load.value
-        artLoads[key] = nil
-        return image
+        defer { artLoads[key] = nil }
+        return try await load.value
     }
 
     /// Исходный файл арта, байт в байт.
@@ -248,11 +269,17 @@ extension AppModel {
         }
     }
 
+    /// Сессия есть только на этом телефоне: до ПК не дошла ни она, ни её первый вопрос. Корзины для неё нет.
+    func onlyHere(_ id: String) -> Bool {
+        if let local = store.chats[id] { return local.serverUpdatedAt == 0 }
+        return queued[id]?.isEmpty == false && rawChats[id] == nil && serverChats?.contains(id) == false
+    }
+
     /// Удаление: сервер кладёт чат в корзину, вернуть его можно сразу (`offerUndo`) или оттуда.
     func delete(_ chat: ChatSummary) async {
         guard preview == nil, let api else { return }
-        // Чат только на телефоне: на ПК удалять нечего.
-        if let local = store.chats[chat.id], local.serverUpdatedAt == 0 {
+        // Чат только на телефоне: на ПК удалять нечего. Не ушедший вопрос всё же мог и дойти — со связью это видно там.
+        if onlyHere(chat.id), offline || store.chats[chat.id] != nil {
             dropPhoneSession(chat.id)
             chats.removeAll { $0.id == chat.id }
             lives[chat.id] = nil
@@ -268,10 +295,12 @@ extension AppModel {
             return
         }
         do {
+            var trashed = true
             do {
                 _ = try await api.json("/api/chats/\(APIClient.pathSafe(chat.id))", method: "DELETE")
             } catch let error as APIError where error.status == 404 {
-                // На ПК её уже удалили — осталось убрать здесь.
+                // На ПК её уже удалили или там её и не было — осталось убрать здесь.
+                trashed = false
             }
             dropPhoneSession(chat.id)
             chats.removeAll { $0.id == chat.id }
@@ -279,7 +308,7 @@ extension AppModel {
             liveRaw[chat.id] = nil
             threadCache[chat.id] = nil
             if activeChatID == chat.id { activeChatID = nil }
-            offerUndo(chat)
+            if trashed { offerUndo(chat) }
             Haptics.success()
         } catch {
             chatsNotice = (error as? APIError)?.message ?? "Не удалось удалить сессию."

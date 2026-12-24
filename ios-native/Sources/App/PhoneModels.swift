@@ -108,7 +108,7 @@ final class PhoneModels {
 
     @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored let runner = LlamaRunner()
-    @ObservationIgnored private var resumeData: [String: Data] = [:]
+    @ObservationIgnored private var resumeData: [String: DownloadCenter.Resume] = [:]
     /// Начатая загрузка: по ней после перезапуска видно, что докачать и что сверить.
     private struct Pending: Codable {
         var repo: String
@@ -121,6 +121,8 @@ final class PhoneModels {
     /// С какими настройками загружена модель: другие — загрузить заново.
     @ObservationIgnored private var loadedKey = ""
     @ObservationIgnored private var loadTask: Task<Void, Error>?
+    /// Модель уходит из памяти: новая загрузка ждёт, иначе замер памяти «до загрузки» был бы неверным.
+    @ObservationIgnored private var unloading = false
     @ObservationIgnored private var keepTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundToken = UIBackgroundTaskIdentifier.invalid
     /// Сколько приложение могло занять, когда модели в памяти не было.
@@ -240,6 +242,10 @@ final class PhoneModels {
         visionModels = Set(projectors).intersection(installed.map(\.file))
         visionSizes = [:]
         for model in visionModels { visionSizes[model] = Self.fileSize(Self.visionPath(for: model)) }
+        // Файл зрения, у которого нет ни модели, ни её загрузки: в списке его не видно, удалить нечем.
+        for name in projectors where !visionModels.contains(name) && pending[name] == nil && pending[Self.visionKey(for: name)] == nil {
+            try? FileManager.default.removeItem(at: Self.visionPath(for: name))
+        }
         saveIndex()
     }
 
@@ -625,17 +631,41 @@ final class PhoneModels {
                     downloads[key]?.checked.insert(target)
                     continue
                 }
-                let url = try await resolve(repo: repo, path: part.path)
-                // Загрузку отменили, пока спрашивали адрес.
-                guard downloads[key] != nil else { return false }
                 let tag = DownloadCenter.Tag(file: target, repo: repo, path: part.path, group: key, total: file.size, sha: part.sha)
-                DownloadCenter.shared.start(url: url, tag: tag, resume: resumeData.removeValue(forKey: target))
+                guard try await begin(tag) else { return false }
             }
             if downloads[key]?.isFailed == false { downloads[key]?.state = .running }
             return true
         } catch {
             downloads[key]?.state = .failed((error as? PhoneEngineError)?.message ?? "Не удалось начать скачивание.")
             return false
+        }
+    }
+
+    /// Качает файл по свежей ссылке — с того места, где он прервался. `false` — загрузку отменили, пока спрашивали адрес.
+    private func begin(_ tag: DownloadCenter.Tag) async throws -> Bool {
+        let url = try await resolve(repo: tag.repo, path: tag.path ?? tag.file)
+        guard downloads[tag.key] != nil else { return false }
+        var tag = tag
+        tag.until = DownloadCenter.deadline(url)
+        DownloadCenter.shared.start(url: url, tag: tag, resume: resumeData.removeValue(forKey: tag.file))
+        return true
+    }
+
+    /// Ссылка истекла раньше, чем файл скачался (связь пропадала надолго): загрузка идёт дальше по новой.
+    func renew(_ tag: DownloadCenter.Tag) {
+        guard !cancelled.contains(tag.key), downloads[tag.key]?.isFailed != true else { return }
+        var item = downloads[tag.key] ?? Download(file: tag.key, repo: tag.repo, total: tag.total ?? 0)
+        item.pieces[tag.file] = 0
+        item.received = item.pieces.values.reduce(0, +)
+        item.state = .running
+        downloads[tag.key] = item
+        Task {
+            do {
+                _ = try await begin(tag)
+            } catch {
+                failed(tag, message: (error as? PhoneEngineError)?.message ?? "Не удалось продолжить скачивание.", resume: nil)
+            }
         }
     }
 
@@ -699,6 +729,16 @@ final class PhoneModels {
                               : installed.contains { $0.file == key }
         guard !isPreview, !accepted else { return }
         for name in names { try? FileManager.default.removeItem(at: Self.path(of: name)) }
+        if !vision { dropVision(key) }
+    }
+
+    /// Файл зрения качается вместе с моделью и без неё не нужен — ни скачанный, ни начатый.
+    private func dropVision(_ model: String) {
+        let key = Self.visionKey(for: model)
+        visionModels.remove(model)
+        visionSizes[model] = nil
+        if downloads[key] != nil { cancelDownload(key) }
+        if !isPreview { try? FileManager.default.removeItem(at: Self.visionPath(for: model)) }
     }
 
     func retry(_ item: Download) async {
@@ -759,7 +799,8 @@ final class PhoneModels {
             let actual = await Task.detached(priority: .utility, operation: { PhoneModels.sha256(url) }).value
             // Загрузку отменили, пока шла сверка.
             guard downloads[key] != nil else { return }
-            guard actual == nil || actual == sha else {
+            // Не прочитался — тоже ошибка: непроверенный файл моделью не считается.
+            guard actual == sha else {
                 try? FileManager.default.removeItem(at: url)
                 downloads[key]?.pieces[tag.file] = nil
                 downloads[key]?.state = .failed("Файл скачался с ошибкой. Скачайте его ещё раз.")
@@ -797,7 +838,7 @@ final class PhoneModels {
 
     func failed(_ tag: DownloadCenter.Tag, message: String, resume: Data?) {
         guard !cancelled.contains(tag.key) else { return }
-        if let resume { resumeData[tag.file] = resume }
+        if let resume { resumeData[tag.file] = DownloadCenter.Resume(data: resume, until: tag.until) }
         var item = downloads[tag.key] ?? Download(file: tag.key, repo: tag.repo, total: tag.total ?? 0)
         item.state = .failed(message)
         downloads[tag.key] = item
@@ -861,10 +902,8 @@ final class PhoneModels {
         if loadedFile == model.file || loadingFile == model.file { await unload() }
         if !isPreview {
             for name in PhoneSplit.names(model.file) { try? FileManager.default.removeItem(at: Self.path(of: name)) }
-            try? FileManager.default.removeItem(at: Self.visionPath(for: model.file))
         }
-        visionModels.remove(model.file)
-        visionSizes[model.file] = nil
+        dropVision(model.file)
         installed.removeAll { $0.file == model.file }
         infos[model.file] = nil
         measures[model.file] = nil
@@ -887,11 +926,14 @@ final class PhoneModels {
         runner.cancelBackground()
         cancelLoad()
         if let task = loadTask { _ = try? await task.value }
-        await runner.unload()
+        // Сразу, а не после выгрузки: вопрос в эту долю секунды посчитал бы, что модель ещё в памяти.
         loadedFile = nil
         loadedKey = ""
         loadedCache = nil
         contextSize = 0
+        unloading = true
+        await runner.unload()
+        unloading = false
         clearGuard()
     }
 
@@ -909,6 +951,7 @@ final class PhoneModels {
             contextSize = Self.autoContexts[1]
             return
         }
+        while unloading { try? await Task.sleep(for: .milliseconds(20)) }
         rearm()
         if let task = loadTask {
             if loadingFile == file { return try await task.value }
@@ -1149,16 +1192,18 @@ final class PhoneModels {
         runner.cancel(session)
     }
 
-    /// Сколько токенов займёт переписка. `nil` — модель не в памяти или занята (`busy` — считать и тогда).
-    func count(_ file: String, messages: [(role: String, content: String)], thinking: Bool, busy: Bool = false) async -> Int? {
+    /// Сколько токенов займёт переписка. `nil` — модель не в памяти или занята (`busy` — считать и тогда). `session` — чей это
+    /// подсчёт: «Стоп» этой сессии его прерывает.
+    func count(_ file: String, session: String? = nil, messages: [(role: String, content: String)], thinking: Bool,
+               busy: Bool = false) async -> Int? {
         guard !isPreview, loadedFile == file, !loading, busy || !generating else { return nil }
-        return await runner.count(messages: messages, thinking: thinking)
+        return await runner.count(session: session, messages: messages, thinking: thinking)
     }
 
     /// Сколько токенов в каждом из текстов — словарём загруженной модели.
-    func count(_ file: String, texts: [String]) async -> [Int]? {
+    func count(_ file: String, session: String? = nil, texts: [String]) async -> [Int]? {
         guard !isPreview, loadedFile == file, !loading else { return nil }
-        return await runner.count(texts: texts)
+        return await runner.count(session: session, texts: texts)
     }
 
     /// Память удалённой сессии больше не нужна.
@@ -1264,8 +1309,17 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         /// Размер всей загрузки и контрольная сумма этого файла.
         var total: Int64?
         var sha: String?
+        /// До какого времени годится ссылка, по которой он качается.
+        var until: Double?
 
         var key: String { group ?? file }
+        var expired: Bool { (until ?? 0) < Date().timeIntervalSince1970 }
+    }
+
+    /// Данные докачки прерванного файла; годятся они, пока годится ссылка.
+    struct Resume {
+        let data: Data
+        let until: Double?
     }
 
     static let shared = DownloadCenter()
@@ -1302,12 +1356,59 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         }
     }
 
-    func start(url: URL, tag: Tag, resume: Data?) {
-        let task = resume.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
+    func start(url: URL, tag: Tag, resume: Resume?) {
+        // Данные докачки помнят прежнюю ссылку: с истёкшей сервер отказал бы, и скачанное пропало.
+        let data = resume.flatMap { ($0.until ?? 0) > Date().timeIntervalSince1970 ? $0.data : Self.moved($0.data, to: url) }
+        let task = data.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
         if let data = try? JSONEncoder().encode(tag) {
             task.taskDescription = String(data: data, encoding: .utf8)
         }
         task.resume()
+    }
+
+    /// До какого времени годится подписанная ссылка CDN (CloudFront или S3); не сказано — около часа. Не меньше пяти минут:
+    /// отказ по только что полученной ссылке — не её срок, и новая не поможет.
+    static func deadline(_ url: URL, now: Date = Date()) -> Double {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
+        let start = now.timeIntervalSince1970
+        var until = start + 3600
+        if let time = value("Expires").flatMap({ Double($0) }) {
+            until = time
+        } else if let life = value("X-Amz-Expires").flatMap({ Double($0) }) {
+            let format = DateFormatter()
+            format.locale = Locale(identifier: "en_US_POSIX")
+            format.timeZone = TimeZone(identifier: "UTC")
+            format.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+            until = (value("X-Amz-Date").flatMap { format.date(from: $0) } ?? now).timeIntervalSince1970 + life
+        }
+        return max(until, start + 300)
+    }
+
+    /// Те же данные докачки с новым адресом. Внутри них словарь (сам по себе или в архиве) с запросами к прежнему.
+    /// `nil` — устроены иначе: файл качается сначала.
+    static func moved(_ data: Data, to url: URL) -> Data? {
+        guard let request = try? NSKeyedArchiver.archivedData(withRootObject: NSURLRequest(url: url), requiringSecureCoding: true) else { return nil }
+        func patched(_ source: Any?) -> [String: Any]? {
+            guard var info = source as? [String: Any], info["NSURLSessionResumeCurrentRequest"] is Data else { return nil }
+            for key in ["NSURLSessionResumeCurrentRequest", "NSURLSessionResumeOriginalRequest"] where info[key] != nil { info[key] = request }
+            if info["NSURLSessionDownloadURL"] != nil { info["NSURLSessionDownloadURL"] = url.absoluteString }
+            return info
+        }
+        if let info = patched(try? PropertyListSerialization.propertyList(from: data, format: nil)) {
+            return try? PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
+        }
+        guard let reader = try? NSKeyedUnarchiver(forReadingFrom: data) else { return nil }
+        reader.requiresSecureCoding = false
+        defer { reader.finishDecoding() }
+        for root in ["NSKeyedArchiveRootObjectKey", NSKeyedArchiveRootObjectKey] where reader.containsValue(forKey: root) {
+            guard let info = patched(reader.decodeObject(forKey: root)) else { continue }
+            let writer = NSKeyedArchiver(requiringSecureCoding: true)
+            writer.encode(info as NSDictionary, forKey: root)
+            writer.finishEncoding()
+            return writer.encodedData
+        }
+        return nil
     }
 
     func cancel(key: String) {
@@ -1351,10 +1452,11 @@ final class DownloadCenter: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         guard let tag = tag(downloadTask) else { return }
         let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
         guard (200..<300).contains(status) else {
-            let message = status == 401 || status == 403
-                ? "Модель закрыта. Добавьте токен Hugging Face и примите условия модели на её странице."
-                : "Сервер ответил ошибкой \(status)."
-            Task { @MainActor in self.owner?.failed(tag, message: message, resume: nil) }
+            // Доступ к модели проверен ещё до загрузки: отказ здесь — это истёкшая ссылка, а не закрытая модель.
+            let old = [401, 403, 410].contains(status) && tag.expired && tag.path != nil
+            Task { @MainActor in
+                if old { self.owner?.renew(tag) } else { self.owner?.failed(tag, message: "Сервер ответил ошибкой \(status).", resume: nil) }
+            }
             return
         }
         // Временный файл живёт только до конца этого вызова — переносим сразу.

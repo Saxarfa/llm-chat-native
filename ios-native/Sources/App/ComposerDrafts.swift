@@ -12,9 +12,14 @@ final class ComposerDrafts {
         var attachments: [DraftAttachment] = []
         /// Большие вставки: стоят карточками, в вопрос уходят после набранного.
         var pastes: [String] = []
+        /// Вопросы сессии, которых ПК ещё не получил: ждут ответа модели, уходят или не ушли.
+        var queue: [QueuedMessage] = []
+        /// Название, поиск и базы знаний такой сессии: новую, кроме телефона, не знает никто.
+        var title: String?
+        var overrides: Data?
         var changed = Date()
 
-        var isEmpty: Bool { text.isEmpty && attachments.isEmpty && pastes.isEmpty }
+        var isEmpty: Bool { text.isEmpty && attachments.isEmpty && pastes.isEmpty && queue.isEmpty }
     }
 
     /// Новая сессия до первого вопроса.
@@ -57,6 +62,31 @@ final class ComposerDrafts {
         change(key) { $0.attachments = list }
     }
 
+    /// Вопросы, которых ПК ещё не получил. Лежат рядом с черновиком: ни выгрузка приложения, ни истёкший вход их не теряют.
+    func setQueue(_ list: [QueuedMessage], for key: String, title: String?, overrides: [String: Any]) {
+        let before = items[key]?.queue ?? []
+        guard list != before else { return }
+        let written = Set(before.flatMap(\.attachments).map(\.id))
+        for file in list.flatMap(\.attachments) where !written.contains(file.id) { write(file) }
+        change(key) {
+            $0.queue = list
+            $0.title = list.isEmpty ? nil : title
+            $0.overrides = list.isEmpty ? nil : try? JSONSerialization.data(withJSONObject: overrides)
+        }
+    }
+
+    /// Сессия не началась: набранное в ней — в поле `new`, перед тем, что там уже есть.
+    func join(_ old: String, to new: String) {
+        guard let from = items.removeValue(forKey: old) else { return }
+        var draft = items[new] ?? Draft()
+        draft.text = [from.text, draft.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        draft.attachments = from.attachments + draft.attachments
+        draft.pastes = from.pastes + draft.pastes
+        draft.changed = Date()
+        items[new] = draft.isEmpty ? nil : draft
+        scheduleSave()
+    }
+
     /// Сессия теперь под другим именем.
     func move(_ old: String, to new: String) {
         guard let draft = items.removeValue(forKey: old) else { return }
@@ -88,16 +118,24 @@ final class ComposerDrafts {
         guard let folder, let data = try? Data(contentsOf: folder.appendingPathComponent("index.json")),
               let index = try? JSONDecoder().decode([String: Saved].self, from: data) else { return }
         for (key, saved) in index where now.timeIntervalSince(saved.changed) < Self.lifetime {
-            let files = saved.files.compactMap { file -> DraftAttachment? in
-                guard let kind = Self.kind(file.kind), let bytes = try? Data(contentsOf: url(file.id, in: folder)),
-                      let item = DraftAttachment(restored: file.id, name: file.name, dataURL: String(decoding: bytes, as: UTF8.self),
-                                                 kind: kind, tokens: file.tokens) else { return nil }
-                // Миниатюра рисуется из байтов картинки.
-                if kind == .image, let picture = ImageStore.decode(dataURL: item.dataURL) { ImageStore.put(picture, key: item.storeKey) }
-                return item
+            let queue = (saved.queue ?? []).map { item in
+                QueuedMessage(text: item.text, attachments: read(item.files, in: folder), branch: item.branch, model: item.model,
+                              messageID: item.messageID, failed: true, panelChoice: item.panelChoice)
             }
-            let draft = Draft(text: saved.text, attachments: files, pastes: saved.pastes ?? [], changed: saved.changed)
+            let draft = Draft(text: saved.text, attachments: read(saved.files, in: folder), pastes: saved.pastes ?? [],
+                              queue: queue, title: saved.title, overrides: saved.overrides, changed: saved.changed)
             if !draft.isEmpty { items[key] = draft }
+        }
+    }
+
+    private func read(_ files: [Saved.File], in folder: URL) -> [DraftAttachment] {
+        files.compactMap { file in
+            guard let kind = Self.kind(file.kind), let bytes = try? Data(contentsOf: url(file.id, in: folder)),
+                  let item = DraftAttachment(restored: file.id, name: file.name, dataURL: String(decoding: bytes, as: UTF8.self),
+                                             kind: kind, tokens: file.tokens) else { return nil }
+            // Миниатюра рисуется из байтов картинки.
+            if kind == .image, let picture = ImageStore.decode(dataURL: item.dataURL) { ImageStore.put(picture, key: item.storeKey) }
+            return item
         }
     }
 
@@ -132,26 +170,34 @@ final class ComposerDrafts {
     private func save() {
         guard let folder else { return }
         var index: [String: Saved] = [:]
+        func names(_ list: [DraftAttachment]) -> [Saved.File] {
+            list.map { Saved.File(id: $0.id.uuidString, name: $0.name, kind: Self.name($0.kind), tokens: $0.tokens) }
+        }
         for (key, draft) in items where key != Self.temporary {
-            index[key] = Saved(text: draft.text, changed: draft.changed, files: draft.attachments.map {
-                Saved.File(id: $0.id.uuidString, name: $0.name, kind: Self.name($0.kind), tokens: $0.tokens)
-            }, pastes: draft.pastes.isEmpty ? nil : draft.pastes)
+            let queue = draft.queue.map {
+                Saved.Question(text: $0.text, files: names($0.attachments), branch: $0.branch, model: $0.model,
+                               messageID: $0.messageID, panelChoice: $0.panelChoice)
+            }
+            index[key] = Saved(text: draft.text, changed: draft.changed, files: names(draft.attachments),
+                               pastes: draft.pastes.isEmpty ? nil : draft.pastes,
+                               queue: queue.isEmpty ? nil : queue, title: draft.title, overrides: draft.overrides)
         }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(index) else { return }
         guard (try? data.write(to: folder.appendingPathComponent("index.json"), options: Self.writing)) != nil else { return }
         // Файлы убранных и отправленных вложений.
-        let used = Set(index.values.flatMap(\.files).map { $0.id + ".txt" })
+        let used = Set(index.values.flatMap { $0.files + ($0.queue ?? []).flatMap(\.files) }.map { $0.id + ".txt" })
         for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasSuffix(".txt") && !used.contains(name) {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }
 
-    /// Вложение пишется один раз, вне главного потока: бывает и 64 МБ.
+    /// Вложение пишется один раз, вне главного потока: бывает и 64 МБ. Из поля в очередь оно переходит вместе с файлом.
     private func write(_ item: DraftAttachment) {
         guard let folder else { return }
         let target = url(item.id.uuidString, in: folder), content = item.dataURL
         Task.detached(priority: .utility) {
+            guard !FileManager.default.fileExists(atPath: target.path) else { return }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? Data(content.utf8).write(to: target, options: Self.writing)
         }
@@ -173,10 +219,22 @@ final class ComposerDrafts {
             var tokens: Int?
         }
 
+        struct Question: Codable {
+            var text: String
+            var files: [File]
+            var branch: String
+            var model: String
+            var messageID: String
+            var panelChoice: PanelEntry?
+        }
+
         var text: String
         var changed: Date
         var files: [File]
         var pastes: [String]?
+        var queue: [Question]?
+        var title: String?
+        var overrides: Data?
     }
 
     private static let kinds: [(FeedAttachment.Kind, String)] = [
@@ -213,12 +271,13 @@ extension AppModel {
         set { drafts.setAttachments(newValue, for: draftKey) }
     }
 
-    /// Папка черновиков — своя у каждого аккаунта и адреса ПК.
-    func openDrafts() {
+    /// Папка черновиков — своя у каждого аккаунта и адреса ПК. Вместе с ними возвращаются и не ушедшие вопросы.
+    func openDrafts(root: URL = ComposerDrafts.defaultRoot) {
         guard preview == nil, let user, let serverURL else {
             drafts.open(nil)
             return
         }
-        drafts.open("\(serverURL.host ?? "")-\(serverURL.port ?? 0)-\(user.id)")
+        drafts.open("\(serverURL.host ?? "")-\(serverURL.port ?? 0)-\(user.id)", root: root)
+        restoreQuestions()
     }
 }

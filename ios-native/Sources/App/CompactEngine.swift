@@ -151,7 +151,7 @@ extension AppModel {
         let instruction = phoneInstruction(id, model: model)
         let system = phoneToolbox(id, model: model).map { $0.format.instruction(instruction, tools: $0.tools) } ?? instruction
         let texts = raw.map { PhoneContext.text($0) + PhoneFiles.block($0, capacity: capacity) } + [system, head]
-        guard capacity > 0, let counted = await phone.count(file, texts: texts), counted.count == texts.count,
+        guard capacity > 0, let counted = await phone.count(file, session: id, texts: texts), counted.count == texts.count,
               background || force || !stopping(id) else { return false }
         let sizes = counted.prefix(raw.count).map { $0 + 8 }
         let extra = counted.suffix(2).reduce(16, +)
@@ -199,7 +199,7 @@ extension AppModel {
         let summary = PhoneSummary(ids: now.prefix(start).enumerated().map { PhoneContext.id($1, $0) },
                                    hash: PhoneContext.fingerprint(now.prefix(start)), blocks: blocks,
                                    time: Date().timeIntervalSince1970)
-        let after = await phone.count(file, texts: [PhoneContext.head(summary, capacity: capacity)])?.first ?? 0
+        let after = await phone.count(file, session: id, texts: [PhoneContext.head(summary, capacity: capacity)])?.first ?? 0
         guard counted[raw.count] + 16 + after + sizes[start...].reduce(0, +) < used else {
             if force { throw PhoneEngineError(message: "Выжимка не сократила контекст. Старые сообщения оставлены целиком.") }
             return false
@@ -350,6 +350,7 @@ extension AppModel {
         if PhoneModelID.isPhone(model) {
             guard lives[id] == nil, !phone.generating else { throw PhoneEngineError(message: "Модель занята. Дождитесь конца ответа.") }
             stopIdleWork()
+            await readFiles(id)
             let file = PhoneModelID.file(of: model)
             try await phone.acquire(file) { false }
             defer { phone.release(nil) }

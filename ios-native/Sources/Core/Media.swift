@@ -207,11 +207,17 @@ enum ImageStore {
         return UIImage(cgImage: result)
     }
 
-    /// Картинка вложения: `thumb` — для ленты, иначе в полном размере для просмотра.
-    static func attachmentImage(_ key: String, thumb: Bool) -> UIImage? {
+    /// Картинка вложения: `thumb` — для ленты, иначе в полном размере для просмотра. `source` — её `data:`-адрес: система
+    /// вытесняет байты, когда памяти мало, и тогда они берутся из него заново.
+    static func attachmentImage(_ key: String, thumb: Bool, source: String? = nil) -> UIImage? {
         let cacheKey = key + (thumb ? ":thumb" : ":full")
         if let ready = image(cacheKey) { return ready }
-        guard let data = data(key), let made = downsample(data, maxPixel: thumb ? 720 : 2400) else { return nil }
+        var bytes = data(key)
+        if bytes == nil, let source, let fresh = decode(dataURL: source) {
+            put(fresh, key: key)
+            bytes = fresh
+        }
+        guard let bytes, let made = downsample(bytes, maxPixel: thumb ? 720 : 2400) else { return nil }
         put(made, key: cacheKey)
         return made
     }

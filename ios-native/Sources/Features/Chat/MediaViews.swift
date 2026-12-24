@@ -41,10 +41,7 @@ struct AttachmentThumb: View {
         .accessibilityHint("Открыть на весь экран")
         .task(id: item.id) {
             guard image == nil else { return }
-            let key = item.id
-            image = await Task.detached(priority: .userInitiated) {
-                ImageStore.attachmentImage(key, thumb: true)
-            }.value
+            image = await model.attachmentImage(item.id, thumb: true)
         }
     }
 }
@@ -308,6 +305,7 @@ private struct VideoArtView: View {
     private func open() async {
         guard !loading else { return }
         if model.preview != nil { return }
+        let chat = model.activeChatID
         Keyboard.hide()
         loading = true
         failure = nil
@@ -315,6 +313,8 @@ private struct VideoArtView: View {
         do {
             let file = try await model.videoFile(art.id)
             if poster == nil { poster = await model.videoPoster(art.id) }
+            // Пока ролик скачивался, ушли в другую сессию или раздел: поверх них плеер не открывается.
+            guard model.activeChatID == chat, model.screen == .chat else { return }
             model.viewer = ViewerItem(source: .video(art.id, file))
         } catch is CancellationError {
         } catch {
@@ -465,11 +465,8 @@ struct DraftAttachmentStrip: View {
 
     private func chip(_ item: DraftAttachment) -> some View {
         Group {
-            if item.kind == .image, let image = ImageStore.attachmentImage(item.storeKey, thumb: true) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 64, height: 64)
+            if item.kind == .image {
+                DraftThumb(item: item)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     LineIcon(FeedAttachment(id: "", name: item.name, kind: item.kind).symbol, size: IconSize.action)
@@ -505,6 +502,31 @@ struct DraftAttachmentStrip: View {
             .buttonStyle(.plain)
             .offset(x: 6, y: -6)
             .accessibilityLabel("Убрать \(item.name)")
+        }
+    }
+}
+
+/// Миниатюра выбранного фото. Готовая копия лежит в памяти, пока её не вытеснит система, — тогда она собирается заново
+/// из самого вложения.
+private struct DraftThumb: View {
+    let item: DraftAttachment
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Theme.surface
+            if let image = image ?? ImageStore.image(item.storeKey + ":thumb") {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            }
+        }
+        .frame(width: 64, height: 64)
+        .task(id: item.id) {
+            let key = item.storeKey, source = item.dataURL
+            image = await Task.detached(priority: .userInitiated) {
+                ImageStore.attachmentImage(key, thumb: true, source: source)
+            }.value
         }
     }
 }
@@ -875,10 +897,7 @@ struct ImageViewer: View {
     private func load() async {
         switch item.source {
         case .attachment(let key):
-            let loaded = await Task.detached(priority: .userInitiated) {
-                ImageStore.attachmentImage(key, thumb: false)
-            }.value
-            if let loaded { set(loaded) }
+            if let loaded = await model.attachmentImage(key, thumb: false) { set(loaded) }
         case .art(let id):
             // Сначала то, что уже есть (оригинал из кэша или копия из ленты), затем оригинал.
             if let cached = ImageStore.image("art:\(id):o") {

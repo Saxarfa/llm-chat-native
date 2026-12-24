@@ -154,8 +154,22 @@ final class AppModel {
     var contextInfos: [String: CompactInfo] = [:]
     /// Растёт, когда выжимка появилась или убрана: окно «Контекст» перечитывает её.
     var summaryRevision = 0
-    /// Вопросы, отправленные, пока модель ещё отвечала (по id чата).
-    var queued: [String: [QueuedMessage]] = [:]
+    /// Вопросы, отправленные, пока модель ещё отвечала, и не ушедшие (по id чата). Лежат и на диске, рядом с черновиком.
+    var queued: [String: [QueuedMessage]] = [:] {
+        didSet { keepQuestions(Set(oldValue.keys).union(queued.keys).filter { oldValue[$0] != queued[$0] }) }
+    }
+    /// Вопросы, которые сейчас уходят на ПК: до его ответа они тоже на диске.
+    @ObservationIgnored var outgoing: [String: QueuedMessage] = [:] {
+        didSet { keepQuestions(Set(oldValue.keys).union(outgoing.keys).filter { oldValue[$0] != outgoing[$0] }) }
+    }
+    /// Запросы этих вопросов: «Стоп» отзывает и ещё не дошедший.
+    @ObservationIgnored var posts: [String: PostLink] = [:]
+    /// Сессии, где вопрос ждёт, пока переписка телефона дойдёт до ПК.
+    @ObservationIgnored var handing: Set<String> = []
+    /// Сессии, которые есть на ПК, — по последнему списку от него; `nil` — списка ещё не было.
+    @ObservationIgnored var serverChats: Set<String>?
+    /// Сессии, которые разошлись с ПК и живут под новым именем: прежнее → новое (`actualID`).
+    @ObservationIgnored var renamed: [String: String] = [:]
     /// Описание моделей картинок AI Studio: соотношения сторон, размеры, возможности.
     var imageCatalog: [String: [String: Any]] = [:]
     /// Ошибка сохранения параметров или настроек.
@@ -230,6 +244,12 @@ final class AppModel {
     @ObservationIgnored var reconnectTask: Task<Void, Never>?
     @ObservationIgnored var syncing = false
 
+    /// Отправка вопроса: `attempt` называет её серверу, когда «Стоп» нажали раньше, чем она дошла.
+    struct PostLink {
+        let attempt: String
+        let task: Task<[String: Any], Error>
+    }
+
     struct RawChat {
         var messages: [[String: Any]]
         var updatedAt: Double
@@ -243,7 +263,7 @@ final class AppModel {
     /// Последние открытые сессии, новые — в конце: по ним `trimCaches` решает, чьи ленты держать в памяти.
     @ObservationIgnored var recentChatIDs: [String] = []
     /// Картинки модели, которые сейчас качаются: одна загрузка на арт, сколько бы мест её ни ждало.
-    @ObservationIgnored var artLoads: [String: Task<UIImage?, Never>] = [:]
+    @ObservationIgnored var artLoads: [String: Task<UIImage, Error>] = [:]
     @ObservationIgnored var chatSync = ChatSync()
     /// Очередь ждёт сверки кэша с сервером после возврата в сессию.
     var checkingThread: [String: UUID] = [:]
@@ -419,7 +439,8 @@ final class AppModel {
         phoneWaiting = phoneWaiting.intersection(running)
         orphans = []
         settling = [:]
-        queued = [:]
+        handing = []
+        serverChats = nil
         rawChats = rawChats.filter { running.contains($0.key) }
         screen = .chat
         models = []
@@ -434,6 +455,9 @@ final class AppModel {
         Keychain.set(nil, for: Self.tokenKey)
         api?.token = nil
         user = nil
+        // Только после `user`: черновики закрыты, и не ушедшие вопросы остаются на диске ждать нового входа.
+        queued = [:]
+        outgoing = [:]
         folders = []
         contextInfos = [:]
         undoDelete = nil
@@ -462,6 +486,7 @@ final class AppModel {
         do {
             let result = try await api.chats()
             guard !Task.isCancelled, chatsRead == read else { return }
+            serverChats = Set(result.map(\.id))
             for item in result { meetServer(item.id, title: item.title, model: item.modelID) }
             let fresh = mergeLocal(result)
             // Список мог уйти на сервер раньше, чем только что отправленный вопрос создал чат
@@ -475,7 +500,7 @@ final class AppModel {
                     && (chat.temporary || lives[chat.id] != nil || queued[chat.id]?.isEmpty == false
                         || (chat.id == activeChatID && now - chat.updatedAt < 120_000))
             }
-            chats = creating + fresh
+            chats = unsentSessions(besides: known.union(creating.map(\.id))) + creating + fresh
             chatsError = nil
             // Точки у сессий, которых больше нет (удалены на сайте), не копятся.
             let alive = Set(chats.map(\.id))

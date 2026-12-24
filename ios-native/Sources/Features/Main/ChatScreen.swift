@@ -1111,7 +1111,7 @@ struct ComposerBar: View {
 
     private func submit() {
         guard canSend else { return }
-        dictation.stop()
+        dictation.cancel()
         // Как у Claude: после отправки клавиатура уходит, капсула сворачивается в строку.
         returnFocus = false
         focused = false
@@ -1133,15 +1133,15 @@ struct ComposerBar: View {
             // Сначала закрываем правку (в поле вернётся отложенный черновик), потом отправляем.
             model.editing = nil
             Task {
-                guard model.activeChatID == session, model.activeBranchID == branch, model.activeModelID == selectedModel else { return }
-                let sent = await model.edit(editing, text: message)
-                if !sent, text.isEmpty, model.activeChatID == session { text = message }
+                let ready = model.activeChatID == session && model.activeBranchID == branch && model.activeModelID == selectedModel
+                let sent = ready ? await model.edit(editing, text: message) : false
+                if !sent { model.returnEdit(editing, text: message, to: session) }
             }
             return
         }
         let files = model.draftAttachments
         // Не ушедший вопрос возвращается в черновик своей сессии, даже если тем временем открыли другую.
-        let home = model.draftKey
+        let start = model.draftKey
         let incognito = model.incognitoMode
         Task {
             guard model.activeChatID == session, model.activeBranchID == branch, model.activeModelID == selectedModel,
@@ -1153,6 +1153,8 @@ struct ComposerBar: View {
             // Не ушло — текст и вложения возвращаются в поле, вместе с тем, что успели написать.
             let sent = await model.send(message, attachments: files)
             if !sent {
+                // Пока вопрос уходил, сессия могла разойтись с ПК и сменить имя.
+                let home = model.actualID(start)
                 let rest = model.orphans
                 model.orphans = []
                 // Сессию «Инкогнито» уже закрыли — вопрос уходит вместе с ней.

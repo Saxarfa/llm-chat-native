@@ -42,11 +42,11 @@ extension AppModel {
             return
         }
         chatSync.metadataChanged(id)
-        let previous = chatMeta[id]
+        let previous = chatMeta[id], copy = store.chats[id]
         chatMeta[id] = ChatMeta(overrides: value, branch: previous?.branch ?? "main",
                                 branches: previous?.branches ?? [])
         // Сессия есть только на телефоне или связи нет: выбор действует сразу, на ПК уйдёт потом.
-        if var local = store.chats[id] {
+        if var local = copy {
             local.overrides = value
             local.overridesDirty = changesHere(id) && (local.serverUpdatedAt > 0 || uploads[id] != nil)
             store.put(local)
@@ -59,6 +59,7 @@ extension AppModel {
         } catch {
             guard self.api === api, let current = chatMeta[id], NSDictionary(dictionary: current.overrides).isEqual(to: value) else { return }
             if let previous { chatMeta[id]?.overrides = previous.overrides } else { chatMeta[id] = nil }
+            if let copy { store.settle(id) { ($0.overrides, $0.overridesDirty) = (copy.overrides, copy.overridesDirty) } }
             settingsNotice = (error as? APIError)?.message ?? "Не удалось сохранить параметры чата."
             Haptics.error()
         }

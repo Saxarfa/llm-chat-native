@@ -217,6 +217,8 @@ final class AgentModel {
             settle()
             connected = true
             folder = feed.status?.folder ?? folder
+        } else if feed.restarted {
+            settle()
         }
         publish(kind)
         if feed.status?.session != before {
@@ -440,8 +442,9 @@ final class AgentModel {
         await run { _ = try await $0.json("/api/agent/fork", method: "POST", body: body) }
     }
 
-    func rename(_ session: AgentSession, in folder: String, to title: String) async {
-        await change("rename", ["session": session.id, "title": title.trimmingCharacters(in: .whitespacesAndNewlines), "folder": folder])
+    /// По имени сессии: только что начатой в списке проекта ещё нет.
+    func rename(_ session: String, in folder: String, to title: String) async {
+        await change("rename", ["session": session, "title": title.trimmingCharacters(in: .whitespacesAndNewlines), "folder": folder])
     }
 
     func togglePin(_ session: AgentSession, in folder: String) async {
@@ -496,23 +499,45 @@ final class AgentModel {
         pictures.removeAll { item in sent.contains { $0.id == item.id } }
     }
 
-    /// Останавливает ход. Очередь сначала возвращается в поле: иначе она ушла бы сразу после остановки.
+    /// Останавливает ход. Очередь сначала возвращается в поле: иначе она ушла бы сразу после остановки. Её картинки
+    /// скачиваются уже потом — «Стоп» их не ждёт.
     func stop() async {
         guard let status else { return }
-        for item in status.queued { await withdraw(item) }
+        var blobs: [String] = []
+        for item in status.queued { blobs += await takeBack(item, session: status.session) }
         await run { _ = try await $0.json("/api/agent/stop", method: "POST", body: ["expectedSession": status.session]) }
+        await bringPictures(blobs)
     }
 
     /// Сообщение из очереди — обратно в поле вместе с картинками.
     func withdraw(_ item: AgentItem) async {
         guard let session else { return }
+        await bringPictures(await takeBack(item, session: session))
+    }
+
+    /// Слова сообщения из очереди — обратно в поле. Возвращает имена его картинок.
+    private func takeBack(_ item: AgentItem, session: String) async -> [String] {
         guard await run({ _ = try await $0.json("/api/agent/withdraw", method: "POST", body: ["message": item.number, "expectedSession": session]) })
-        else { return }
+        else { return [] }
         let words = AgentText.userWords(item.text)
         draft = [draft, words].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        for blob in item.pictures where pictures.count < Self.pictureLimit {
-            if let data = await picture(blob) { pictures.append(AgentPicture(data: data)) }
+        return item.pictures
+    }
+
+    /// Картинки вернувшихся сообщений — в поле: скачиваются разом, встают по порядку.
+    private func bringPictures(_ blobs: [String]) async {
+        guard !blobs.isEmpty else { return }
+        let key = draftKey
+        let loads = blobs.map { blob in Task { await picture(blob) } }
+        var found: [Data] = []
+        for load in loads {
+            if let data = await load.value { found.append(data) }
         }
+        // Пока они шли, сессию могли сменить: в чужое поле картинки не попадают.
+        guard key == draftKey else { return }
+        let fits = found.prefix(max(0, Self.pictureLimit - pictures.count))
+        pictures += fits.map { AgentPicture(data: $0) }
+        if fits.count < blobs.count { problem = "Вернулись не все картинки: \(fits.count) из \(blobs.count)." }
     }
 
     @discardableResult

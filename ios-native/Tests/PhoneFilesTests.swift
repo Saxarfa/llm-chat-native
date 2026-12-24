@@ -159,6 +159,31 @@ final class PhoneFilesTests: XCTestCase {
         XCTAssertEqual(PhoneFiles.block(["id": "x", "content": "без файлов"], capacity: 8192), "")
     }
 
+    /// Файлы вопросов моделям ПК: код и текст лежат как `text/plain`, Word — целиком, текст из него достаёт телефон.
+    func testFilesOfComputerQuestionsAreRead() async {
+        func file(_ name: String, _ type: String, _ data: Data) -> [String: Any] {
+            ["name": name, "dataUrl": "data:\(type);base64," + data.base64EncodedString()]
+        }
+        let word = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        let good = zip([("word/document.xml", "<w:document><w:body><w:p><w:r><w:t>Смета на ремонт</w:t></w:r></w:p></w:body></w:document>")])
+        let id = "pc-" + UUID().uuidString
+        let message: [String: Any] = ["id": id, "role": "user", "content": "что тут?", "attachments": [
+            file("main.py", "text/plain", Data("print(42)".utf8)), file("data.json", "application/json", Data("{\"a\": 1}".utf8)),
+            file("Смета", word, good), file("битый.docx", word, Data("не архив".utf8)),
+            file("звук.mp3", "audio/mpeg", Data([1, 2])),
+        ]]
+        XCTAssertEqual(PhoneFiles.contents(message).map { $0.name }, ["main.py", "data.json"])
+        let early = PhoneFiles.block(message, capacity: 8192)
+        XCTAssertTrue(early.contains("print(42)"))
+        XCTAssertEqual(PhoneFiles.unread([message]).map { $0.name }, ["Смета", "битый.docx"])
+        await PhoneFiles.read(PhoneFiles.unread([message]))
+        XCTAssertTrue(PhoneFiles.unread([message]).isEmpty, "второй раз не читаются")
+        let block = PhoneFiles.block(message, capacity: 8192)
+        XCTAssertTrue(block.contains("[Файл: Смета]\nСмета на ремонт\n[Конец файла]"), "тип главнее имени")
+        XCTAssertTrue(block.contains("[Файл: битый.docx]\nПрочитать этот файл не удалось."))
+        XCTAssertEqual(block, PhoneFiles.block(message, capacity: 8192))
+    }
+
     /// Большой файл — только подходящие места, маленький — целиком.
     func testLongFileIsCutByTheQuestion() {
         var lines = (0..<600).map { "Строка номер \($0) про погоду и природу без нужных слов." }

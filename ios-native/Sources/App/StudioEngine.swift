@@ -239,6 +239,7 @@ final class StudioModel {
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.pollJobs() }
             group.addTask { await self.pollConfig() }
+            group.addTask { await self.pollSettings() }
         }
         await flush()
     }
@@ -254,6 +255,16 @@ final class StudioModel {
         while !Task.isCancelled {
             await refreshConfig()
             try? await Task.sleep(nanoseconds: config?.online == true ? 30_000_000_000 : 3_000_000_000)
+        }
+    }
+
+    /// Правка с ПК приходит событием, а событие теряется, пока телефон спит или без связи: раз в шесть секунд,
+    /// как у сайта, черновик сверяется сам.
+    private func pollSettings() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            await refreshSettings()
         }
     }
 
@@ -342,6 +353,15 @@ final class StudioModel {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
         }
+    }
+
+    /// Тихая сверка черновика: по опросу и сразу после возвращения связи. Об обрыве говорит опрос заданий.
+    func refreshSettings() async {
+        guard let api, ready, !isPreview else { return }
+        let owner = session
+        guard let result = try? await api.json("/api/images/settings", timeout: 20),
+              owner == session, !Task.isCancelled else { return }
+        accept(result)
     }
 
     /// Ответ сервера с настройками: новее нашего — принять, сверху оставить неотправленные правки.
@@ -808,7 +828,8 @@ final class StudioModel {
 
     var canRestore: Bool {
         if deleting { return false }
-        if case .settings? = undo { return canReuse }
+        // Идущая генерация свои настройки уже взяла; цикл забрал бы возвращённые в следующий арт.
+        if case .settings? = undo { return ready && !loop && !switching && !importing }
         return undo != nil
     }
 

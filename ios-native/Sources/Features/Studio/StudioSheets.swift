@@ -898,11 +898,13 @@ private struct StudioDetailsPanel: View {
     let onCompare: () -> Void
     let done: () -> Void
     @State private var copied = false
+    /// Арт, о котором окно: готовый новый встаёт на сцену, но не сюда — «Удалить арт» относится к тому, что открыли.
+    @State private var opened: StudioJob?
 
     var body: some View {
         let studio = model.studio
         ScrollView {
-            if let job = studio.selected {
+            if let job = opened ?? studio.selected {
                 VStack(alignment: .leading, spacing: 12) {
                     SheetHeader(title: "Об этом арте", subtitle: job.model.isEmpty ? nil : StudioModels.name(job.model))
                     Group {
@@ -998,5 +1000,6 @@ private struct StudioDetailsPanel: View {
                 SettingsNote(text: "Арт не выбран.").padding(.horizontal, 16)
             }
         }
+        .onAppear { if opened == nil { opened = studio.selected } }
     }
 }

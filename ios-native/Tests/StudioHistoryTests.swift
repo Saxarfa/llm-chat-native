@@ -39,9 +39,18 @@ final class StudioHistoryTests: XCTestCase {
         studio.reuse(art, keepSeed: true)
         XCTAssertEqual(studio.draft.seed, "0")
         XCTAssertEqual(studio.draft.prompt, "b")
+        studio.busy = true
+        XCTAssertFalse(studio.canReuse)
+        await studio.restore()
+        XCTAssertEqual(studio.draft, initial, "настройки возвращаются и во время генерации")
+        XCTAssertNil(studio.undo)
+        studio.busy = false
+        studio.reuse(art)
+        studio.loop = true
+        XCTAssertFalse(studio.canRestore, "в цикле — нет")
+        studio.loop = false
         await studio.restore()
         XCTAssertEqual(studio.draft, initial)
-        XCTAssertNil(studio.undo)
         studio.loop = true
         studio.reuse(art)
         XCTAssertEqual(studio.draft, initial)

@@ -70,6 +70,52 @@ final class PhoneModelDataTests: XCTestCase {
         XCTAssertNil(PhoneModels.sha256(url.appendingPathComponent("нет")))
     }
 
+    /// Срок подписанной ссылки CDN: из неё самой, без него — час, но не меньше пяти минут.
+    func testDownloadLinkDeadline() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func until(_ query: String) throws -> Double {
+            DownloadCenter.deadline(try XCTUnwrap(URL(string: "https://cdn.test/m.gguf" + query)), now: now) - now.timeIntervalSince1970
+        }
+        XCTAssertEqual(try until("?Expires=1800007200&Signature=x"), 7200)
+        // 15.01.2027 08:00:00 UTC — это `now`.
+        XCTAssertEqual(try until("?X-Amz-Date=20270115T073000Z&X-Amz-Expires=3600"), 1800)
+        XCTAssertEqual(try until("?X-Amz-Expires=900"), 900)
+        XCTAssertEqual(try until(""), 3600)
+        XCTAssertEqual(try until("?Expires=1700000000"), 300, "свежая ссылка просроченной не считается")
+    }
+
+    /// Данные докачки переходят на новую ссылку, скачанное остаётся.
+    func testResumeDataMovesToTheNewLink() throws {
+        let old = try XCTUnwrap(URL(string: "https://cdn.test/old")), new = try XCTUnwrap(URL(string: "https://cdn.test/new"))
+        let request = try NSKeyedArchiver.archivedData(withRootObject: NSURLRequest(url: old), requiringSecureCoding: true)
+        let info: [String: Any] = ["NSURLSessionDownloadURL": old.absoluteString, "NSURLSessionResumeBytesReceived": 1024,
+                                   "NSURLSessionResumeCurrentRequest": request, "NSURLSessionResumeOriginalRequest": request,
+                                   "NSURLSessionResumeInfoTempFileName": "CFNetworkDownload_1.tmp"]
+        func check(_ info: [String: Any]?, _ kind: String) throws {
+            let info = try XCTUnwrap(info, kind)
+            XCTAssertEqual(info["NSURLSessionDownloadURL"] as? String, new.absoluteString, kind)
+            XCTAssertEqual(info["NSURLSessionResumeBytesReceived"] as? Int, 1024, kind)
+            XCTAssertEqual(info["NSURLSessionResumeInfoTempFileName"] as? String, "CFNetworkDownload_1.tmp", kind)
+            for key in ["NSURLSessionResumeCurrentRequest", "NSURLSessionResumeOriginalRequest"] {
+                let saved = try XCTUnwrap(info[key] as? Data, kind)
+                XCTAssertNotNil(saved.range(of: Data(new.absoluteString.utf8)), kind)
+                XCTAssertNil(saved.range(of: Data(old.absoluteString.utf8)), kind)
+            }
+        }
+        let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        let first = try XCTUnwrap(DownloadCenter.moved(plist, to: new))
+        try check(PropertyListSerialization.propertyList(from: first, format: nil) as? [String: Any], "словарь")
+        let writer = NSKeyedArchiver(requiringSecureCoding: true)
+        writer.encode(info as NSDictionary, forKey: "NSKeyedArchiveRootObjectKey")
+        writer.finishEncoding()
+        let second = try XCTUnwrap(DownloadCenter.moved(writer.encodedData, to: new))
+        let reader = try NSKeyedUnarchiver(forReadingFrom: second)
+        reader.requiresSecureCoding = false
+        try check(reader.decodeObject(forKey: "NSKeyedArchiveRootObjectKey") as? [String: Any], "архив")
+        XCTAssertNil(DownloadCenter.moved(Data("не данные докачки".utf8), to: new), "непонятное качается сначала")
+        XCTAssertNil(DownloadCenter.moved(try PropertyListSerialization.data(fromPropertyList: ["a": 1], format: .xml, options: 0), to: new))
+    }
+
     /// Проектор картинок (mmproj) качается вместе с моделью: предпочтение — F16, затем BF16, Q8_0.
     func testVisionProjectorIsPicked() {
         let tree: [[String: Any]] = [

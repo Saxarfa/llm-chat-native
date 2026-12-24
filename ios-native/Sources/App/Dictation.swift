@@ -11,6 +11,8 @@ final class Dictation {
     /// Почему не получилось начать — показывается над полем ввода.
     var problem: String?
 
+    /// Какая запись идёт. Опоздавшее от прежней — её последний текст и её конец — новой не касается.
+    @ObservationIgnored private var run = UUID()
     @ObservationIgnored private var engine: AVAudioEngine?
     @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
     @ObservationIgnored private var task: SFSpeechRecognitionTask?
@@ -26,15 +28,20 @@ final class Dictation {
 
     @MainActor
     func start(current: String, update: @escaping (String) -> Void) async {
+        let run = UUID()
+        self.run = run
         problem = nil
         let speech = await withCheckedContinuation { (done: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
             SFSpeechRecognizer.requestAuthorization { done.resume(returning: $0) }
         }
+        guard self.run == run else { return }
         guard speech == .authorized else {
             problem = "Разрешите распознавание речи: Настройки iPhone → Selene."
             return
         }
-        guard await AVAudioApplication.requestRecordPermission() else {
+        let allowed = await AVAudioApplication.requestRecordPermission()
+        guard self.run == run else { return }
+        guard allowed else {
             problem = "Разрешите доступ к микрофону: Настройки iPhone → Selene."
             return
         }
@@ -75,7 +82,7 @@ final class Dictation {
             let text = result?.bestTranscription.formattedString
             let final = result?.isFinal ?? false
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.run == run else { return }
                 if let text, !text.isEmpty { update(prefix + text) }
                 if final || error != nil { self.finish() }
             }
@@ -91,6 +98,16 @@ final class Dictation {
         request?.endAudio()
         active = false
         Haptics.tap()
+    }
+
+    /// Вопрос отправлен: запись бросается вместе с тем, что ещё не распознано, — иначе опоздавший финал вернул бы
+    /// отправленное в поле. Микрофон к этому моменту бывает уже выключен.
+    @MainActor
+    func cancel() {
+        run = UUID()
+        guard engine != nil else { return }
+        task?.cancel()
+        finish()
     }
 
     @MainActor

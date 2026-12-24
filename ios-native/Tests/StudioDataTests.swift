@@ -54,6 +54,42 @@ final class StudioDataTests: XCTestCase {
         studio.reset()
     }
 
+    /// Черновик поменяли на ПК, пока телефон спал: сверка его приносит, а набранное здесь остаётся сверху.
+    @MainActor
+    func testSettingsCatchUpAfterSleep() async {
+        var version = 1
+        var values: [String: Any] = ["prompt": "старый", "steps": 30, "cfg": 4.0]
+        let server = StubServer { method, _, body in
+            if method == "PATCH" {
+                version += 1
+                values.merge(body["values"] as? [String: Any] ?? [:]) { _, new in new }
+            }
+            return ["version": version, "values": values]
+        }
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        app.api = server.api
+        let studio = app.studio
+        defer { studio.reset() }
+        await studio.refreshSettings()
+        XCTAssertEqual(server.log, [], "до первой загрузки сверять нечего")
+        await studio.loadSettings()
+        XCTAssertEqual(studio.draft.prompt, "старый")
+        version = 2
+        values["prompt"] = "новый"
+        await studio.refreshSettings()
+        XCTAssertEqual(studio.draft.prompt, "новый")
+        studio.edit { $0.cfg = 5 }
+        version = 3
+        values["prompt"] = "ещё новее"
+        await studio.refreshSettings()
+        XCTAssertEqual(studio.draft.prompt, "ещё новее")
+        XCTAssertEqual(studio.draft.cfg, 5)
+        _ = await studio.flush()
+        XCTAssertEqual(values["prompt"] as? String, "ещё новее", "правка числа не возвращает старый промпт")
+        XCTAssertEqual(values["cfg"] as? Double, 5)
+        XCTAssertNil(studio.syncError)
+    }
+
     func testModelStrengthZeroIsKept() {
         let lora = StudioLora(json: json(#"{"name": "a.safetensors", "strength": 0, "strength_clip": 1}"#))
         XCTAssertEqual(lora?.strength, 0)

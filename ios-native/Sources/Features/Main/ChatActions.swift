@@ -34,7 +34,10 @@ struct ChatActions: ViewModifier {
                 }
                 Button("Отмена", role: .cancel) { deleting = nil }
             } message: {
-                Text("«\(deleting?.title ?? "")» переместится в корзину.")
+                let title = deleting?.title ?? ""
+                Text(deleting.map { model.onlyHere($0.id) } == true
+                     ? "«\(title)» есть только на этом телефоне и удалится насовсем."
+                     : "«\(title)» переместится в корзину.")
             }
     }
 }

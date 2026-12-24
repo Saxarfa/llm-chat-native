@@ -367,6 +367,11 @@ struct AgentFeed {
     static let outputKept = 20_000
     private static let modelKinds: Set<String> = ["text", "reasoning", "call", "summary", "end", "todos"]
 
+    /// Строка о запросе, отправленном заново (`r<ход>`): ответ, который писался, начинается сначала.
+    private static func startedOver(_ item: AgentItem) -> Bool {
+        item.kind == "note" && item.id.first == "r" && item.id.count > 1 && item.id.dropFirst().allSatisfy { ("0"..."9").contains($0) }
+    }
+
     private(set) var items: [AgentItem] = []
     private(set) var status: AgentStatus?
     private(set) var card: AgentCard?
@@ -376,10 +381,16 @@ struct AgentFeed {
     private(set) var thinking = false
     private(set) var error: String?
     private(set) var running: [String] = []
+    /// Последнее обновление начало ответ сначала: прежние слова на экране уже не дописываются.
+    private(set) var restarted = false
     private var places: [String: Int] = [:]
 
     mutating func apply(_ update: [String: Any], now: Date = Date()) {
-        switch update["type"] as? String {
+        let kind = update["type"] as? String
+        // Скорость локальной модели приходит событием без слов: новым словом она не считается.
+        if kind == "live" || kind == "thinking", update["tokensPerSecond"] is NSNumber, (update["text"] as? String ?? "").isEmpty { return }
+        restarted = false
+        switch kind {
         case "snapshot":
             items = []
             places = [:]
@@ -396,8 +407,9 @@ struct AgentFeed {
             let list = AgentItem.list(update["items"])
             put(list)
             for item in list where item.isCall && !["run", "wait", "ask"].contains(item.state) { outputs[item.id] = nil }
-            // Ответ, который писался, пришёл целиком.
-            if list.contains(where: { Self.modelKinds.contains($0.kind) }) {
+            restarted = list.contains(where: Self.startedOver)
+            // Ответ, который писался, пришёл целиком или запрошен заново.
+            if restarted || list.contains(where: { Self.modelKinds.contains($0.kind) }) {
                 live = ""
                 thinking = false
             }

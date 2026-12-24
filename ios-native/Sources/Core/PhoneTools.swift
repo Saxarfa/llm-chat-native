@@ -214,10 +214,14 @@ enum PhoneCalculator {
         private let chars: [Character]
         private var place = 0
         private var depth = 0
+        /// Запятая делит числа функции — «round(10/3, 2)»; в остальных местах она отделяет дробь — «12,5».
+        private var commaSplits = false
 
         init(_ raw: String) {
             let text = raw.replacingOccurrences(of: "×", with: "*").replacingOccurrences(of: "÷", with: "/").replacingOccurrences(of: "−", with: "-")
-                .replacingOccurrences(of: "**", with: "^").replacingOccurrences(of: ",", with: ".").lowercased()
+                .replacingOccurrences(of: "**", with: "^").lowercased()
+                // Запятая с пробелом после неё дробь не отделяет: «max(1,5, 2)».
+                .replacingOccurrences(of: ",\\s+", with: ";", options: .regularExpression)
             chars = text.filter { !$0.isWhitespace && $0 != "_" }.map { $0 }
         }
 
@@ -236,7 +240,7 @@ enum PhoneCalculator {
         mutating func expression() -> Double? {
             depth += 1
             defer { depth -= 1 }
-            guard depth < 64, var left = term() else { return nil }
+            guard depth < 128, var left = term() else { return nil }
             while true {
                 if take("+") {
                     guard let right = term() else { return nil }
@@ -270,6 +274,10 @@ enum PhoneCalculator {
         }
 
         private mutating func unary() -> Double? {
+            depth += 1
+            defer { depth -= 1 }
+            // «-----5» и «2^2^2…» углубляются здесь, мимо скобок.
+            guard depth < 128 else { return nil }
             if take("-") { return unary().map { -$0 } }
             if take("+") { return unary() }
             return power()
@@ -289,11 +297,14 @@ enum PhoneCalculator {
 
         private mutating func value() -> Double? {
             if take("(") {
+                let outer = commaSplits
+                commaSplits = false
+                defer { commaSplits = outer }
                 guard let inner = expression(), take(")") else { return nil }
                 return inner
             }
             var text = ""
-            while let digit = peek(), digit.isNumber || digit == "." {
+            while let digit = peek(), digit.isNumber || digit == "." || (digit == "," && !commaSplits) {
                 text.append(digit)
                 place += 1
                 // 1e6 и 2.5e-3.
@@ -305,7 +316,7 @@ enum PhoneCalculator {
                     }
                 }
             }
-            if !text.isEmpty { return Double(text) }
+            if !text.isEmpty { return Self.number(text) }
             while let letter = peek(), letter.isLetter || (!text.isEmpty && letter.isNumber) {
                 text.append(letter)
                 place += 1
@@ -318,15 +329,59 @@ enum PhoneCalculator {
             }
         }
 
+        /// Число с запятыми: «12,5», «1,234,567», «1,234.5», «1.234,5». «12,500» — и двенадцать с половиной, и двенадцать тысяч:
+        /// такое не считается, модель запишет иначе.
+        private static func number(_ text: String) -> Double? {
+            guard text.contains(",") else { return Double(text) }
+            let parts = text.components(separatedBy: "e")
+            let body = parts[0], power = parts.count > 1 ? "e" + parts[1] : ""
+            let mixed = body.contains(".")
+            var whole = body, fraction = ""
+            if mixed || body.filter({ $0 == "," }).count == 1 {
+                guard let point = body.last(where: { $0 == "," || $0 == "." }) else { return nil }
+                let halves = body.split(separator: point, omittingEmptySubsequences: false).map(String.init)
+                guard halves.count == 2, !halves[1].isEmpty else { return nil }
+                (whole, fraction) = (halves[0], "." + halves[1])
+                if !mixed, halves[1].count == 3, (1...3).contains(whole.count), whole.first != "0" { return nil }
+            }
+            let groups = whole.split(omittingEmptySubsequences: false) { $0 == "," || $0 == "." }
+            guard groups.count == 1 || ((1...3).contains(groups[0].count) && groups.dropFirst().allSatisfy { $0.count == 3 }) else { return nil }
+            return Double(groups.joined() + fraction + power)
+        }
+
+        /// Делят ли числа этой функции точкой с запятой: тогда запятые в них — дробные, «max(1,5; 2)».
+        private func splitsBySemicolon() -> Bool {
+            var level = 0
+            for char in chars[place...] {
+                if char == "(" { level += 1 }
+                if char == ")" { level -= 1 }
+                if level < 0 { return false }
+                if char == ";", level == 0 { return true }
+            }
+            return false
+        }
+
         private mutating func function(_ name: String) -> Double? {
             guard take("(") else { return nil }
+            let outer = commaSplits
+            commaSplits = ["min", "max", "round", "log"].contains(name) && !splitsBySemicolon()
+            defer { commaSplits = outer }
             var list: [Double] = []
             repeat {
                 guard let item = expression() else { return nil }
                 list.append(item)
-            } while take(";")
+            } while take(";") || (commaSplits && take(","))
             guard take(")"), let x = list.first else { return nil }
             switch name {
+            case "min": return list.min()
+            case "max": return list.max()
+            case "round" where list.count == 2:
+                guard abs(list[1]) <= 15, list[1] == list[1].rounded() else { return nil }
+                let scale = pow(10, list[1])
+                return (x * scale).rounded() / scale
+            case "log" where list.count == 2:
+                return x > 0 && list[1] > 0 && list[1] != 1 ? log(x) / log(list[1]) : nil
+            case _ where list.count > 1: return nil
             case "sqrt": return x >= 0 ? x.squareRoot() : nil
             case "abs": return abs(x)
             case "round": return x.rounded()
@@ -339,8 +394,6 @@ enum PhoneCalculator {
             case "sin": return sin(x)
             case "cos": return cos(x)
             case "tan", "tg": return tan(x)
-            case "min": return list.min()
-            case "max": return list.max()
             default: return nil
             }
         }

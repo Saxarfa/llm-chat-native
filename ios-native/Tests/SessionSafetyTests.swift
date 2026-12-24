@@ -129,6 +129,58 @@ final class SessionSafetyTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("pc-1").path))
     }
 
+    /// Вопрос, который не ушёл, переживает и выгрузку приложения, и истёкший вход — вместе с вложениями, названием новой
+    /// сессии и её поиском.
+    @MainActor
+    func testUnsentQuestionSurvivesRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func start() throws -> AppModel {
+            let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+            app.serverURL = URL(string: "http://pc.test:8000")
+            app.user = try JSONDecoder().decode(User.self, from: Data(#"{"id":1,"username":"qa","display_name":"QA"}"#.utf8))
+            app.openDrafts(root: root)
+            app.phase = .ready
+            return app
+        }
+        let app = try start()
+        app.api = StubServer { _, _, _ in throw APIError(status: 0, message: "нет связи") }.api
+        app.draftModel = "qwen"
+        app.draftOverrides = ["searchMode": "disabled"]
+        let file = DraftAttachment(name: "заметки.md", dataURL: "data:text/markdown;base64,0YI=", kind: .markdown, tokens: 7)
+        let sent = await app.send("не потеряй", attachments: [file])
+        XCTAssertTrue(sent)
+        let id = try XCTUnwrap(app.activeChatID)
+        let question = try XCTUnwrap(app.queued[id]?.first)
+        app.drafts.flush()
+        let written = root.appendingPathComponent("pc.test-8000-1").appendingPathComponent(file.id.uuidString + ".txt")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: written.path) { try await Task.sleep(nanoseconds: 20_000_000) }
+
+        let next = try start()
+        XCTAssertEqual(next.queued[id]?.map(\.text), ["не потеряй"])
+        XCTAssertEqual(next.queued[id]?.first?.failed, true, "сам он не уходит")
+        XCTAssertEqual(next.queued[id]?.first?.messageID, question.messageID, "ПК узнает уже принятый")
+        XCTAssertEqual(next.queued[id]?.first?.attachments, [file])
+        XCTAssertEqual(next.queued[id]?.first?.attachments.first?.dataURL, file.dataURL)
+        let row = next.unsentSessions(besides: []).first
+        XCTAssertEqual(row?.id, id)
+        XCTAssertEqual(row?.title, "не потеряй")
+        XCTAssertEqual(row?.modelID, "qwen")
+        XCTAssertEqual(next.chatMeta[id]?.overrides["searchMode"] as? String, "disabled")
+        XCTAssertTrue(next.unsentSessions(besides: [id]).isEmpty)
+
+        await next.logout(forget: false)
+        XCTAssertTrue(next.queued.isEmpty)
+        let again = try start()
+        XCTAssertEqual(again.queued[id]?.count, 1, "истёкший вход вопрос не стирает")
+        again.queued[id] = nil
+        again.drafts.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: written.path))
+        let last = try start()
+        XCTAssertTrue(last.queued.isEmpty)
+        last.drafts.forget()
+    }
+
     // MARK: - Актёр
 
     private let model = "claude/claude-opus-5-6"

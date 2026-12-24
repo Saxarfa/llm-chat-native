@@ -31,6 +31,8 @@ struct LocalChat {
     /// по ним понятно, менял ли её там кто-то ещё.
     var synced: String?
     var sent: String?
+    /// Прошлые отправки, на которые ПК не ответил: дойти могла любая из них.
+    var unconfirmed: [String] = []
     /// Открытая на ПК ветка.
     var serverBranch: String?
     /// Название и модель, какие у сессии на ПК: отличаются от здешних — их меняли на телефоне, и только тогда здешние главнее.
@@ -66,6 +68,7 @@ struct LocalChat {
         if overridesDirty { json["overridesDirty"] = true }
         if let synced { json["synced"] = synced }
         if let sent { json["sent"] = sent }
+        if !unconfirmed.isEmpty { json["unconfirmed"] = unconfirmed }
         if let serverBranch { json["serverBranch"] = serverBranch }
         if let serverTitle { json["serverTitle"] = serverTitle }
         if let serverModel { json["serverModel"] = serverModel }
@@ -75,8 +78,8 @@ struct LocalChat {
     init(id: String, title: String, model: String, messages: [[String: Any]], overrides: [String: Any],
          created: Double, serverUpdatedAt: Double, changed: Double, dirty: Bool, pinned: Bool = false,
          digest: PhoneSummary? = nil, autoCompact: Bool = true, tree: PhoneHistory.Tree? = nil,
-         overridesDirty: Bool = false, synced: String? = nil, sent: String? = nil, serverBranch: String? = nil,
-         serverTitle: String? = nil, serverModel: String? = nil) {
+         overridesDirty: Bool = false, synced: String? = nil, sent: String? = nil, unconfirmed: [String] = [],
+         serverBranch: String? = nil, serverTitle: String? = nil, serverModel: String? = nil) {
         self.id = id
         self.title = title
         self.model = model
@@ -94,9 +97,17 @@ struct LocalChat {
         self.overridesDirty = overridesDirty
         self.synced = synced
         self.sent = sent
+        self.unconfirmed = unconfirmed
         self.serverBranch = serverBranch
         self.serverTitle = serverTitle
         self.serverModel = serverModel
+    }
+
+    /// Сейчас уйдёт эта переписка. Прошлая, оставшаяся без ответа, не забывается: ПК мог её записать, и тогда
+    /// узнать в ней свою можно только по отпечатку.
+    mutating func willSend(_ stamp: String) {
+        if let sent, sent != stamp, !unconfirmed.contains(sent) { unconfirmed = (unconfirmed + [sent]).suffix(40) }
+        sent = stamp
     }
 
     /// Пустую сессию ПК называет «Новый чат», приложение — «Новая сессия»: это одно и то же название.
@@ -142,6 +153,7 @@ struct LocalChat {
         overridesDirty = (json["overridesDirty"] as? Bool) ?? false
         synced = json["synced"] as? String
         sent = json["sent"] as? String
+        unconfirmed = (json["unconfirmed"] as? [String]) ?? []
         serverBranch = json["serverBranch"] as? String
         serverTitle = json["serverTitle"] as? String
         serverModel = json["serverModel"] as? String

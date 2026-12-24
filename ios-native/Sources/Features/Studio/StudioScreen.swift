@@ -77,7 +77,8 @@ struct StudioScreen: View {
         .task { await studio.run() }
         .task { await studio.pollRecipes() }
         .sheet(item: $panel, onDismiss: {
-            if let id = pendingViewer, studio.selected?.id == id { viewer = ViewerItem(source: .art(id)) }
+            // Пока окно было открыто, на сцену мог встать новый арт — открывается тот, который просили.
+            if let id = pendingViewer { viewer = ViewerItem(source: .art(id)) }
             pendingViewer = nil
             // Второе окно открывается, когда первое ушло: вместе iOS их не показывает.
             if let next = pendingWindow { window = next }
@@ -363,6 +364,8 @@ private struct StudioArtPage: View {
     let id: String
     let onOpen: (ViewerOrigin?) -> Void
     @State private var preview: UIImage?
+    /// Почему арта нет.
+    @State private var trouble: String?
 
     var body: some View {
         GeometryReader { page in
@@ -374,6 +377,12 @@ private struct StudioArtPage: View {
                         .scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                         .padding(6)
+                } else if let trouble {
+                    Text(trouble)
+                        .font(.system(size: TextSize.note))
+                        .foregroundStyle(Theme.muted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
                 } else {
                     DelayedSpinner()
                 }
@@ -390,9 +399,30 @@ private struct StudioArtPage: View {
                 onOpen(ViewerOrigin(frame: frame, cornerRadius: Radius.control, image: image))
             }
         }
-        .task(id: id) {
-            let loaded = await model.artImage(id, preview: true)
-            if !Task.isCancelled { preview = loaded }
+        .task(id: id) { await load() }
+    }
+
+    /// Не загрузился из-за связи или сервера — повтор через 1, 2, 4, 8 и дальше каждые 10 с, как на сайте.
+    private func load() async {
+        var wait = 1.0
+        while !Task.isCancelled {
+            do {
+                let loaded = try await model.loadArt(id, preview: true)
+                guard !Task.isCancelled else { return }
+                preview = loaded
+                trouble = nil
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                let status = (error as? APIError)?.status ?? 0
+                guard status == 0 || status >= 500 || status == 408 || status == 429 else {
+                    trouble = status == 404 ? "Файл арта не найден." : "Не удалось загрузить изображение."
+                    return
+                }
+                trouble = "Не удалось загрузить изображение. Повторяю загрузку…"
+                try? await Task.sleep(for: .seconds(wait))
+                wait = min(10, wait * 2)
+            }
         }
     }
 }
@@ -498,7 +528,8 @@ private struct QueueTile: View {
 struct StudioThumb: View {
     @Environment(AppModel.self) private var model
     let id: String
-    @State private var image: UIImage?
+    /// Картинка вместе с номером арта: у плитки, перешедшей к другому, прежняя не остаётся.
+    @State private var picture: (id: String, image: UIImage)?
 
     var body: some View {
         // Размер задаёт подложка, а картинка заранее обрезана в квадрат: `scaledToFill`
@@ -506,8 +537,8 @@ struct StudioThumb: View {
         // а невидимый выступ после `clipped` всё равно ловил нажатия.
         Theme.surface
             .overlay {
-                if let image {
-                    Image(uiImage: image)
+                if let picture, picture.id == id {
+                    Image(uiImage: picture.image)
                         .resizable()
                         .scaledToFill()
                         .transition(.opacity)
@@ -516,10 +547,12 @@ struct StudioThumb: View {
             .clipped()
             .contentShape(Rectangle())
             .task(id: id) {
-                if image == nil { image = ImageStore.image("art:\(id):t").map(Self.square) }
-                if image == nil, let loaded = await model.studio.thumbnail(id) {
+                guard picture?.id != id else { return }
+                if let ready = ImageStore.image("art:\(id):t") {
+                    picture = (id, Self.square(ready))
+                } else if let loaded = await model.studio.thumbnail(id), !Task.isCancelled {
                     let square = Self.square(loaded)
-                    withAnimation(.easeOut(duration: 0.2)) { image = square }
+                    withAnimation(.easeOut(duration: 0.2)) { picture = (id, square) }
                 }
             }
     }

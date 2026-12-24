@@ -113,6 +113,17 @@ final class PhoneToolsTests: XCTestCase {
         for (text, value) in cases {
             XCTAssertEqual(PhoneCalculator.evaluate(text) ?? .nan, value, accuracy: 1e-9, text)
         }
+        // Запятая: дробь, разделитель тысяч или граница между числами функции.
+        let commas: [(String, Double)] = [("round(1000*1.05^3, 2)", 1157.63), ("round(10/3, 2)", 3.33), ("max(3, 5)", 5),
+                                          ("max(3,5)", 5), ("min(10, 20)", 10), ("log(8, 2)", 3), ("max(1,5; 2)", 2), ("max(1,5, 2,5)", 2.5), ("sqrt(2,25)", 1.5),
+                                          ("1,234,567*2", 2_469_134), ("1,234.5*2", 2469), ("1.234,5*2", 2469), ("max(2, sqrt(16), 3)", 4)]
+        for (text, value) in commas {
+            XCTAssertEqual(PhoneCalculator.evaluate(text) ?? .nan, value, accuracy: 1e-9, text)
+        }
+        // «12,500» — и двенадцать с половиной, и двенадцать с половиной тысяч: лучше не ответить, чем ошибиться в тысячу раз.
+        for bad in ["12,500*4", "sqrt(4, 9)", "12, 5*2", String(repeating: "-", count: 5000) + "5", String(repeating: "2^", count: 5000) + "2"] {
+            XCTAssertNil(PhoneCalculator.evaluate(bad), String(bad.prefix(20)))
+        }
         XCTAssertEqual(PhoneCalculator.evaluate("2pi") ?? 0, 2 * Double.pi, accuracy: 1e-12)
         for bad in ["", "2+", "1/0", "два плюс два", "2+2)", "(1", "sqrt(-1)", "system(1)", String(repeating: "(", count: 500), "1..2"] {
             XCTAssertNil(PhoneCalculator.evaluate(bad), bad)

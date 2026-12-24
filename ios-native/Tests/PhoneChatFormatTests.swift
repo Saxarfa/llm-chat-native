@@ -42,5 +42,6 @@ final class PhoneChatFormatTests: XCTestCase {
     func testCleanOldAnswer() {
         XCTAssertEqual(PhoneChatFormat.clean("Ответ.\n<|im_end|>\n<|im_start|>user\nещё"), "Ответ.\n")
         XCTAssertEqual(PhoneChatFormat.clean("Обычный ответ"), "Обычный ответ")
+        XCTAssertEqual(PhoneChatFormat.clean("Было <s>1000</s>, стало 800"), "Было <s>1000</s>, стало 800", "зачёркнутое в HTML — не конец ответа")
     }
 }

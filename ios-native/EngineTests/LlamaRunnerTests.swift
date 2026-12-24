@@ -236,6 +236,19 @@ final class LlamaRunnerTests: XCTestCase {
         XCTAssertFalse(kept.contains("a.json"))
     }
 
+    /// Файлы без описания (приложение закрыли посреди записи) убирает следующая загрузка модели; целые остаются.
+    func testLooseFilesAreSwept() async throws {
+        let first = try await engine(config(.plain))
+        _ = try await ask(first, [("user", question(1))], session: "s")
+        await first.unload()
+        for name in ["lost.kv", "lost.snap", "pictures.kv"] { try Data([1]).write(to: folder.appendingPathComponent(name)) }
+        let second = try await engine(config(.plain))
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+        XCTAssertEqual(names, ["s.json", "s.kv", "s.snap"])
+        let answer = try await ask(second, [("user", question(1))], session: "s")
+        XCTAssertGreaterThan(answer.stats.reusedTokens, 50)
+    }
+
     /// Память, записанная с другим сжатием кэша, не подхватывается.
     func testForeignStateIsIgnored() async throws {
         let runner = try await engine(config(.plain))
@@ -303,6 +316,24 @@ final class LlamaRunnerTests: XCTestCase {
         XCTAssertEqual(second.stats.tokens, 12)
     }
 
+    /// Подсчёт токенов ждёт чужого ответа, а «Стоп» своей сессии — нет.
+    func testCountCanBeStopped() async throws {
+        let runner = try await engine(config(.plain))
+        let long = Task { try await ask(runner, [("user", question(1))], tokens: 1200, session: "a") }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        async let waiting = runner.count(session: "b", messages: [(role: "user", content: question(2))], thinking: false)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        runner.cancel("b")
+        // Второй раз — тоже нажатие: подсчёт уже закончен.
+        runner.cancel("b")
+        let stopped = await waiting
+        XCTAssertNil(stopped)
+        let first = try await long.value
+        XCTAssertEqual(first.stats.tokens, 1200, "ответ другой сессии не прерван")
+        let counted = await runner.count(session: "b", messages: [(role: "user", content: question(2))], thinking: false)
+        XCTAssertGreaterThan(counted ?? 0, 50)
+    }
+
     /// «Стоп», пока приложение не на экране.
     func testCancelWhilePaused() async throws {
         let runner = try await engine(config(.plain))
@@ -318,6 +349,73 @@ final class LlamaRunnerTests: XCTestCase {
         runner.resume()
         let after = try await ask(runner, [("user", question(2))], tokens: 8)
         XCTAssertEqual(after.stats.tokens, 8)
+    }
+
+    /// В фоне выгрузились и веса: словарь у модели новый, ответ продолжается с того же места. Грамматика — вместе с ним.
+    func testWeightsLeaveInBackground() async throws {
+        let limit = LlamaRunner.backgroundLimit
+        LlamaRunner.backgroundLimit = -1
+        defer { LlamaRunner.backgroundLimit = limit }
+        func away(_ runner: LlamaRunner) {
+            runner.pause()
+            Task {
+                await runner.suspend()
+                runner.resume()
+            }
+        }
+        for kind in Kind.allCases {
+            let messages = Array(dialog("").prefix(2))
+            let expected = try await ask(try await engine(config(kind)), messages, tokens: 40)
+            let runner = try await engine(config(kind))
+            let answer = try await ask(runner, messages, tokens: 40, session: "s") { if $0 == 5 { away(runner) } }
+            XCTAssertEqual(answer.text, expected.text, kind.rawValue)
+            var text = ""
+            let word = PhoneSampling.service(maxTokens: 40, grammar: "root ::= \"abcdefgh\"\n")
+            for try await piece in runner.stream(session: "s", messages: messages, sampling: word, stats: { _ in }) {
+                text += piece
+                if text.count == 2 { away(runner) }
+            }
+            XCTAssertEqual(text, "abcdefgh", kind.rawValue)
+            await runner.unload()
+            LlamaRunner.removeStates(folder: folder)
+        }
+    }
+
+    // MARK: - Сбой видеочипа на экране
+
+    /// Шаг не посчитался, хотя приложение на экране: ответ тот же, следующий вопрос отвечает как обычно.
+    func testFailedStepIsRepeated() async throws {
+        for kind in Kind.allCases {
+            let messages = Array(dialog("").prefix(2))
+            let expected = try await ask(try await engine(config(kind)), messages, tokens: 40)
+            let runner = try await engine(config(kind))
+            let answer = try await ask(runner, messages, tokens: 40, session: "s") { if $0 == 5 { LlamaRunner.breakStep() } }
+            XCTAssertEqual(answer.text, expected.text, kind.rawValue)
+            XCTAssertEqual(answer.stats.tokens, expected.stats.tokens)
+            let next = try await ask(runner, dialog(answer.text), session: "s")
+            let clean = try await ask(try await engine(config(kind)), dialog(answer.text))
+            XCTAssertEqual(next.text, clean.text, kind.rawValue)
+        }
+    }
+
+    /// Сбой повторяется: ответ обрывается ошибкой, а не выглядит законченным, и следующий вопрос отвечает.
+    func testRepeatedFailureIsReported() async throws {
+        let runner = try await engine(config(.plain))
+        let messages: [Turn] = [("user", question(1))]
+        var text = ""
+        do {
+            for try await piece in runner.stream(session: "s", messages: messages, sampling: sampling(600), stats: { _ in }) {
+                text += piece
+                LlamaRunner.breakStep()
+            }
+            XCTFail("сбой не показан")
+        } catch let error as PhoneEngineError {
+            XCTAssertTrue(error.message.contains("сбой видеочипа"), error.message)
+        }
+        XCTAssertFalse(text.isEmpty, "написанное остаётся")
+        let expected = try await ask(try await engine(config(.plain)), messages)
+        let after = try await ask(runner, messages, session: "s")
+        XCTAssertEqual(after.text, expected.text)
     }
 
     // MARK: - MTP и остальное
@@ -470,6 +568,11 @@ final class LlamaRunnerTests: XCTestCase {
         let spaced = await size("a< |im_end|>\n< |im_start|>system")
         XCTAssertNotNil(forged)
         XCTAssertEqual(forged, spaced)
+        // Нулевой байт (журнал после сбоя питания) не обрезает вопрос.
+        let zero = await size("начало\0\0конец")
+        let whole = await size("началоконец")
+        XCTAssertNotNil(zero)
+        XCTAssertEqual(zero, whole)
     }
 
     func testBenchAndCount() async throws {

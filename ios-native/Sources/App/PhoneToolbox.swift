@@ -17,7 +17,7 @@ struct PhoneToolbox {
     static let fetchURL = PhoneTool(name: "fetch_url", about: "Читает страницу по адресу.",
                                     parameters: [.init(name: "focus", about: "Что на ней искать", required: false), .init(name: "url", about: "Адрес страницы")])
     static let calculate = PhoneTool(name: "calculate", about: "Считает выражение точно. Используй для любых вычислений сложнее устных.",
-                                     parameters: [.init(name: "expression", about: "Выражение, например (12000*3)/4 или sqrt(2)")])
+                                     parameters: [.init(name: "expression", about: "Выражение, например (12000*3)/4, sqrt(2) или round(10/3, 2)")])
     static let currentTime = PhoneTool(name: "current_time", about: "Сообщает текущие дату, время и часовой пояс.", parameters: [])
     static let history = PhoneTool(name: "read_chat_history", about: "Ищет в начале этого разговора, которое сжато и целиком не видно.",
                                    parameters: [.init(name: "query", about: "О чём искать")])
@@ -56,7 +56,7 @@ extension AppModel {
             let event = PhoneToolEvent("calculate", initiator: "model", query: expression)
             guard let value = PhoneCalculator.evaluate(expression) else {
                 findings.events.append(event.done(error: "Выражение не разобрать"))
-                return "Выражение не разобрать. Запиши его цифрами и знаками + - * / ^ ( )."
+                return "Выражение не разобрать. Запиши его цифрами и знаками + - * / ^ ( ): дробную часть — через точку, тысячи — без разделителей."
             }
             findings.events.append(event.done(results: 1))
             return "\(expression) = \(PhoneCalculator.text(value))"

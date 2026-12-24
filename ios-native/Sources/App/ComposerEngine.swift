@@ -101,6 +101,36 @@ extension AppModel {
         return id
     }
 
+    /// Вопросы, которых ПК ещё не получил, — на диск. «Инкогнито» туда не пишется.
+    func keepQuestions(_ ids: Set<String>) {
+        guard preview == nil else { return }
+        for id in ids where !id.hasPrefix(PhoneService.incognito) {
+            let waiting = (outgoing[id].map { [$0] } ?? []) + (queued[id] ?? [])
+            drafts.setQueue(waiting, for: id, title: chats.first { $0.id == id }?.title, overrides: chatMeta[id]?.overrides ?? [:])
+        }
+    }
+
+    /// Вопросы прошлого запуска или входа: «Не ушло», повторяет их сам пользователь.
+    func restoreQuestions() {
+        for (id, draft) in drafts.items where !draft.queue.isEmpty { queued[id] = draft.queue }
+    }
+
+    /// Новые сессии, первого вопроса которых ПК так и не получил: кроме этого телефона, о них не знает никто.
+    func unsentSessions(besides known: Set<String>) -> [ChatSummary] {
+        var result: [ChatSummary] = []
+        for (id, items) in queued where !known.contains(id) {
+            guard let first = items.first else { continue }
+            let draft = drafts.items[id]
+            if chatMeta[id] == nil {
+                let saved = draft?.overrides.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                chatMeta[id] = ChatMeta(overrides: saved ?? [:], branch: first.branch)
+            }
+            result.append(ChatSummary(id: id, title: draft?.title ?? (first.text.isEmpty ? "Новая сессия" : String(first.text.prefix(42))),
+                                      updatedAt: (draft?.changed ?? Date()).timeIntervalSince1970 * 1000, modelID: first.model))
+        }
+        return result.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
     func enqueue(_ text: String, attachments: [DraftAttachment]) {
         guard let id = activeChatID else { return }
         queued[id, default: []].append(QueuedMessage(text: text, attachments: attachments,
@@ -137,10 +167,12 @@ extension AppModel {
             queued[id]?.removeFirst()
             if queued[id]?.isEmpty == true { queued[id] = nil }
             let sent = await send(next.text, attachments: next.attachments, queuedItem: next)
-            if !sent, chats.contains(where: { $0.id == id }) {
+            let place = actualID(id)
+            if !sent, chats.contains(where: { $0.id == place }) {
                 var failed = next
                 failed.failed = true
-                queued[id, default: []].insert(failed, at: 0)
+                if place != id { failed.branch = chatMeta[place]?.branch ?? "main" }
+                queued[place, default: []].insert(failed, at: 0)
             }
         }
     }

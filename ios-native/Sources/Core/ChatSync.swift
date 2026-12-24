@@ -89,6 +89,11 @@ struct ChatSnapshot {
         return Self.accepted(message: message, branch: branch, chat: chat, generating: generating)
     }
 
+    /// Вопрос записан, даже если ответа на него нет.
+    func holds(message: String) -> Bool {
+        ((chat?["messages"] as? [[String: Any]]) ?? []).contains { $0["id"] as? String == message }
+    }
+
     static func accepted(message: String, branch: String, chat: [String: Any], generating: Bool) -> Bool {
         guard (ChatConfig.text(chat["active_branch_id"]) ?? "main") == branch,
               let items = chat["messages"] as? [[String: Any]],

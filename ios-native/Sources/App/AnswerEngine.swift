@@ -14,8 +14,9 @@ extension AppModel {
             enqueue(text, attachments: [])
             return
         }
-        let home = draftKey
+        let start = draftKey
         if await send(text) { return }
+        let home = actualID(start)
         drafts.setText([text, drafts.text(home)].filter { !$0.isEmpty }.joined(separator: "\n\n"), for: home)
     }
 

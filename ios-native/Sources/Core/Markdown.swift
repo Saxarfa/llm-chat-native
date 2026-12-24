@@ -58,19 +58,24 @@ enum MarkdownParser {
             }
             let start = index
 
-            if let fence = fenceMarker(trimmed) {
-                let language = String(trimmed.dropFirst(fence.count)).trimmingCharacters(in: .whitespaces)
+            // Код начинается и прямо в пункте списка («1. ```bash»): номер остаётся своей строкой, код — своим блоком.
+            let item = listItem(line)
+            if let fence = Fence(trimmed) ?? item.flatMap({ Fence($0.text) }) {
+                if let item {
+                    let row = MarkdownBlock.ListItem(id: 0, indent: 0, marker: item.marker, text: "")
+                    kinds.append((kind: .list([row]), line: start))
+                }
+                let margin = columns(line.prefix { $0 != fence.mark })
                 var body: [String] = []
                 index += 1
                 while index < lines.count {
-                    if lines[index].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
-                        index += 1
-                        break
-                    }
-                    body.append(lines[index])
+                    let row = lines[index]
                     index += 1
+                    if fence.isClosed(by: row.trimmingCharacters(in: .whitespaces)),
+                       columns(row.prefix { $0 == " " || $0 == "\t" }) < margin + 4 { break }
+                    body.append(dropping(margin, from: row))
                 }
-                kinds.append((kind: .code(language: language, text: body.joined(separator: "\n")), line: start))
+                kinds.append((kind: .code(language: fence.label, text: body.joined(separator: "\n")), line: start))
                 continue
             }
 
@@ -126,12 +131,13 @@ enum MarkdownParser {
                 continue
             }
 
-            if listItem(line) != nil {
+            if item != nil {
                 var items: [(indent: Int, marker: String, text: String)] = []
                 while index < lines.count {
                     let current = lines[index]
                     let currentTrimmed = current.trimmingCharacters(in: .whitespaces)
                     if let item = listItem(current), !isRule(currentTrimmed) {
+                        guard Fence(item.text) == nil else { break }
                         items.append(item)
                         index += 1
                     } else if currentTrimmed.isEmpty {
@@ -174,10 +180,42 @@ enum MarkdownParser {
         return kinds
     }
 
-    private static func fenceMarker(_ trimmed: String) -> String? {
-        if trimmed.hasPrefix("```") { return "```" }
-        if trimmed.hasPrefix("~~~") { return "~~~" }
-        return nil
+    /// Ограждение кода. Закрывает его только строка из тех же знаков, не короче открывающей и без подписи: «```bash»
+    /// внутри «````markdown» — часть кода.
+    private struct Fence {
+        let mark: Character
+        let count: Int
+        let label: String
+
+        /// Кавычки в подписи — это строчный код целой строкой: «```npm install```».
+        init?(_ trimmed: String) {
+            guard let mark = trimmed.first, mark == "`" || mark == "~" else { return nil }
+            let count = trimmed.prefix { $0 == mark }.count
+            let label = trimmed.dropFirst(count)
+            guard count >= 3, mark == "~" || !label.contains("`") else { return nil }
+            self.mark = mark
+            self.count = count
+            self.label = label.trimmingCharacters(in: .whitespaces)
+        }
+
+        func isClosed(by trimmed: String) -> Bool {
+            trimmed.allSatisfy { $0 == mark } && trimmed.count >= count
+        }
+    }
+
+    /// Ширина начала строки: табуляция — четыре пробела.
+    private static func columns(_ text: Substring) -> Int {
+        text.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+    }
+
+    /// Строка кода без отступа, с которым стоит само ограждение: в пункте списка он не часть кода.
+    private static func dropping(_ margin: Int, from line: String) -> String {
+        var left = margin
+        return String(line.drop { character in
+            guard left > 0, character == " " || character == "\t" else { return false }
+            left -= character == "\t" ? 4 : 1
+            return true
+        })
     }
 
     /// Отдельная формула с этой строки и номер строки после неё. Пустая строка обрывает формулу: незакрытый `$$` не
@@ -225,9 +263,11 @@ enum MarkdownParser {
         guard (1...6).contains(hashes.count) else { return nil }
         let rest = trimmed.dropFirst(hashes.count)
         guard rest.first == " " else { return nil }
-        var text = String(rest).trimmingCharacters(in: .whitespaces)
-        while text.hasSuffix("#") { text.removeLast() }
-        return (hashes.count, text.trimmingCharacters(in: .whitespaces))
+        // Закрывающие решётки стоят после пробела; без него решётка — часть слова: «Введение в C#».
+        let closing = rest.reversed().prefix { $0 == "#" }.count
+        let text = rest.dropLast(closing)
+        let title = text.last == " " || text.last == "\t" ? text : rest
+        return (hashes.count, title.trimmingCharacters(in: .whitespaces))
     }
 
     /// `![подпись](адрес)` — вся строка целиком.
@@ -269,7 +309,7 @@ enum MarkdownParser {
     }
 
     private static func startsBlock(_ trimmed: String) -> Bool {
-        fenceMarker(trimmed) != nil || heading(trimmed) != nil || trimmed.hasPrefix(">") || isRule(trimmed)
+        Fence(trimmed) != nil || heading(trimmed) != nil || trimmed.hasPrefix(">") || isRule(trimmed)
             || trimmed.hasPrefix("$$") || trimmed.hasPrefix("\\[") || image(trimmed) != nil
     }
 
@@ -325,9 +365,10 @@ struct MarkdownStream {
             return MarkdownParser.parse(source)
         }
         // Текст дописан, а не переписан заново: прежние блоки до предпоследнего остаются.
-        let grown = kinds.count >= 2 && source.utf8.count >= text.utf8.count
+        let place = settled
+        let grown = place > 0 && source.utf8.count >= text.utf8.count
             && source.utf8.starts(with: text.utf8)
-        let keep = grown ? kinds.count - 2 : 0
+        let keep = grown ? place : 0
         let base = grown ? offsets[keep] : 0
         let start = source.utf8.index(source.utf8.startIndex, offsetBy: base)
         let lines = source[start...].components(separatedBy: "\n")
@@ -346,6 +387,17 @@ struct MarkdownStream {
         }
         text = source
         return MarkdownParser.numbered(kinds)
+    }
+
+    /// Сколько блоков уже не изменится — все до предпоследнего. Блоки одной строки (номер пункта и код в нём)
+    /// меняются вместе и считаются за один.
+    private var settled: Int {
+        var place = offsets.count
+        for _ in 0..<2 where place > 0 {
+            let line = offsets[place - 1]
+            while place > 0, offsets[place - 1] == line { place -= 1 }
+        }
+        return place
     }
 
     mutating func reset() {

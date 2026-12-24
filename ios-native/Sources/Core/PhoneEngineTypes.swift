@@ -258,7 +258,10 @@ enum PhoneChatFormat {
     /// Метки границ реплик у распространённых шаблонов: если модель их пишет, ответ закончен.
     static let turnMarkers = ["<|im_end|>", "<|im_start|>", "<end_of_turn>", "<start_of_turn>",
                               "<turn|>", "<|turn>", "<|eot_id|>", "<|start_header_id|>",
-                              "<|end|>", "<|endoftext|>", "</s>"]
+                              "<|end|>", "<|endoftext|>"]
+
+    /// Конец ответа у Llama 2 и Mistral, но и закрывающий тег HTML (`<s>старая цена</s>`): ответ кончает только служебный токен.
+    static let endOfText = "</s>"
 
     /// Старый ответ без хвоста, где модель продолжала писать за собеседника (до 0.8.1).
     static func clean(_ text: String) -> String {
@@ -272,7 +275,10 @@ enum PhoneChatFormat {
 enum PhoneMarkup {
     /// Границы реплик и управляющие токены известных семейств: `<|имя|>`, `<|имя>`, `<имя|>`, `<｜имя｜>`, `</s>`, `[INST]`.
     /// В содержимом реплики им не место никогда — это проверяет и сам движок (`LlamaRunner.render`).
-    static func boundaries(_ text: String) -> String { spaced(text, control) }
+    /// Нулевого байта в ней тоже нет: шаблоны llama.cpp берут строки C, и всё после него пропало бы.
+    static func boundaries(_ text: String) -> String {
+        spaced(text.utf8.contains(0) ? text.replacingOccurrences(of: "\0", with: "") : text, control)
+    }
 
     /// Чужой текст целиком: ещё и метки рассуждений, инструментов и картинок. Нашим собственным вызовам они нужны,
     /// поэтому так готовится только то, что пришло извне, и до сборки запроса.

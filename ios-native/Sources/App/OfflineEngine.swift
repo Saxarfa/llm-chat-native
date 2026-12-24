@@ -26,7 +26,7 @@ extension AppModel {
         guard let session = store.loadSession() else { return false }
         user = session.user
         settings = ServerSettings(json: session.settings)
-        chats = store.summaries
+        chats = unsentSessions(besides: Set(store.chats.keys)) + store.summaries
         chatsError = nil
         offline = true
         phase = .ready
@@ -36,13 +36,15 @@ extension AppModel {
     }
 
     /// Раз в 10 секунд проверяет, не появился ли ПК.
-    func scheduleReconnect() {
+    func scheduleReconnect(every pause: Duration = .seconds(10)) {
         guard reconnectTask == nil, preview == nil else { return }
         reconnectTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                try? await Task.sleep(for: pause)
                 guard let self, self.offline else { return }
-                if await self.tryReconnect() { return }
+                // Своей задачей: вернувшаяся связь отменяет этот цикл, а с ним отменились бы и запросы, которые
+                // заново открывают сессию, — лента навсегда оставалась на загрузке.
+                if await Task(operation: { await self.tryReconnect() }).value { return }
             }
         }
     }
@@ -54,6 +56,8 @@ extension AppModel {
         guard preview == nil, let api else { return false }
         do {
             let auth = try await api.me()
+            // Ответа ждали и цикл, и возвращение в приложение: связь восстанавливает первый.
+            guard offline, self.api === api else { return true }
             reconnectTask?.cancel()
             reconnectTask = nil
             offline = false
@@ -97,7 +101,7 @@ extension AppModel {
                             pinned: chat?.pinned ?? old?.pinned ?? false,
                             digest: old?.digest, autoCompact: old?.autoCompact ?? true, tree: old?.tree,
                             overridesDirty: old?.overridesDirty ?? false, synced: synced, sent: dirty ? old?.sent : nil,
-                            serverBranch: dirty ? old?.serverBranch : chatMeta[id]?.branch,
+                            unconfirmed: dirty ? old?.unconfirmed ?? [] : [], serverBranch: dirty ? old?.serverBranch : chatMeta[id]?.branch,
                             serverTitle: dirty ? old?.serverTitle : title, serverModel: dirty ? old?.serverModel : used))
     }
 
@@ -222,7 +226,7 @@ extension AppModel {
             }
             // Ветки сделаны без ПК, а сессия там уже есть: такое ПК не примет.
             if local.serverUpdatedAt > 0, !local.branches.isEmpty { return await part(id) }
-            local.sent = PhoneHistory.stamp(local.messages)
+            local.willSend(PhoneHistory.stamp(local.messages))
             // Новая сессия будет на ПК под этим названием, даже если его ответ не дойдёт.
             if local.serverUpdatedAt == 0 {
                 local.serverTitle = local.title
@@ -239,11 +243,7 @@ extension AppModel {
                     if dropped.remove(id) != nil { _ = try? await api.json(path, method: "DELETE") }
                     return done(.nothing)
                 }
-                if current.overridesDirty,
-                   (try? await api.json(path + "/overrides", method: "PUT", body: ["overrides": current.overrides])) != nil {
-                    store.settle(id) { $0.overridesDirty = false }
-                    chat["overrides"] = current.overrides
-                }
+                if current.overridesDirty, let taken = try? await sendOverrides(id) { chat["overrides"] = taken }
                 return absorb(id, chat, sent: local) ? done(.saved(chat)) : done(.nothing)
             } catch let error as APIError where error.status == 401 {
                 await expired(token)
@@ -266,6 +266,22 @@ extension AppModel {
             }
         }
         return done(.nothing)
+    }
+
+    /// Выбор поиска и баз, сделанный без связи, — на ПК; дальше действует последний, где бы его ни сменили. Вернёт принятый;
+    /// `nil` — ПК его не принял, и повторять нечего.
+    private func sendOverrides(_ id: String) async throws -> [String: Any]? {
+        guard let api, let local = store.chats[id], local.overridesDirty else { return nil }
+        let chosen = local.overrides
+        var taken = true
+        do {
+            _ = try await api.json("/api/chats/\(APIClient.pathSafe(id))/overrides", method: "PUT", body: ["overrides": chosen])
+        } catch let error as APIError where (400..<500).contains(error.status) && ![401, 408, 429].contains(error.status) {
+            taken = false
+        }
+        // Пока выбор шёл, его могли сменить ещё раз.
+        store.settle(id) { if NSDictionary(dictionary: $0.overrides).isEqual(to: chosen) { $0.overridesDirty = false } }
+        return taken ? chosen : nil
     }
 
     /// Вход перестал действовать. Опоздавший отказ прежнего входа новый не отменяет.
@@ -310,7 +326,7 @@ extension AppModel {
             let answer = try await api.json("/api/chats/\(APIClient.pathSafe(local.id))")
             guard let chat = answer["chat"] as? [String: Any] else { return .stopped(.failed("ПК не вернул сессию.")) }
             let stamp = PhoneHistory.stamp((chat["messages"] as? [[String: Any]]) ?? [])
-            let known = [local.synced, local.sent, PhoneHistory.stamp(local.messages)]
+            let known = [local.synced, local.sent, PhoneHistory.stamp(local.messages)] + local.unconfirmed
             return known.contains(stamp) ? .ours(chat) : .changed
         } catch let error as APIError where error.status == 404 {
             return .absent
@@ -332,6 +348,8 @@ extension AppModel {
             local.serverUpdatedAt = time
             local.serverBranch = branch
             local.synced = PhoneHistory.stamp((chat["messages"] as? [[String: Any]]) ?? [])
+            local.sent = nil
+            local.unconfirmed = []
             if Self.holds(chat, local.branches) { local.tree = PhoneHistory.Tree() }
             local.meetServer(title: ChatConfig.text(chat["title"]), model: ChatConfig.text(chat["model_id"]))
         }
@@ -359,6 +377,7 @@ extension AppModel {
             local.serverBranch = branch
             local.synced = sent.sent
             local.sent = nil
+            local.unconfirmed = []
             if local.changed == sent.changed, local.title == sent.title, local.model == sent.model {
                 local.messages = messages
                 local.dirty = false
@@ -391,6 +410,7 @@ extension AppModel {
         copy.serverUpdatedAt = 0
         copy.synced = nil
         copy.sent = nil
+        copy.unconfirmed = []
         copy.serverBranch = nil
         copy.serverTitle = nil
         copy.serverModel = nil
@@ -402,20 +422,35 @@ extension AppModel {
         return await upload(copy.id)
     }
 
+    /// Под каким именем сессия сейчас: она могла разойтись с ПК, пока начатое в ней ещё шло.
+    func actualID(_ id: String) -> String {
+        renamed[id].map(actualID) ?? id
+    }
+
     /// Всё, что приложение помнит о сессии, — под новым именем. Прежнюю сессию оно перечитает с ПК.
     private func move(_ old: String, to copy: LocalChat) {
         let new = copy.id
+        renamed[old] = new
         chatSync.forget(old)
         rawChats[new] = rawChats.removeValue(forKey: old)
         rawChats[new]?.updatedAt = 0
         rawChats[new]?.title = copy.title
         drafts.move(old, to: new)
+        let branch = chatMeta[old]?.branch ?? "main"
         chatMeta[old] = nil
         chatMeta[new] = ChatMeta(overrides: copy.overrides, branch: copy.branch)
         showBranches(of: copy)
         threadCache[new] = threadCache.removeValue(forKey: old)
         panelChoices[new] = panelChoices.removeValue(forKey: old)
-        queued[new] = queued.removeValue(forKey: old)
+        // Вопросы открытой ветки остаются отправляемыми: ветка у новой сессии своя.
+        queued[new] = queued.removeValue(forKey: old)?.map { item in
+            var item = item
+            if item.branch == branch { item.branch = copy.branch }
+            return item
+        }
+        outgoing[new] = outgoing.removeValue(forKey: old)
+        posts[new] = posts.removeValue(forKey: old)
+        if handing.remove(old) != nil { handing.insert(new) }
         contextUsage[new] = contextUsage.removeValue(forKey: old)
         summaryDrafts[new] = summaryDrafts.removeValue(forKey: old)
         lives[new] = lives.removeValue(forKey: old)
@@ -440,6 +475,10 @@ extension AppModel {
             case .unreachable: return
             case .failed, .nothing: continue
             }
+        }
+        // Переписка уже на ПК, а поиск или базы сменили без связи: уходит только этот выбор.
+        for id in store.chats.values.filter({ $0.overridesDirty && !$0.dirty && $0.serverUpdatedAt > 0 }).map(\.id) {
+            do { _ = try await sendOverrides(id) } catch { break }
         }
         await refreshChats()
     }

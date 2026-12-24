@@ -109,6 +109,8 @@ extension AppModel {
                 if activeChatID == id { panelChoices[""] = choice }
                 draftOverrides = chatMeta.removeValue(forKey: id)?.overrides ?? [:]
                 orphans += queued.removeValue(forKey: id) ?? []
+                // Набранное, пока грузилась модель, — в поле новой сессии, вместе с вопросом.
+                drafts.join(id, to: ComposerDrafts.fresh)
                 chats.removeAll { $0.id == id }
                 rawChats[id] = nil
                 store.remove(id)
@@ -133,10 +135,12 @@ extension AppModel {
         var result: [[String: Any]] = []
         for item in list {
             var json: [String: Any] = ["name": item.name, "dataUrl": item.dataURL]
-            if item.kind == .pdf || (item.kind == .image && !sees), let bytes = ImageStore.decode(dataURL: item.dataURL) {
+            // Word и Excel лежат целиком, если их выбрали ещё при модели ПК.
+            let whole = PhoneFiles.kind(whole: item.dataURL)
+            if whole != nil || (item.kind == .image && !sees), let bytes = ImageStore.decode(dataURL: item.dataURL) {
                 lives[id]?.phase = "Читаю файлы…"
-                let name = item.name
-                if item.kind == .pdf {
+                if let whole {
+                    let name = "файл." + whole
                     let text = await Task.detached(priority: .userInitiated) { try? PhoneFiles.text(bytes, name: name) }.value
                     if let text { json["dataUrl"] = "data:text/markdown;base64," + Data(text.utf8).base64EncodedString() }
                 } else if preview == nil {
@@ -161,6 +165,9 @@ extension AppModel {
     private func loadForAnswer(_ id: String, file: String) async -> Bool {
         var held = false
         do {
+            // До загрузки модели: файлы и она вместе могли бы не поместиться в памяти.
+            await readFiles(id)
+            if stopping(id) { throw PhoneLoadCancelled() }
             try await waitForPhone(id, file: file)
             held = true
             if phone.loadedFile != file { setPhase(id, "Загружаю модель в память…") }
@@ -182,6 +189,22 @@ extension AppModel {
         lives[id]?.sending = false
         lives[id]?.phase = "Генерация ответа…"
         return true
+    }
+
+    /// Текст из PDF, Word и Excel в прежних вопросах моделям ПК: там они лежат целиком. «Стоп» прерывает и чтение.
+    func readFiles(_ id: String) async {
+        let files = PhoneFiles.unread(rawChats[id]?.messages ?? [])
+        guard !files.isEmpty else { return }
+        let phase = lives[id]?.phase
+        if phase != nil { setPhase(id, "Читаю файлы…") }
+        let work = Task { () -> PhoneFindings in
+            await PhoneFiles.read(files)
+            return PhoneFindings()
+        }
+        phoneFinding[id] = work
+        _ = await work.value
+        phoneFinding[id] = nil
+        if let phase, !stopping(id) { setPhase(id, phase) }
     }
 
     /// Занимает модель; отвечает другая — ждёт её.
@@ -350,6 +373,8 @@ extension AppModel {
     /// Сама работа модели: сжатие, сведения к вопросу, ответ с вызовами инструментов.
     private func produce(_ id: String, model: String, task: PhoneTask) async -> PhoneAnswer {
         var answer = PhoneAnswer()
+        // Файл самого вопроса, который не прочитался при отправке: модель узнает о нём хотя бы это.
+        if !stopping(id) { await readFiles(id) }
         // Переписка не помещается — сперва сжимается начало; не вышло — движок сам отбросит старое.
         if !stopping(id) { _ = try? await compactPhone(id, model: model) }
         // Где кончается переписка для этого ответа и с чего модель продолжает.
@@ -517,7 +542,7 @@ extension AppModel {
         let prompt = phonePrompt(id, model: model, upTo: end)
         let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
         let file = PhoneModelID.file(of: model)
-        let used = await phone.count(file, messages: prompt.messages, thinking: thinking, busy: true) ?? 0
+        let used = await phone.count(file, session: id, messages: prompt.messages, thinking: thinking, busy: true) ?? 0
         // Подсчёт мог ждать чужого ответа.
         guard !stopping(id) else { return PhoneFindings() }
         let reserve = PhoneBudget.reserve(capacity: phone.contextSize, maxTokens: PhoneSampling(config: modelConfig(model)).maxTokens)

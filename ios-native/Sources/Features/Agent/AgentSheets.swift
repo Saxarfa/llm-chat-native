@@ -41,7 +41,7 @@ struct AgentSessionsSheet: View {
             Button("Сохранить") {
                 if let session = renaming {
                     let title = name, place = folder
-                    Task { await agent.rename(session, in: place, to: title) }
+                    Task { await agent.rename(session.id, in: place, to: title) }
                 }
             }
             Button("Отмена", role: .cancel) {}

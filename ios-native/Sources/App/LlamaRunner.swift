@@ -59,6 +59,10 @@ final class LlamaRunner: @unchecked Sendable {
         var abandon: (@Sendable () -> Void)?
         /// В памяти — вопрос с картинками: его токенами не записать (только в очереди движка).
         var pictures = false
+        /// Сколько раз шаг не посчитался, хотя приложение с экрана не уходило (только в очереди движка).
+        var failures = 0
+        /// Сбой, который не удалось обойти: написанное остаётся, но ответ не закончен (только в очереди движка).
+        var loss: PhoneEngineError?
 
         init(session: String?, background: Bool = false) {
             self.session = session
@@ -66,10 +70,37 @@ final class LlamaRunner: @unchecked Sendable {
         }
     }
 
-    /// Выбор следующего токена: цепочка llama.cpp и грамматика к ней.
-    private struct Picker {
+    /// Выбор следующего токена: цепочка llama.cpp и грамматика к ней. Грамматика держит словарь модели, а в фоне модель
+    /// могли выгрузить вместе с ним: тогда она собирается заново и проходит уже выбранное.
+    private final class Picker {
         let chain: UnsafeMutablePointer<llama_sampler>
-        var grammar: UnsafeMutablePointer<llama_sampler>?
+        private(set) var grammar: UnsafeMutablePointer<llama_sampler>?
+        private let rules: String?
+        private var vocab: OpaquePointer?
+        private var accepted: [llama_token] = []
+
+        init(chain: UnsafeMutablePointer<llama_sampler>, rules: String? = nil, vocab: OpaquePointer? = nil) {
+            self.chain = chain
+            self.rules = rules
+            self.vocab = vocab
+            grammar = rules.flatMap { llama_sampler_init_grammar(vocab, $0, "root") }
+        }
+
+        func follow(_ current: OpaquePointer) {
+            guard let old = grammar, let rules, current != vocab else { return }
+            llama_sampler_free(old)
+            vocab = current
+            grammar = llama_sampler_init_grammar(current, rules, "root")
+            if let grammar { accepted.forEach { llama_sampler_accept(grammar, $0) } }
+        }
+
+        func accept(_ token: llama_token) {
+            if let grammar {
+                llama_sampler_accept(grammar, token)
+                accepted.append(token)
+            }
+            llama_sampler_accept(chain, token)
+        }
 
         func release() {
             llama_sampler_free(chain)
@@ -141,7 +172,7 @@ final class LlamaRunner: @unchecked Sendable {
     private var snapshots: [Snapshot] = []
     /// Чья переписка в памяти.
     private var session: String?
-    /// Шаг не посчитался: памяти верить нельзя, в файл её не пишем.
+    /// Шаг не посчитался: прежний контекст больше не считает, в файл его память не пишется. Снимает только новый контекст.
     private var broken = false
 
     /// Сколько токенов черновика проверять за раз и с какой уверенностью головы их брать (тесты берут все).
@@ -155,13 +186,19 @@ final class LlamaRunner: @unchecked Sendable {
     private static let savedSessions = 3
     /// Короче — быстрее прочитать заново.
     private static let savedTokens = 32
-    /// Приложение в фоне не должно занимать больше: тогда выгружаются и веса.
-    private static let backgroundLimit: Int64 = 1_500_000_000
+    /// Приложение в фоне не должно занимать больше: тогда выгружаются и веса (тесты выгружают их всегда).
+    static var backgroundLimit: Int64 = 1_500_000_000
+    /// Сколько сбоев видеочипа на экране прощается одному ответу: каждый — новый контекст и чтение переписки заново.
+    private static let failuresAllowed = 2
 
-    private static let interrupted = PhoneEngineError(message: "Ответ прервался: приложение ушло в фон. Повторите вопрос.")
+    private static let away = PhoneEngineError(message: "Ответ прервался: приложение ушло в фон. Повторите вопрос.")
+    private static let failed = PhoneEngineError(message: "Ответ прервался: сбой видеочипа. Повторите вопрос.")
 
     /// Сбой видеочипа: iOS прерывает его работу, когда приложение уходит в фон.
     private static let failure = EngineFlag()
+
+    /// Для тестов: шаг, который идёт сейчас, не посчитался.
+    static func breakStep() { failure.raise() }
 
     private static let backend: Void = {
         llama_backend_init()
@@ -246,6 +283,7 @@ final class LlamaRunner: @unchecked Sendable {
             return loaded
         }
         unloadSync()
+        sweepStates()
         progress(0)
         do {
             try warm(wanted.path) { progress($0 * 0.9) }
@@ -361,6 +399,7 @@ final class LlamaRunner: @unchecked Sendable {
         contextSize = Int(llama_n_ctx(created))
         if config.mtp { attachDraft(config) }
         _ = Self.failure.take()
+        broken = false
         forget()
     }
 
@@ -536,20 +575,31 @@ final class LlamaRunner: @unchecked Sendable {
         if PhoneMemoryProbe.footprint() > Self.backgroundLimit { freeModel() }
     }
 
-    /// Возвращает модель и контекст, освобождённые в фоне, и память переписки.
-    private func wake() throws {
+    /// Возвращает веса, освобождённые в фоне. Словарь у них уже другой: прежний указатель хранить нельзя.
+    private func reopen() throws {
         guard let config else { throw PhoneEngineError(message: "Модель не загружена.") }
-        if model == nil {
-            locked { loadStop = false }
-            try loadModel(config)
-        }
-        guard context == nil else { return }
-        try makeContext()
-        if let session, !broken { _ = loadSession(session) }
+        guard model == nil else { return }
+        locked { loadStop = false }
+        try loadModel(config)
     }
 
-    /// Между шагами ответа: ждёт, пока приложение на экране. `false` — ответ остановили.
-    private func proceed(_ run: Run) throws -> Bool {
+    /// Возвращает модель и контекст, освобождённые в фоне, и память переписки.
+    private func wake() throws {
+        try reopen()
+        guard context == nil else { return }
+        try makeContext()
+        if let session { _ = loadSession(session) }
+    }
+
+    /// Начало работы. После сбоя видеочипа прежний контекст отвечал бы ошибкой на каждый вопрос — нужен новый.
+    private func ready() throws {
+        if broken { freeContext() }
+        try wake()
+    }
+
+    /// Между шагами ответа: ждёт, пока приложение на экране. `false` — ответ остановили. `waking` — вернуть контекст,
+    /// освобождённый в фоне; после сбоя его создаёт `rebuild`.
+    private func proceed(_ run: Run, waking: Bool = true) throws -> Bool {
         var parked: [llama_token]?
         while true {
             let now = locked { (stop: run.cancelled, hold: hold) }
@@ -568,29 +618,47 @@ final class LlamaRunner: @unchecked Sendable {
             gate.unlock()
         }
         if locked({ run.cancelled }) { return false }
-        if let tokens = parked {
+        if waking, let tokens = parked {
             try wake()
-            if run.pictures { return loadPictures() }
+            if run.pictures {
+                if !loadPictures() { run.loss = Self.away }
+                return run.loss == nil
+            }
             // Файл памяти не прочитался — то же самое читается заново.
-            if !broken, cached != tokens { return try readAgain(tokens, run: run) }
+            if cached != tokens { return try readAgain(tokens, run: run) }
         }
         return true
     }
 
-    /// Шаг не посчитался, потому что приложение уходило с экрана: новый контекст и то, что было в памяти, — заново.
-    /// `false` — сбой настоящий или ответ остановили.
+    private func left(since mark: Int) -> Bool { locked { marks != mark || hold != .run } }
+
+    /// Шаг не посчитался: новый контекст и то, что было в памяти, — заново. Когда приложение уходило с экрана, это обычное
+    /// дело; на экране — сбой видеочипа, и если он повторяется, помочь нечем.
+    /// `false` — сбой повторяется или ответ остановили.
     private func recover(_ run: Run, since mark: Int) throws -> Bool {
-        guard locked({ marks != mark || hold != .run }) else { return false }
         let tokens = cached
         broken = true
-        defer { broken = false }
-        guard try proceed(run) else { return false }
+        if !left(since: mark) {
+            run.failures += 1
+            guard run.failures <= Self.failuresAllowed else {
+                run.loss = Self.failed
+                return false
+            }
+        }
+        guard try proceed(run, waking: false) else { return false }
         return try rebuild(tokens, run: run)
+    }
+
+    /// Продолжить нельзя: следующий вопрос начнёт с нового контекста (`ready`).
+    private func interrupted(since mark: Int) -> PhoneEngineError {
+        broken = true
+        return left(since: mark) ? Self.away : Self.failed
     }
 
     /// Новый контекст (после сбоя видеочипа прежний больше не считает) и те же токены в его памяти.
     private func rebuild(_ tokens: [llama_token], run: Run) throws -> Bool {
         freeContext()
+        try reopen()
         try makeContext()
         return try readAgain(tokens, run: run)
     }
@@ -605,9 +673,9 @@ final class LlamaRunner: @unchecked Sendable {
             let position = cached.count
             let count = min(128, tokens.count - position)
             let part = tokens[position..<(position + count)]
+            let mark = locked { marks }
             guard decode(part, at: position, outputs: position + count == tokens.count ? 1 : 0) == 0, settled() else {
-                forget()
-                throw Self.interrupted
+                throw interrupted(since: mark)
             }
             cached += part
         }
@@ -693,11 +761,16 @@ final class LlamaRunner: @unchecked Sendable {
             let none: [llama_token] = [0]
             if llama_state_seq_save_file(draft, stateURL(session, "mtp").path, 0, none, 0) > 0 { draftTokens = draftCached }
         }
-        guard (try? packSnapshots().write(to: stateURL(session, "snap"), options: .atomic)) != nil else { return }
         let state = SavedState(session: session, model: URL(fileURLWithPath: config.path).lastPathComponent, size: modelSize,
                                context: contextSize, cache: cache, tokens: cached.count, draftTokens: draftTokens,
                                time: Date().timeIntervalSince1970, engine: Self.engine)
-        try? JSONEncoder().encode(state).write(to: meta, options: .atomic)
+        do {
+            try packSnapshots().write(to: stateURL(session, "snap"), options: .atomic)
+            try JSONEncoder().encode(state).write(to: meta, options: .atomic)
+        } catch {
+            // Без описания память не прочитать: остальные файлы только занимали бы место.
+            Self.removeStates(session, folder: folder)
+        }
         trimStates()
     }
 
@@ -750,6 +823,16 @@ final class LlamaRunner: @unchecked Sendable {
         var none = [llama_token](repeating: 0, count: 1)
         var ignored = 0
         return llama_state_seq_load_file(context, stateURL(Self.picturesName, "kv").path, 0, &none, 1, &ignored) > 0
+    }
+
+    /// Файлы без описания: приложение закрыли посреди записи или посреди ответа по картинке. Прочитать их нельзя.
+    private func sweepStates() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        let whole = Set(files.filter { $0.pathExtension == "json" }.map { $0.deletingPathExtension().lastPathComponent })
+        for file in files where ["kv", "mtp", "snap"].contains(file.pathExtension)
+            && !whole.contains(file.deletingPathExtension().lastPathComponent) {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     private func trimStates() {
@@ -915,7 +998,10 @@ final class LlamaRunner: @unchecked Sendable {
             var list: [@Sendable () -> Void] = []
             for run in runs where session == nil || run.session == session {
                 run.cancelled = true
-                if !run.started, let abandon = run.abandon { list.append(abandon) }
+                if !run.started, let abandon = run.abandon {
+                    run.abandon = nil
+                    list.append(abandon)
+                }
             }
             gate.broadcast()
             return list
@@ -990,11 +1076,13 @@ final class LlamaRunner: @unchecked Sendable {
         return llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
     }
 
-    /// Следующий токен по вероятностям места `index` последнего пакета. `nil` — шаг не посчитался.
+    /// Следующий токен по вероятностям места `index` последнего пакета. `nil` — шаг не посчитался или грамматике
+    /// не подходит ни один токен.
     private func sample(_ picker: Picker, _ index: Int32) -> llama_token? {
-        guard settled(), let context else { return nil }
+        guard settled(), let context, let vocab else { return nil }
+        picker.follow(vocab)
         guard let grammar = picker.grammar else { return llama_sampler_sample(picker.chain, context, index) }
-        guard let vocab, let logits = llama_get_logits_ith(context, index) else { return nil }
+        guard let logits = llama_get_logits_ith(context, index) else { return nil }
         let count = Int(llama_vocab_n_tokens(vocab))
 
         func choose(strict: Bool) -> llama_token? {
@@ -1024,16 +1112,16 @@ final class LlamaRunner: @unchecked Sendable {
             guard let other = choose(strict: true) else { return nil }
             token = other
         }
-        llama_sampler_accept(grammar, token)
-        llama_sampler_accept(picker.chain, token)
+        picker.accept(token)
         return token
     }
 
-    /// Дочитывает `token` и выбирает следующий. Шаг, прерванный уходом в фон, повторяется после возвращения.
+    /// Дочитывает `token` и выбирает следующий. Сорвавшийся шаг повторяется с новым контекстом.
     private func advance(_ token: llama_token, picker: Picker, run: Run) throws -> llama_token? {
         for _ in 0..<3 {
             let mark = locked { marks }
-            if decode([token], at: cached.count, outputs: 1) == 0, let next = sample(picker, -1) {
+            if decode([token], at: cached.count, outputs: 1) == 0, settled() {
+                guard let next = sample(picker, -1) else { return nil }
                 cached.append(token)
                 return next
             }
@@ -1064,9 +1152,9 @@ final class LlamaRunner: @unchecked Sendable {
                     drafting = false
                     continue
                 }
+                let loss = interrupted(since: mark)
                 if locked({ run.cancelled }) { return nil }
-                forget()
-                throw PhoneEngineError(message: "Модель не смогла прочитать переписку (код \(status)).")
+                throw status == 0 ? loss : PhoneEngineError(message: "Модель не смогла прочитать переписку (код \(status)).")
             }
             cached += part
             if drafting { drafting = feedDraft(Array(part), start: position) }
@@ -1084,9 +1172,9 @@ final class LlamaRunner: @unchecked Sendable {
             stats.cancelled = true
             return stats
         }
-        try wake()
+        try ready()
         enter(run.session)
-        guard let vocab else { throw PhoneEngineError(message: "Модель не загружена.") }
+        let began = locked { marks }
         // Место под ответ; не помещается — старые сообщения уходят первыми.
         let reserve = PhoneBudget.reserve(capacity: contextSize, maxTokens: sampling.maxTokens)
         var drafting = draft != nil && sampling.mtp && sampling.grammar == nil && images.isEmpty
@@ -1147,13 +1235,14 @@ final class LlamaRunner: @unchecked Sendable {
 
         /// Выдать токен в ответ. `false` — ответ закончен (конец реплики, стоп-строка, предел).
         func take(_ token: llama_token) -> Bool {
-            if llama_vocab_is_eog(vocab, token) { return false }
-            // Служебный токен границы реплики, который llama.cpp не считает концом.
+            if isEnd(token) { return false }
+            // Служебный токен границы реплики, который llama.cpp не считает концом. Обычным текстом служебный токен не бывает.
             let special = String(decoding: piece(token, special: true), as: UTF8.self)
-            if PhoneChatFormat.turnMarkers.contains(special) { return false }
+            let plain = piece(token)
+            if PhoneChatFormat.turnMarkers.contains(special) || (special == PhoneChatFormat.endOfText && plain.isEmpty) { return false }
             result.tokens += 1
             // Служебные токены Gemma 4 (размышления, инструменты) — в теги, понятные приложению.
-            if let tag = PhoneChatFormat.tags[special] { bytes += Array(tag.utf8) } else { bytes += piece(token) }
+            if let tag = PhoneChatFormat.tags[special] { bytes += Array(tag.utf8) } else { bytes += plain }
             var text: String?
             if let decoded = String(bytes: bytes, encoding: .utf8) {
                 text = decoded
@@ -1174,10 +1263,7 @@ final class LlamaRunner: @unchecked Sendable {
             return result.tokens < limit
         }
 
-        guard var token = sample(picker, -1) else {
-            forget()
-            throw Self.interrupted
-        }
+        guard var token = sample(picker, -1) else { throw interrupted(since: began) }
         // С картинками память переписки не восстановить: `cached` пуст, позиции считаются отдельно.
         let plain = images.isEmpty
         run.pictures = !plain
@@ -1207,7 +1293,7 @@ final class LlamaRunner: @unchecked Sendable {
                     var accepted = 0
                     var next = first
                     var stop = false
-                    while accepted < guesses.count, next == guesses[accepted], !llama_vocab_is_eog(vocab, next), let context {
+                    while accepted < guesses.count, next == guesses[accepted], !isEnd(next), let context {
                         accepted += 1
                         guard take(next) else {
                             stop = true
@@ -1252,8 +1338,12 @@ final class LlamaRunner: @unchecked Sendable {
                 used += 1
                 token = forced.isEmpty ? next : forced.removeFirst()
             } else {
-                // Например, приложение ушло в фон и Metal отказал — что успели, остаётся.
-                guard decode([token], at: used, outputs: 1) == 0, let next = sample(picker, -1) else { break }
+                // Память картинок заново не прочитать: после сбоя остаётся то, что успели.
+                let mark = locked { marks }
+                guard decode([token], at: used, outputs: 1) == 0, let next = sample(picker, -1) else {
+                    run.loss = interrupted(since: mark)
+                    break
+                }
                 used += 1
                 token = forced.isEmpty ? next : forced.removeFirst()
             }
@@ -1268,6 +1358,8 @@ final class LlamaRunner: @unchecked Sendable {
         result.stoppedByLimit = !result.cancelled && (result.tokens >= limit || used >= contextSize - 1)
         result.seconds = Date().timeIntervalSince(started)
         result.used = used
+        // Без ошибки оборванный ответ выглядел бы законченным.
+        if let loss = run.loss, !result.cancelled { throw loss }
         return result
     }
 
@@ -1294,7 +1386,7 @@ final class LlamaRunner: @unchecked Sendable {
     }
 
     private func benchSync() throws -> PhoneSpeed {
-        try wake()
+        try ready()
         enter(nil)
         forget()
         let mark = locked { marks }
@@ -1311,7 +1403,7 @@ final class LlamaRunner: @unchecked Sendable {
         }
         let readStarted = Date()
         guard decode(tokens[...], at: 0, outputs: 1) == 0, settled(), locked({ marks }) == mark else {
-            forget()
+            broken = true
             throw interrupted
         }
         let readSeconds = max(0.001, Date().timeIntervalSince(readStarted))
@@ -1324,7 +1416,7 @@ final class LlamaRunner: @unchecked Sendable {
         for index in 0..<max(1, count) {
             guard let token = sample(picker, -1), decode([token], at: tokens.count + index, outputs: 1) == 0,
                   locked({ marks }) == mark else {
-                forget()
+                broken = true
                 throw interrupted
             }
         }
@@ -1336,28 +1428,33 @@ final class LlamaRunner: @unchecked Sendable {
                           peak: worst.footprint, left: worst.available, metal: worst.metal)
     }
 
-    /// Сколько токенов займёт переписка в контексте загруженной модели. `nil` — модель не загружена.
-    func count(messages: [(role: String, content: String)], thinking: Bool) async -> Int? {
-        await withCheckedContinuation { continuation in
-            queue.async {
-                guard self.vocab != nil, let tokens = try? self.tokenize(self.render(messages, thinking: thinking).full) else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                continuation.resume(returning: tokens.count)
-            }
-        }
+    /// Сколько токенов займёт переписка в контексте загруженной модели. `nil` — модель не загружена или сессию остановили.
+    func count(session: String? = nil, messages: [(role: String, content: String)], thinking: Bool) async -> Int? {
+        await counted(session) { try? self.tokenize(self.render(messages, thinking: thinking).full).count }
     }
 
-    /// Сколько токенов в каждом из текстов. `nil` — модель не загружена.
-    func count(texts: [String]) async -> [Int]? {
-        await withCheckedContinuation { continuation in
+    /// Сколько токенов в каждом из текстов. `nil` — модель не загружена или сессию остановили.
+    func count(session: String? = nil, texts: [String]) async -> [Int]? {
+        await counted(session) { texts.map { (try? self.tokenize($0, special: false).count) ?? 0 } }
+    }
+
+    /// Подсчёт ждёт очереди: в ней может идти ответ другой сессии, и «Стоп» этой до его конца не ждёт.
+    private func counted<Value: Sendable>(_ session: String?, _ work: @escaping @Sendable () -> Value?) async -> Value? {
+        let run = Run(session: session)
+        return await withCheckedContinuation { continuation in
+            run.abandon = { continuation.resume(returning: nil) }
+            locked { runs.append(run) }
             queue.async {
-                guard self.vocab != nil else {
-                    continuation.resume(returning: nil)
+                let skipped = self.locked { () -> Bool in
+                    self.runs.removeAll { $0 === run }
+                    run.started = true
+                    return run.cancelled
+                }
+                guard !skipped else {
+                    run.abandon?()
                     return
                 }
-                continuation.resume(returning: texts.map { (try? self.tokenize($0, special: false).count) ?? 0 })
+                continuation.resume(returning: self.vocab == nil ? nil : work())
             }
         }
     }
@@ -1377,7 +1474,7 @@ final class LlamaRunner: @unchecked Sendable {
 
     private func primeSync(_ run: Run, messages: [(role: String, content: String)], thinking: Bool) throws {
         guard try proceed(run) else { return }
-        try wake()
+        try ready()
         enter(run.session)
         let tokens = try tokenize(render(messages, thinking: thinking).base)
         guard tokens.count > 1, tokens.count < contextSize - 1 else { return }
@@ -1530,7 +1627,7 @@ final class LlamaRunner: @unchecked Sendable {
             var past: llama_pos = 0
             let read = mtmd_helper_eval_chunks(vision, context, chunks, 0, 0, Int32(Self.batchSize), true, &past)
             guard read == 0 else {
-                forget()
+                broken = true
                 throw PhoneEngineError(message: "Модель не смогла прочитать картинку (код \(read)).")
             }
             return Int(past)
@@ -1569,8 +1666,7 @@ final class LlamaRunner: @unchecked Sendable {
 
     private func makePicker(_ sampling: PhoneSampling) -> Picker {
         let chain = llama_sampler_chain_init(llama_sampler_chain_default_params())!
-        let grammar = sampling.grammar.flatMap { llama_sampler_init_grammar(vocab, $0, "root") }
-        let picker = Picker(chain: chain, grammar: grammar)
+        let picker = Picker(chain: chain, rules: sampling.grammar, vocab: vocab)
         // Порядок звеньев — как в llama.cpp: штрафы, DRY, top-n-sigma, top-k, typical, top-p, min-p, XTC, температура.
         if sampling.repeatLastN > 0,
            sampling.repeatPenalty != 1 || sampling.presencePenalty != 0 || sampling.frequencyPenalty != 0 {
@@ -1710,6 +1806,9 @@ final class LlamaRunner: @unchecked Sendable {
         return Array(tokens.prefix(Int(count)))
     }
 
+    /// Конец ответа. Словарь берётся каждый раз заново: в фоне модель могла смениться вместе с ним.
+    private func isEnd(_ token: llama_token) -> Bool { vocab.map { llama_vocab_is_eog($0, token) } ?? true }
+
     private func piece(_ token: llama_token, special: Bool = false) -> [UInt8] {
         guard let vocab else { return [] }
         var buffer = [CChar](repeating: 0, count: 64)
@@ -1760,9 +1859,9 @@ final class LlamaRunner: @unchecked Sendable {
 
     func bench() async throws -> PhoneSpeed { throw Self.unavailable }
 
-    func count(messages: [(role: String, content: String)], thinking: Bool) async -> Int? { nil }
+    func count(session: String? = nil, messages: [(role: String, content: String)], thinking: Bool) async -> Int? { nil }
 
-    func count(texts: [String]) async -> [Int]? { nil }
+    func count(session: String? = nil, texts: [String]) async -> [Int]? { nil }
 
     func prime(session: String, messages: [(role: String, content: String)], thinking: Bool) async {}
 

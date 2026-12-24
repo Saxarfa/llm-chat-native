@@ -1,8 +1,36 @@
+import UIKit
 import XCTest
 @testable import LLMChat
 
 /// Только локальные данные: без аккаунта, открытия адресов или генерации.
 final class NativeParityTests: XCTestCase {
+    /// Система вытеснила байты фото: они берутся заново из переписки, а у ещё не принятого вопроса — из него самого.
+    @MainActor
+    func testEvictedPhotoComesBack() async throws {
+        let picture = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 30)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 30))
+        }
+        let url = "data:image/png;base64," + (try XCTUnwrap(picture.pngData())).base64EncodedString()
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        app.activeChatID = "c"
+        let file: [String: Any] = ["name": "a.png", "dataUrl": url]
+        let message: [String: Any] = ["id": "u1", "role": "user", "content": "что это", "attachments": [file]]
+        app.rawChats["c"] = AppModel.RawChat(messages: [message], updatedAt: 1)
+        let key = ChatMessage.attachmentKey(message: "u1", index: 0)
+        XCTAssertNil(ImageStore.data(key))
+        let thumb = await app.attachmentImage(key, thumb: true)
+        XCTAssertNotNil(thumb)
+        XCTAssertNotNil(ImageStore.data(key))
+        let stranger = await app.attachmentImage(ChatMessage.attachmentKey(message: "u1", index: 1), thumb: true)
+        XCTAssertNil(stranger)
+
+        let item = QueuedMessage(text: "", attachments: [DraftAttachment(name: "b.png", dataURL: url, kind: .image)])
+        app.outgoing["c"] = item
+        let sending = await app.attachmentImage(ChatMessage.attachmentKey(message: item.messageID, index: 0), thumb: false)
+        XCTAssertNotNil(sending)
+    }
+
     let gemini = "aistudio/gemini-4-carbon"
     let omni = "aistudio/gemini-omni-1.2-flash"
 
