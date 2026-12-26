@@ -31,20 +31,32 @@ final class NativeParityTests: XCTestCase {
         XCTAssertNotNil(sending)
     }
 
-    let gemini = "aistudio/gemini-4-carbon"
-    let omni = "aistudio/gemini-omni-1.2-flash"
+    let gemini = "gemini/gemini-4-carbon"
+    let removed = "aistudio/gemini-omni-1.2-flash"
 
-    func testNanoKeepsOriginalAlphaAndRecognizesVectorDownload() throws {
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFUlEQVR4nGPUkONyYGBgYGACESAMAAjUAJRj4hvoAAAAAElFTkSuQmCC"
-        let data = try XCTUnwrap(Data(base64Encoded: png))
-        let item = try AttachmentPrep.image(data: data, name: "alpha.png", model: ChatParameters.nano3)
-        XCTAssertEqual(item.dataURL, "data:image/png;base64," + png)
+    /// Подключение AI Studio удалено: модель не выбрать, но прежние ответы и настройки читаются.
+    func testRemovedStudioModels() {
+        for (id, name) in [(removed, "Gemini Omni 1.2 Flash"), ("aistudio/gemini-nano-banana-3", "Nano Banana 3"),
+                           ("aistudio/gemini-4-carbon", "Gemini 4 Carbon"), ("aistudio/gemini-4-argon", "Gemini 4 Argon")] {
+            XCTAssertFalse(ChatConfig.selectable(id))
+            XCTAssertEqual(ChatConfig.modelName(id, profiles: [:]), name)
+            XCTAssertTrue(ChatParameters.allSpecs(for: id, onPhone: false).isEmpty)
+            XCTAssertNil(ChatParameters.reasoning(id))
+        }
+        XCTAssertEqual(ServerSettings(json: ["settings": ["model": removed]]).usualModel, ChatConfig.fallbackModel)
+        XCTAssertEqual(ServerSettings(json: ["settings": ["model": gemini]]).usualModel, gemini)
+        let actor = ActorPreset(json: ["id": "a", "name": "A", "image_settings": ["source": "aistudio", "steps": 30] as [String: Any]])
+        XCTAssertEqual(actor?.imageSettings["source"] as? String, "local")
+        XCTAssertEqual(actor?.imageSettings["steps"] as? Int, 30)
+    }
+
+    func testVectorDownloadIsRecognized() throws {
         let vector = try XCTUnwrap(FeedArt(json: ["id": "layer", "media_kind": "svg", "status": "done", "image_count": 1]))
         XCTAssertTrue(vector.isSVG && vector.ready && !vector.isVideo)
     }
 
-    func testStudioThinkingOffUsesLowestAvailableLevel() {
-        for (id, level) in [(gemini, "low"), ("aistudio/gemini-4-neon", "low"), ("aistudio/gemini-helium", "minimal")] {
+    func testThinkingOffUsesLowestAvailableLevel() {
+        for (id, level) in [(gemini, "low"), ("gemini/gemini-4-neon", "low"), ("gemini/gemini-helium", "minimal")] {
             var settings = ServerSettings()
             settings.modelConfigs[id] = ["thinking": false, "reasoning_strength": "high"]
             let config = ChatConfig.config(model: id, settings: settings, overrides: [:])
@@ -56,19 +68,18 @@ final class NativeParityTests: XCTestCase {
         let base = AttachmentPrep.extensions(for: "local-model")
         XCTAssertTrue(base.isSuperset(of: ["pdf", "jsonl", "docx", "xlsx", "pptx", "swift"]))
         XCTAssertFalse(base.contains("mov"))
-        XCTAssertEqual(AttachmentPrep.extensions(for: omni).subtracting(base), ["mp4"])
-        XCTAssertEqual(AttachmentPrep.extensions(for: "aistudio/gemma-4"), base)
-        XCTAssertEqual(AttachmentPrep.extensions(for: "aistudio/gemini-nano-banana-3"), base)
+        XCTAssertTrue(AttachmentPrep.extensions(for: gemini).isSuperset(of: ["mp4", "mov", "ogg"]))
+        XCTAssertEqual(AttachmentPrep.extensions(for: removed), base)
         let movie = try AttachmentPrep.document(Data("0000ftyp0000".utf8), name: "A.MOV", model: gemini)
         XCTAssertEqual(movie.kind, .video)
         XCTAssertNil(AttachmentPrep.problem([movie], model: "gemini/test"))
-        XCTAssertNotNil(AttachmentPrep.problem([movie], model: omni))
+        XCTAssertEqual(AttachmentPrep.problem([movie], model: removed), "Видео поддерживают модели Gemini API.")
         let audio = try AttachmentPrep.document(Data("OggS".utf8), name: "A.ogg", model: gemini)
-        XCTAssertNotNil(AttachmentPrep.problem([audio], model: "claude/test"))
+        XCTAssertEqual(AttachmentPrep.problem([audio], model: "claude/test"), "Аудио поддерживают модели Gemini API.")
         XCTAssertNil(AttachmentPrep.problem([audio], model: gemini))
-        XCTAssertThrowsError(try AttachmentPrep.document(Data("bad".utf8), name: "bad.mp4", model: omni))
+        XCTAssertThrowsError(try AttachmentPrep.document(Data("bad".utf8), name: "bad.mp4", model: gemini))
         let video = try AttachmentPrep.document(Data("0000ftyp0000".utf8), name: "film.mp4", model: gemini)
-        XCTAssertNil(AttachmentPrep.problem([video], model: omni))
+        XCTAssertNil(AttachmentPrep.problem([video], model: gemini))
         XCTAssertNotNil(AttachmentPrep.problem([video], model: "phone/test"))
     }
 
@@ -77,8 +88,7 @@ final class NativeParityTests: XCTestCase {
             try AttachmentPrep.check(kind, size: limit << 20, model: gemini)
             XCTAssertThrowsError(try AttachmentPrep.check(kind, size: (limit << 20) + 1, model: gemini))
         }
-        try AttachmentPrep.check("mp4", size: 25 << 20, model: gemini)
-        XCTAssertThrowsError(try AttachmentPrep.check("mp4", size: 25 << 20, model: omni))
+        XCTAssertThrowsError(try AttachmentPrep.check("mp4", size: 1, model: removed))
     }
 
     func testDocumentValidation() throws {
@@ -155,11 +165,11 @@ final class NativeParityTests: XCTestCase {
     func testTranslatorSettingsAndGoogleFallback() throws {
         let google = StudioTranslation.google
         let catalog = StudioTranslation(json: ["models": [["id": "translator", "name": "T"]], "default_model": "translator"],
-                                        models: [ModelOption(id: omni, name: "Omni", group: .studio, loaded: false)],
-                                        preferred: "removed", active: omni)
+                                        models: [ModelOption(id: gemini, name: "Gemini", group: .hosted, loaded: false)],
+                                        preferred: "removed", active: removed)
         XCTAssertEqual(catalog.initial, "translator")
         XCTAssertTrue(catalog.web(google))
-        XCTAssertFalse(catalog.options.contains { $0.id == omni })
+        XCTAssertEqual(catalog.options.map(\.id), [google, "translator", gemini])
         let request = StudioTranslation.Request(prompt: "a+b & c", translator: google)
         let url = try XCTUnwrap(StudioTranslation.googleURL(request.prompt))
         XCTAssertTrue(url.absoluteString.contains("%2B"))

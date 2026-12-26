@@ -116,6 +116,7 @@ final class ComposerUITests: XCTestCase {
         let input = element(app, "chat.input")
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         XCTAssertFalse(element(app, "composer.context").exists, "в строке-капсуле кружка нет")
+        XCTAssertTrue(element(app, "chat.context").exists, "кольцо контекста в шапке")
         input.tap()
         app.skipKeyboardTip()
         let ring = element(app, "composer.context")

@@ -451,18 +451,15 @@ struct ModelProfilePage: View {
                     field("Описание", text: $tagline, prompt: "", which: .tagline)
                 }
 
-                // У моделей картинок своя инструкция — она среди их параметров ниже.
-                if !ChatParameters.isNano(modelID) {
-                    SectionCaption(text: "Системный промпт")
-                    PromptPresetBar(current: ChatConfig.text(model.modelConfig(modelID)["systemPrompt"]) ?? "") { text in
+                SectionCaption(text: "Системный промпт")
+                PromptPresetBar(current: ChatConfig.text(model.modelConfig(modelID)["systemPrompt"]) ?? "") { text in
+                    await model.saveModelInstruction(text, model: modelID)
+                }
+                SettingsCard {
+                    InstructionEditor(placeholder: "Системный промпт",
+                                      saved: ChatConfig.text(model.modelConfig(modelID)["systemPrompt"])
+                                          ?? ChatConfig.text(profile["systemPrompt"]) ?? "") { text in
                         await model.saveModelInstruction(text, model: modelID)
-                    }
-                    SettingsCard {
-                        InstructionEditor(placeholder: "Системный промпт",
-                                          saved: ChatConfig.text(model.modelConfig(modelID)["systemPrompt"])
-                                              ?? ChatConfig.text(profile["systemPrompt"]) ?? "") { text in
-                            await model.saveModelInstruction(text, model: modelID)
-                        }
                     }
                 }
 

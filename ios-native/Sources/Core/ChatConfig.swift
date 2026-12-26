@@ -12,6 +12,11 @@ struct ServerSettings {
     // Метаданные каталога не входят в профиль и никогда не отправляются в /api/settings.
     var chatGPT: [String: ChatGPTModel] = [:]
 
+    /// Модель новых сессий; удалённое подключение заменяет встроенная.
+    var usualModel: String {
+        ChatConfig.text(shared["model"]).flatMap { ChatConfig.selectable($0) ? $0 : nil } ?? ChatConfig.fallbackModel
+    }
+
     func modelName(_ id: String) -> String {
         if let name = chatGPT[id]?.name, ChatConfig.text(ChatConfig.dict(modelProfiles[id])["alias"]) == nil { return name }
         return ChatConfig.modelName(id, profiles: modelProfiles)
@@ -104,7 +109,7 @@ struct ChatGPTModel {
 
     init(_ entry: [String: Any] = [:]) {
         let title = (entry["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        name = title.isEmpty ? nil : title
+        name = title.isEmpty ? nil : HostedService.gptName(title)
         let usual = ChatParameters.claudeLevels
         let known = [Choice("none", "Без рассуждений")] + usual
         var seen = Set<String>()
@@ -120,13 +125,12 @@ struct ChatGPTModel {
 struct ModelOption: Identifiable, Equatable {
     enum Group: Int, CaseIterable {
         /// `claude` — модели Claude по API (с 0.17): в окне выбора они первые, как у приложения Claude.
-        case local, phone, studio, hosted, claude
+        case local, phone, hosted, claude
 
         var title: String {
             switch self {
             case .local: return "Локальные"
             case .phone: return "На телефоне"
-            case .studio: return "AI Studio"
             case .hosted: return "API"
             case .claude: return "Claude API"
             }
@@ -176,11 +180,6 @@ enum HostedService: String, CaseIterable {
         if let slash = id.firstIndex(of: "/") {
             let rest = id[id.index(after: slash)...]
             if rest.hasPrefix("claude-") { return claudeName(String(rest.dropFirst("claude-".count))) }
-            if id.hasPrefix("chatgpt/"), rest.lowercased().hasPrefix("gpt-") {
-                return rest.split(separator: "-").map { part in
-                    part.lowercased() == "gpt" ? "GPT" : part.prefix(1).uppercased() + part.dropFirst()
-                }.joined(separator: "-")
-            }
         }
         let last = id.split(separator: "/").last.map(String.init) ?? id
         var name = String(last.split(separator: ":", maxSplits: 1).first ?? Substring(last))
@@ -189,9 +188,20 @@ enum HostedService: String, CaseIterable {
                                          options: [.regularExpression, .caseInsensitive])
         name = name.replacingOccurrences(of: "\\ba(\\d+)b\\b", with: "A$1B", options: [.regularExpression, .caseInsensitive])
         let upper: Set<String> = ["gpt", "oss", "it", "vl", "moe", "r1"]
-        return name.split(whereSeparator: \.isWhitespace).map { word in
+        let title = name.split(whereSeparator: \.isWhitespace).map { word in
             upper.contains(word.lowercased()) ? word.uppercased() : word.prefix(1).uppercased() + word.dropFirst()
         }.joined(separator: " ")
+        return gptName(title)
+    }
+
+    /// Одно написание имён GPT, как в «Агенте»: «GPT-6-Luna» и «GPT 6 Luna» → «GPT-6 Luna»;
+    /// «GPT OSS 120B» не меняется (`gptName` в `domain.ts`, `gpt_name` в Rust).
+    static func gptName(_ name: String) -> String {
+        let parts = name.split { $0 == "-" || $0.isWhitespace }.map(String.init)
+        guard parts.count > 1, parts[0].lowercased() == "gpt", let digit = parts[1].first,
+              digit.isASCII, digit.isNumber else { return name }
+        return (["GPT-" + parts[1]] + parts.dropFirst(2).map { $0.prefix(1).uppercased() + $0.dropFirst() })
+            .joined(separator: " ")
     }
 
     /// «opus-5-5» → «Claude Opus 5.5»: числа до двух знаков — версия через точку, дата снимка
@@ -237,27 +247,16 @@ enum ChatConfig {
 
     static let defaultPrompt = ""
 
-    /// Модели, скрытые в списке выбора. С этапа 6 (видео Omni) пусто: показываются все.
-    static let mediaModels: Set<String> = []
+    /// Подключения, которых больше нет: модели из старых настроек не показываются.
+    private static let removedServices = ["claude-code/", "google-subscription/", "gemini-web/", "google/", "aistudio/"]
 
-    private static let studioNames: [String: String] = [
+    /// Имена удалённых моделей — для прежних ответов.
+    private static let oldNames: [String: String] = [
         "aistudio/gemini-omni-1.2-flash": "Gemini Omni 1.2 Flash",
         "aistudio/gemini-nano-banana-3": "Nano Banana 3",
         "aistudio/gemini-4-neon": "Gemini 4 Neon",
         "aistudio/gemini-helium": "Gemini Helium",
         "aistudio/gemini-4-carbon": "Gemini 4 Carbon",
-    ]
-
-    private static let studioLevels: [String: [String]] = [
-        "aistudio/gemini-4-neon": ["low", "medium", "high", "xhigh"],
-        "aistudio/gemini-helium": ["minimal", "low", "medium", "high", "xhigh"],
-        "aistudio/gemini-4-carbon": ["low", "medium", "high"],
-    ]
-
-    private static let studioDefaultStrength: [String: String] = [
-        "aistudio/gemini-4-neon": "high",
-        "aistudio/gemini-helium": "high",
-        "aistudio/gemini-4-carbon": "medium",
     ]
 
     private static let localNames: [String: String] = [
@@ -284,14 +283,14 @@ enum ChatConfig {
     // MARK: - Имена и группы моделей
 
     static func selectable(_ id: String) -> Bool {
-        !id.hasPrefix("claude-code/") && !id.hasPrefix("google-subscription/") && !id.hasPrefix("gemini-web/") && !id.hasPrefix("google/") && (!id.hasPrefix("aistudio/") || studioNames[id] != nil)
+        !removedServices.contains { id.hasPrefix($0) }
     }
 
     static func group(of id: String) -> ModelOption.Group {
         if PhoneModelID.isPhone(id) { return .phone }
-        if id.hasPrefix("aistudio/") { return .studio }
         if HostedService.of(id) == .claude { return .claude }
-        if HostedService.of(id) != nil { return .hosted }
+        // Удалённое подключение — не модель ПК: у неё нет ни загрузки, ни параметров.
+        if HostedService.of(id) != nil || !selectable(id) { return .hosted }
         return .local
     }
 
@@ -300,9 +299,8 @@ enum ChatConfig {
         if PhoneModelID.isPhone(id) { return PhoneModelNames.display(id) }
         if HostedService.of(id) != nil { return HostedService.name(id) }
 
-        if id.hasPrefix("aistudio/") {
-            return studioNames[id] ?? String(id.dropFirst("aistudio/".count))
-        }
+        if let old = oldNames[id] { return old }
+        if id.hasPrefix("aistudio/") { return titleCased(String(id.dropFirst("aistudio/".count))) }
         if let known = localNames[id] { return known }
         var prefix = ""
         var rest = id
@@ -328,9 +326,6 @@ enum ChatConfig {
     // MARK: - Параметры генерации
 
     private static func modelDefaults(_ model: String) -> [String: Any] {
-        if model.hasPrefix("aistudio/") {
-            return ["thinking": true, "max_tokens": -1]
-        }
         // Сервер не передаёт параметры выборки этим сервисам.
         if model.hasPrefix("claude/") || model.hasPrefix("gemini/") || ChatGPTModel.has(model) {
             return ["thinking": true, "max_tokens": -1]
@@ -358,27 +353,6 @@ enum ChatConfig {
         "temperature": 0.7, "top_p": 0.8, "min_p": 0, "top_k": 20, "repeat_penalty": 1,
         "presence_penalty": 1.5, "frequency_penalty": 0,
     ]
-
-    private static func reasoningStrength(_ model: String, saved: [String: Any]) -> String {
-        let levels = studioLevels[model]
-        let studio = levels != nil
-        let thinking = saved["thinking"] as? Bool
-        var strength: String
-        if studio, thinking == false {
-            strength = "minimal"
-        } else if let chosen = text(saved["reasoning_strength"]) {
-            strength = chosen
-        } else if studio, let fallback = studioDefaultStrength[model] {
-            strength = fallback
-        } else {
-            strength = "high"
-        }
-        guard let levels, !levels.contains(strength) else { return strength }
-        let lowFloor: Set<String> = ["aistudio/gemini-4-neon", "aistudio/gemini-4-carbon"]
-        if lowFloor.contains(model), strength == "minimal" { strength = "low" }
-        else { strength = "high" }
-        return strength
-    }
 
     /// Усилия Claude (`reasoningStrength` сайта): выбранный уровень, иначе «Средний», а при выключенных
     /// рассуждениях — «Низкий». Уровень, которого у модели нет, сервер опускает до ближайшего ниже (`claude::clamp`).
@@ -420,9 +394,7 @@ enum ChatConfig {
         }
         config.merge(saved) { _, new in new }
 
-        if studioLevels[model] != nil {
-            config["reasoning_strength"] = reasoningStrength(model, saved: saved)
-        } else if model.hasPrefix("claude/") {
+        if model.hasPrefix("claude/") {
             config["reasoning_strength"] = claudeStrength(saved: saved)
         } else if ChatGPTModel.has(model) {
             let metadata = settings.chatGPT[model] ?? ChatGPTModel()
@@ -433,14 +405,7 @@ enum ChatConfig {
         // Длина ответа не ограничивается, как на сайте (`configFor` всегда ставит −1): сохранённый предел
         // из прежних версий приложения больше не уходит серверу. Предел есть только у моделей телефона.
         if !PhoneModelID.isPhone(model) { config["max_tokens"] = -1 }
-        // Только Omni поддерживает отдельный предел токенов в запросе видео.
-        if ChatParameters.nanoSampling(model).textLimits {
-            let limit = ChatParameters.number(config["nano_max_output_tokens"]) ?? -1
-            config["nano_max_output_tokens"] = (1...65536).contains(limit) && limit.rounded() == limit ? Int(limit) : -1
-        } else {
-            config.removeValue(forKey: "nano_max_output_tokens")
-        }
-        for retired in ["mirostat", "mirostat_tau", "mirostat_eta", "nano_stop_sequences"] {
+        for retired in ["mirostat", "mirostat_tau", "mirostat_eta"] {
             config.removeValue(forKey: retired)
         }
 
@@ -518,6 +483,8 @@ enum ChatConfig {
             "thinking": thinking,
             "web_search": mode != "disabled",
             "search_mode": mode,
+            // Ответ со схемами приложение рисует само (`DiagramBlockView`): сервер скажет об этом модели.
+            "diagrams": true,
             "search_provider": text(shared["searchProvider"]) ?? "searxng",
             "searxng_url": text(shared["searxngUrl"]) ?? "http://127.0.0.1:8080",
             "tavily_api_key": (shared["tavilyApiKey"] as? String) ?? "",
@@ -533,13 +500,12 @@ enum ChatConfig {
 }
 
 extension ModelOption {
-    static func refreshed(_ fresh: [Self], previous: [Self], local: Bool, studio: Bool, hosted: Bool) -> [Self] {
+    static func refreshed(_ fresh: [Self], previous: [Self], local: Bool, hosted: Bool) -> [Self] {
         let freshIDs = Set(fresh.map(\.id))
         return fresh + previous.filter { item in
-            guard !freshIDs.contains(item.id) else { return false }
+            guard !freshIDs.contains(item.id), ChatConfig.selectable(item.id) else { return false }
             switch item.group {
             case .local: return !local
-            case .studio: return !studio && ChatConfig.selectable(item.id)
             case .hosted, .claude: return !hosted
             case .phone: return false
             }

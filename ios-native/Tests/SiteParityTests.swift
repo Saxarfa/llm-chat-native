@@ -30,7 +30,9 @@ final class SiteParityTests: XCTestCase {
         let id = "openai/gpt-6-luna"
         var settings = ServerSettings()
         settings.chatGPT[id] = ChatGPTModel(["efforts": ["none", "low", "medium", "max"], "default_effort": "medium"])
-        XCTAssertEqual(settings.modelName(id), "GPT 6 Luna")
+        XCTAssertEqual(settings.modelName(id), "GPT-6 Luna")
+        XCTAssertEqual(ChatGPTModel(["name": "GPT-6.2-Sol"]).name, "GPT-6.2 Sol")
+        XCTAssertEqual(HostedService.name("chatgpt/gpt-6.2-astra"), "GPT-6.2 Astra")
         XCTAssertEqual(HostedService.of(id), .openai)
         XCTAssertEqual(HostedService.of("groq/openai/gpt-oss-120b"), .groq)
         guard case .levels(let options)? = settings.reasoning(id) else { return XCTFail("Нет уровней") }
@@ -63,18 +65,18 @@ final class SiteParityTests: XCTestCase {
                                                                "OpenRouter API", "NVIDIA API", "Groq API"])
         XCTAssertEqual(HostedService.of("chatgpt/gpt-6-luna")?.byKey, false)
         XCTAssertEqual(HostedService.of("openai/gpt-6-luna")?.byKey, true)
-        XCTAssertNil(HostedService.of("aistudio/gemini-helium"), "AI Studio — подписка Google, а не ключ")
+        XCTAssertNil(HostedService.of("aistudio/gemini-helium"), "подключение удалено")
     }
 
     func testPickerKeepsPhonesAndPreservesUnknownSettings() {
-        let options = ["pc", "phone/one.gguf", "claude/x", "groq/b", "aistudio/gemini-helium", "chatgpt/demo"].map {
+        let options = ["pc", "phone/one.gguf", "claude/x", "groq/b", "gemini/gemini-helium", "chatgpt/demo"].map {
             ModelOption(id: $0, name: $0, group: ChatConfig.group(of: $0), loaded: false)
         }
         let picker = ModelPickerPreferences(["mode": "unified", "hidden": ["claude/x"], "hiddenSources": ["local"],
                                              "order": ["groq/b", "groq/b"], "favorites": ["chatgpt/demo", "pc"], "extra": 7])
         XCTAssertTrue(picker.unified)
-        XCTAssertEqual(picker.visible(options, query: "").map(\.id), ["chatgpt/demo", "groq/b", "aistudio/gemini-helium", "phone/one.gguf"])
-        XCTAssertEqual(picker.visible(options, query: "  AI STUDIO ").map(\.id), ["aistudio/gemini-helium"])
+        XCTAssertEqual(picker.visible(options, query: "").map(\.id), ["chatgpt/demo", "groq/b", "gemini/gemini-helium", "phone/one.gguf"])
+        XCTAssertEqual(picker.visible(options, query: "  GEMINI API ").map(\.id), ["gemini/gemini-helium"])
         let changed = picker.togglingFavorite("chatgpt/demo")
         XCTAssertEqual(changed["favorites"] as? [String], ["pc"])
         XCTAssertEqual(changed["extra"] as? Int, 7)
@@ -118,9 +120,13 @@ final class SiteParityTests: XCTestCase {
         XCTAssertEqual(list.map(\.id), [2, 3, 4])
         XCTAssertEqual(list.first?.title, "Статья")
         let text = "🦊 [3] [2, 3; 4, 5] [0] [99] [x]"
-        let links = Citations.links(in: text, sources: list)
-        XCTAssertEqual(links.map { String(text[$0.0]) }, ["[3]", "3", "5"])
-        XCTAssertEqual(links.map { $0.1.host }, ["example.org", "example.org", "example.net"])
+        let groups = Citations.find(in: text, sources: list)
+        XCTAssertEqual(groups.map { String(text[$0.range]) }, ["[3]", "[2, 3; 4, 5]"])
+        XCTAssertEqual(groups.map { $0.sources.map(\.id) }, [[2], [2, 4]])
+        XCTAssertEqual(groups.map(\.missing), [[], [2, 4]])
+        XCTAssertEqual(groups.map(\.label), ["\u{202F}example\u{202F}", "\u{202F}example\u{00A0}+1\u{202F}"])
+        XCTAssertEqual(groups.first?.link?.host, "example.org")
+        XCTAssertEqual(groups.last?.link.map(Citations.indices), [2, 4])
     }
 
     func testOnlyPublicWebResultsReachMessage() {

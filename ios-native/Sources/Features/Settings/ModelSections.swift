@@ -145,7 +145,7 @@ struct ModelToolsSection: View {
         SettingsCard {
             ToggleRow(title: "Использовать инструменты", isOn: on) { set("toolCallingEnabled", $0) }
             if on {
-                ForEach(ModelTools.list(for: modelID)) { tool in
+                ForEach(ModelTools.all) { tool in
                     CardDivider()
                     ToggleRow(title: tool.label, isOn: ModelTools.allowed(config, tool.value)) { value in
                         set("toolPermissions", ModelTools.setting(model.modelConfig(modelID), tool.value, value))
@@ -183,29 +183,10 @@ struct ImageGeneratorSection: View {
                     save(value) { $0.checkpoint = name }
                 }
             }
-            if value.source == "aistudio" {
-                CardDivider()
-                ChoiceRow(title: "Формат", choices: choices(ImageGenerator.ratios), selected: value.ratio) { ratio in
-                    save(value) { $0.ratio = ratio }
-                }
-                CardDivider()
-                ChoiceRow(title: "Разрешение", choices: choices(ImageGenerator.sizes), selected: value.size) { size in
-                    save(value) { $0.size = size }
-                }
-                if value.size == "auto" {
-                    CardDivider()
-                    ToggleRow(title: "Разрешать 4K в режиме «Авто»", isOn: value.auto4k) { on in
-                        save(value) { $0.auto4k = on }
-                    }
-                }
-            }
         }
         .animation(Theme.appear, value: value.source)
-        .animation(Theme.appear, value: value.size == "auto")
         .task { checkpoints = await model.imageCheckpoints() }
     }
-
-    private func choices(_ list: [String]) -> [Choice] { list.map { Choice($0, $0 == "auto" ? "Авто" : $0) } }
 
     private func names(_ current: String) -> [Choice] {
         let list = checkpoints.contains(current) || current.isEmpty ? checkpoints : [current] + checkpoints

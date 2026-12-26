@@ -63,7 +63,7 @@ private struct OffscreenPause: ViewModifier {
 /// генерации в ComfyUI, где ход известен, — процент готовности. Подписи хода работы нет
 /// (убрана по просьбе пользователя 18.11.2026).
 /// Готовая доля «проявляется» снизу вверх тёплой полосой со светящимся краем; число процентов
-/// меняется плавно. У Nano Banana и Omni на живом фоне виден «Атом».
+/// меняется плавно. Пока процент неизвестен, на живом фоне виден «Атом».
 struct GenerationTile: View {
     let ratio: CGFloat
     /// 0…1 — доля готовности; `nil` — неизвестна.
@@ -87,7 +87,7 @@ struct GenerationTile: View {
                     .foregroundStyle(Theme.ink)
                     .contentTransition(.numericText(value: progress))
             } else {
-                // Процента нет (Nano Banana, Omni): «Атом» показывает, что работа идёт, а не зависла.
+                // Процента нет: «Атом» показывает, что работа идёт, а не зависла.
                 AtomIndicator(size: 30, orbits: true)
             }
             if let progress {

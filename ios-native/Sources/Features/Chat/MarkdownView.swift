@@ -46,20 +46,27 @@ enum InlineMarkdown {
     }
 
     /// Ссылки принадлежат конкретному ответу: не сохраняем их в общем кэше разметки абзацев.
-    static func citing(_ text: AttributedString, sources: [FeedSource]) -> AttributedString {
+    static func citing(_ text: AttributedString, sources: [FeedSource], size: CGFloat = 17) -> AttributedString {
         guard !sources.isEmpty, text.characters.contains("[") else { return text }
-        let plain = String(text.characters)
         var result = text
-        for (range, url) in Citations.links(in: plain, sources: sources) {
-            guard let start = AttributedString.Index(range.lowerBound, within: result),
-                  let end = AttributedString.Index(range.upperBound, within: result) else { continue }
-            let span = start..<end
-            guard result[span].runs.allSatisfy({ run in
+        // С конца: замена не сдвигает ещё не обработанные сноски.
+        for group in Citations.find(in: String(text.characters), sources: sources).reversed() {
+            let plain = String(text.characters)
+            let lower = plain.distance(from: plain.startIndex, to: group.range.lowerBound)
+            let start = result.characters.index(result.startIndex, offsetBy: lower)
+            let end = result.characters.index(start, offsetBy: plain.distance(from: group.range.lowerBound, to: group.range.upperBound))
+            guard let link = group.link, result[start..<end].runs.allSatisfy({ run in
                 run.link == nil && run.inlinePresentationIntent?.contains(.code) != true && run[MathFragment.self] != true
             }) else { continue }
-            result[span].link = url
-            result[span].swiftUI.foregroundColor = Theme.muted
-            result[span].swiftUI.underlineStyle = Text.LineStyle(pattern: .solid, color: Theme.subtle)
+            let around = result[start..<end].runs.first?.attributes ?? AttributeContainer()
+            var chip = AttributedString(group.label, attributes: around)
+            chip.link = link
+            chip.swiftUI.font = .system(size: size * 0.7, weight: .medium)
+            chip.swiftUI.foregroundColor = Theme.muted
+            chip.swiftUI.backgroundColor = Theme.fillActive
+            chip.swiftUI.baselineOffset = size * 0.08
+            for number in group.missing { chip.append(AttributedString("[\(number)]", attributes: around)) }
+            result.replaceSubrange(start..<end, with: chip)
         }
         return result
     }
@@ -263,7 +270,38 @@ struct MarkdownView: View {
             }
         }
         .environment(\.citationSources, sources)
+        .modifier(CitationCard(sources: sources))
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Нажатие на плашку с несколькими сайтами — лист с её источниками; остальные ссылки уходят дальше.
+private struct CitationCard: ViewModifier {
+    let sources: [FeedSource]
+    @Environment(\.openURL) private var openURL
+    @State private var shown: Shown?
+
+    private struct Shown: Identifiable {
+        let id = UUID()
+        let sources: [FeedSource]
+    }
+
+    func body(content: Content) -> some View {
+        if sources.isEmpty {
+            content
+        } else {
+            content
+                .environment(\.openURL, OpenURLAction { url in
+                    guard url.scheme == Citations.scheme else {
+                        openURL(url)
+                        return .handled
+                    }
+                    let wanted = Citations.indices(of: url)
+                    shown = Shown(sources: wanted.compactMap { id in sources.first { $0.id == id } })
+                    return .handled
+                })
+                .sheet(item: $shown) { SourcesSheet(sources: $0.sources, steps: []) }
+        }
     }
 }
 
@@ -279,7 +317,7 @@ private struct MarkdownBlockView: View {
     var body: some View {
         switch block.kind {
         case .heading(let level, let text):
-            Text(InlineMarkdown.citing(InlineMarkdown.render(text, size: style.heading(level), design: style.design, weight: .semibold), sources: sources))
+            Text(InlineMarkdown.citing(InlineMarkdown.render(text, size: style.heading(level), design: style.design, weight: .semibold), sources: sources, size: style.heading(level)))
                 .font(.system(size: style.heading(level), weight: .semibold, design: style.design))
                 .foregroundStyle(Theme.ink)
                 .fixedSize(horizontal: false, vertical: true)
@@ -288,7 +326,13 @@ private struct MarkdownBlockView: View {
         case .paragraph(let text):
             BodyText(text: text, style: style, live: live, tail: tail)
         case .code(let language, let text):
-            CodeBlockView(language: language, code: text, live: live)
+            if let kind = DiagramKind(language: language, code: text) {
+                DiagramBlockView(kind: kind, code: text, writing: tail) { back in
+                    CodeBlockView(language: language, code: text, live: live, onPicture: back)
+                }
+            } else {
+                CodeBlockView(language: language, code: text, live: live)
+            }
         case .list(let items):
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(items) { item in
@@ -340,7 +384,7 @@ private struct BodyText: View {
     var body: some View {
         // Текст ответа — шрифтом из настроек; по умолчанию с засечками, как в приложении Claude.
         let points = style.textSize
-        let rendered = InlineMarkdown.citing(InlineMarkdown.render(text, size: points, design: style.design), sources: sources)
+        let rendered = InlineMarkdown.citing(InlineMarkdown.render(text, size: points, design: style.design), sources: sources, size: points)
         let paragraph = Text(rendered)
             .font(.system(size: points, design: style.design))
             .foregroundStyle(color)
@@ -551,6 +595,8 @@ private struct CodeBlockView: View {
     let code: String
     /// Код живого ответа раскрыт и остаётся раскрытым, когда ответ дописан: иначе лента прыгнула бы.
     var live = false
+    /// Код схемы: вернуться к рисунку.
+    var onPicture: (() -> Void)?
     @State private var open: Bool?
 
     var body: some View {
@@ -571,6 +617,7 @@ private struct CodeBlockView: View {
                         .padding(.leading, 8)
                 }
                 Spacer(minLength: 8)
+                if let onPicture { CodeHeaderButton(symbol: "photo", label: "Показать рисунок", action: onPicture) }
                 if long, !live {
                     Button {
                         guard !DrawerSwipe.blocksTaps else { return }
@@ -787,7 +834,7 @@ private struct TableCell: View {
     }
 
     var body: some View {
-        Text(InlineMarkdown.citing(InlineMarkdown.render(Self.clean(text), size: TextSize.note), sources: sources))
+        Text(InlineMarkdown.citing(InlineMarkdown.render(Self.clean(text), size: TextSize.note), sources: sources, size: TextSize.note))
             .font(.system(size: TextSize.note, weight: isHeader ? .semibold : .regular))
             .foregroundStyle(isHeader ? Theme.ink : Theme.ink.opacity(0.92))
             .lineSpacing(3)

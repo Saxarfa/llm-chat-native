@@ -28,8 +28,8 @@ struct ParameterSpec: Identifiable {
 }
 
 /// Какие параметры показывать для модели. Перенос `frontend/src/domain.ts`
-/// (`parameterSupported`, `reasoningKind`, `reasoningLevels`, `nano*`) и списков из
-/// `Settings.tsx`/`NanoChatParameters.tsx`. Менять только вместе с сайтом.
+/// (`parameterSupported`, `reasoningKind`, `reasoningLevels`) и списков из `Settings.tsx`.
+/// Менять только вместе с сайтом.
 enum ChatParameters {
     /// Названия параметров генерации не переводятся (решение пользователя 16.11.2026): так их знает llama.cpp.
     static let specs: [ParameterSpec] = [
@@ -86,22 +86,11 @@ enum ChatParameters {
 
     // MARK: - Модели
 
-    static let nano3 = "aistudio/gemini-nano-banana-3"
-    private static let nanoModels: Set<String> = [nano3, omni12]
-
-    static func isNano(_ model: String) -> Bool { nanoModels.contains(model) }
-
-
-    static func usesGoogleSearch(_ model: String) -> Bool {
-        model.hasPrefix("aistudio/")
-    }
-
     /// Перенос `parameterSupported` сайта. Длины ответа (`max_tokens`) нет ни у одной модели ПК и облака —
-    /// сайт всегда шлёт −1; у AI Studio параметров выборки нет вовсе, у Claude тоже
-    /// (текущие модели отвергают temperature/top_p, остаются только уровни рассуждений).
+    /// сайт всегда шлёт −1; у Claude параметров выборки нет вовсе (текущие модели отвергают
+    /// temperature/top_p, остаются только уровни рассуждений).
     static func supported(_ model: String, _ key: String) -> Bool {
-        if key == "max_tokens" || isNano(model) { return false }
-        if model.hasPrefix("aistudio/") { return false }
+        if key == "max_tokens" || !ChatConfig.selectable(model) { return false }
         // Облачные сервисы: Groq не принимает штрафы, Claude, ChatGPT и Google — без параметров выборки.
         if model.hasPrefix("groq/") { return ["temperature", "top_p"].contains(key) }
         if model.hasPrefix("claude/") || model.hasPrefix("gemini/") || ChatGPTModel.has(model) { return false }
@@ -111,29 +100,12 @@ enum ChatParameters {
         return true
     }
 
-    static func studioOutputLimit(_ model: String) -> Int {
-        65536
-    }
-
-    /// Пределы параметра для этой модели (у AI Studio длина ответа ограничена самой моделью).
-    static func spec(_ spec: ParameterSpec, for model: String) -> ParameterSpec {
-        guard spec.key == "max_tokens", model.hasPrefix("aistudio/") else { return spec }
-        let limit = studioOutputLimit(model)
-        return ParameterSpec(key: spec.key, label: spec.label, min: spec.min, max: Double(limit), step: 1)
-    }
-
     enum Reasoning {
         /// Выключатель «Рассуждения».
         case toggle
         /// Выбор уровня.
         case levels([Choice])
     }
-
-    private static let studioLevels: [String: [Choice]] = [
-        "aistudio/gemini-4-neon": [Choice("low", "Низкий"), Choice("medium", "Средний"), Choice("high", "Высокий"), Choice("xhigh", "Максимальный")],
-        "aistudio/gemini-helium": [Choice("minimal", "Минимальный"), Choice("low", "Низкий"), Choice("medium", "Средний"), Choice("high", "Высокий"), Choice("xhigh", "Максимальный")],
-        "aistudio/gemini-4-carbon": [Choice("low", "Низкий"), Choice("medium", "Средний"), Choice("high", "Высокий")],
-    ]
 
     // У Qwen4 выключение не стирает последний уровень. «off» существует только в интерфейсе.
     private static let qwenLevels = [Choice("off", "Без рассуждений"), Choice("low", "Низкий"),
@@ -191,66 +163,10 @@ enum ChatParameters {
     static func reasoning(_ model: String, chatGPT: ChatGPTModel? = nil) -> Reasoning? {
         if usesEffort(model) { return .levels(qwenLevels) }
         if ChatGPTModel.has(model) { return .levels(chatGPT?.levels ?? claudeLevels) }
-        if let levels = studioLevels[model] { return .levels(levels) }
         if model.hasPrefix("claude/") { return .levels(claudeLevels) }
         if let gemini = geminiLevels[model] { return .levels(gemini.levels) }
         if HostedService.of(model) != nil { return .toggle }
         return nil
-    }
-
-    // MARK: - Nano Banana
-
-    static let nanoSpecs: [String: ParameterSpec] = [
-        "nano_temperature": ParameterSpec(key: "nano_temperature", label: "Temperature", min: 0, max: 2, step: 0.05),
-        "nano_top_p": ParameterSpec(key: "nano_top_p", label: "Top-P", min: 0, max: 1, step: 0.05),
-        "nano_max_output_tokens": ParameterSpec(key: "nano_max_output_tokens", label: "Лимит токенов ответа", min: 1, max: 65536, step: 1),
-    ]
-
-    static func nanoThinkingLevels(_ model: String) -> [Choice]? {
-        switch model {
-        case "aistudio/gemini-nano-banana-3":
-            return [Choice("minimal", "Минимальный"), Choice("medium", "Средний"), Choice("high", "Высокий")]
-        default:
-            return nil
-        }
-    }
-
-    static func nanoDefaultThinking(_ model: String) -> String {
-        "medium"
-    }
-
-    // MARK: - Omni (видео)
-
-    static let omni12 = "aistudio/gemini-omni-1.2-flash"
-
-    static func isOmni(_ model: String) -> Bool {
-        model == omni12
-    }
-
-    static let omniResolutions: [Choice] = [
-        Choice("360p", "360p"), Choice("720p", "720p"), Choice("1080p", "1080p"), Choice("4k", "4K"),
-    ]
-
-    /// Продление ограничено десятью секундами.
-    static func omniDurations(_ model: String, task: String = "auto") -> [Int] {
-        Array(3...(model == omni12 && task != "extend" ? 15 : 10))
-    }
-
-    static let imageTasks = [Choice("auto", "Авто"), Choice("upscale", "Увеличить изображение"), Choice("svg_layering", "Слои SVG")]
-    static let backgrounds = [Choice("auto", "Авто"), Choice("transparent", "Прозрачный"), Choice("opaque", "Непрозрачный")]
-
-    static let omniTasks: [Choice] = [
-        Choice("auto", "Авто"), Choice("text_to_video", "Из текста"), Choice("image_to_video", "Из картинки"),
-        Choice("reference_to_video", "По образцам"), Choice("edit", "Правка видео"), Choice("extend", "Продление видео"),
-    ]
-
-    /// Какие числовые параметры AI Studio даёт менять у модели картинок.
-    static func nanoSampling(_ model: String) -> (temperature: Bool, topP: Bool, textLimits: Bool) {
-        (false, false, isOmni(model))
-    }
-
-    static func nanoOutputFormat(_ model: String) -> Bool {
-        model == nano3
     }
 
     /// Число из JSON (`Int`, `Double` или `NSNumber`).

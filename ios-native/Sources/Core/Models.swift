@@ -255,6 +255,17 @@ struct FeedSource: Identifiable, Equatable {
     /// Фрагмент базы знаний: открывается внутри приложения.
     var chunk: String?
 
+    /// Короткое имя для сноски, как `sourceSiteName` сайта: "en.wikipedia.org" → "wikipedia", "site.co.uk" → "site".
+    var siteName: String {
+        let labels = host.split(separator: ".").map(String.init)
+        if knowledge || labels.count < 2 { return host.isEmpty ? title : host }
+        let suffix = labels.count > 2 && labels[labels.count - 2].count <= 3 && labels[labels.count - 1].count == 2 ? 2 : 1
+        return labels[labels.count - suffix - 1]
+    }
+
+    /// Источники одного сайта (или документа базы знаний) в сноске считаются одним.
+    var siteKey: String { knowledge ? "knowledge:" + (host.isEmpty ? title : host) : (host.isEmpty ? url?.absoluteString ?? title : host) }
+
     /// Ссылка источника в тексте: у базы знаний — своя, её ловит лента (`KnowledgeLinks`).
     var link: URL? { url ?? chunk.flatMap { URL(string: Self.chunkScheme + "://" + $0) } }
     static let chunkScheme = "llmchat-chunk"

@@ -9,7 +9,7 @@ extension AppModel {
     var activeModelID: String {
         if let chat = activeChat, !chat.modelID.isEmpty { return chat.modelID }
         if !draftModel.isEmpty { return draftModel }
-        let usual = ChatConfig.text(settings.shared["model"]) ?? ChatConfig.fallbackModel
+        let usual = settings.usualModel
         guard offline, !PhoneModelID.isPhone(usual) else { return usual }
         // Без ПК его модель не ответит: берётся последняя модель телефона.
         let here = phone.options.map(\.id)
@@ -88,32 +88,17 @@ extension AppModel {
         defer { if modelRead == read { modelsLoading = false } }
         let request = ChatConfig.connection(settings.shared, serverURL: serverURL).merging(["kind": "models"]) { _, new in new }
         async let local = try? await api.json("/api/inference/probe", method: "POST", body: request)
-        async let studio = try? await api.json("/api/providers/aistudio")
         // Включённые на сайте облачные сервисы, включая каталог подписки ChatGPT.
         async let hosted = try? await api.json("/api/providers/hosted")
-        // Порядок важен: [0] — модели ПК, [1] — AI Studio (её список картинок ниже берётся по индексу 1).
-        let answers = await [local, studio, hosted]
+        let (pc, cloud) = await (local, hosted)
         guard !Task.isCancelled, modelRead == read else { return }
 
         var entries: [[String: Any]] = []
-        var catalog: [String: [String: Any]] = [:]
-        if let raw = answers[0]?["raw"] as? [String: Any], let data = raw["data"] as? [[String: Any]] {
+        if let raw = pc?["raw"] as? [String: Any], let data = raw["data"] as? [[String: Any]] {
             entries += data
         }
-        for answer in answers.dropFirst() {
-            entries += (answer?["models"] as? [[String: Any]]) ?? []
-            // Модели картинок AI Studio (Nano Banana) сервер отдаёт отдельным списком.
-            for item in (answer?["image_models"] as? [Any]) ?? [] {
-                if let entry = item as? [String: Any] {
-                    entries.append(entry)
-                    if let id = entry["id"] as? String { catalog[id] = entry }
-                } else if let id = item as? String {
-                    entries.append(["id": id])
-                }
-            }
-        }
-
-        if let hostedModels = answers[2]?["models"] as? [[String: Any]] {
+        if let hostedModels = cloud?["models"] as? [[String: Any]] {
+            entries += hostedModels
             var metadata: [String: ChatGPTModel] = [:]
             for item in hostedModels {
                 if let id = item["id"] as? String, ChatGPTModel.has(id) { metadata[id] = ChatGPTModel(item) }
@@ -125,21 +110,18 @@ extension AppModel {
         var result: [ModelOption] = []
         for entry in entries {
             guard let id = entry["id"] as? String, !id.isEmpty, ChatConfig.selectable(id),
-                  !ChatConfig.mediaModels.contains(id), seen.insert(id).inserted else { continue }
+                  seen.insert(id).inserted else { continue }
             specs[id] = PanelSpecs(entry)
             var state = entry["status"] as? String
             if let status = entry["status"] as? [String: Any] { state = status["value"] as? String }
             result.append(ModelOption(id: id, name: settings.modelName(id),
                                       group: ChatConfig.group(of: id), loaded: state == "loaded"))
         }
-        // Таймаут одного из трёх запросов не означает, что сервис отключили. А успешный
+        // Таймаут одного из двух запросов не означает, что сервис отключили. А успешный
         // пустой каталог намеренно убирает старые модели именно этого сервиса.
-        let studioLoaded = answers[1]?["models"] is [Any] || answers[1]?["image_models"] is [Any]
         models = ModelOption.refreshed(result, previous: models,
-                                       local: ChatConfig.dict(answers[0]?["raw"])["data"] is [Any],
-                                       studio: studioLoaded, hosted: answers[2]?["models"] is [Any])
-        // Список картинок AI Studio — во втором ответе ([1]); третий — облачные сервисы, у них картинок нет.
-        if studioLoaded { imageCatalog = catalog }
+                                       local: ChatConfig.dict(pc?["raw"])["data"] is [Any],
+                                       hosted: cloud?["models"] is [Any])
         let ids = Set(models.map(\.id))
         catalogSpecs = specs.filter { ids.contains($0.key) }
     }
@@ -1194,7 +1176,7 @@ extension AppModel {
         startReveal()
     }
 
-    /// Текст приходит рывками (AI Studio — крупными кусками), а в ленту выводится плавно:
+    /// Текст приходит рывками (иногда крупными кусками), а в ленту выводится плавно:
     /// ~30 раз в секунду показывается ещё часть накопленного.
     private func startReveal() {
         guard !liveFlushScheduled else { return }
@@ -1270,7 +1252,7 @@ extension AppModel {
     }
 
     /// Докуда показать текст на этом шаге. Ровный вывод (выбор пользователя 23.11.2026): вывод держит запас
-    /// около секунды и тратит его с плавно меняющимся темпом, поэтому паузы сети и крупные куски AI Studio
+    /// около секунды и тратит его с плавно меняющимся темпом, поэтому паузы сети и крупные куски
     /// не становятся рывками текста; к концу ответа запас тратится быстрее. Раньше шаг брал долю накопленного:
     /// кусок проносился, а потом вывод стоял до следующего.
     static func pacedEnd(_ content: LiveText, text: String, shown: Int, total: Int, closing: Bool) -> Int {

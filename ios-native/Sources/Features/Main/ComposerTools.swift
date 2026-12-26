@@ -19,8 +19,7 @@ struct ComposerToolsSheet: View {
     var body: some View {
         let id = model.activeModelID
         let onPhone = PhoneModelID.isPhone(id)
-        let nano = ChatParameters.isNano(id)
-        let detents: Set<PresentationDetent> = onPhone ? [.height(600), .large] : nano ? [.height(330)] : [.fraction(0.72), .large]
+        let detents: Set<PresentationDetent> = onPhone ? [.height(600), .large] : [.fraction(0.72), .large]
 
         NavigationStack {
             ScrollView {
@@ -39,15 +38,15 @@ struct ComposerToolsSheet: View {
                     }
                     if onPhone {
                         SettingsCard {
-                            searchRow(id)
+                            searchRow
                             CardDivider(inset: RowMetrics.textInset)
                             knowledgeRow
                         }
                         PhoneReasoning(modelID: id)
                         SettingsCard { memoryRow(id) }
-                    } else if !nano {
+                    } else {
                         SettingsCard {
-                            searchRow(id)
+                            searchRow
                             CardDivider(inset: RowMetrics.textInset)
                             knowledgeRow
                         }
@@ -149,11 +148,10 @@ struct ComposerToolsSheet: View {
     }
 
     /// «Веб-поиск» — значение справа, выбор из меню.
-    private func searchRow(_ id: String) -> some View {
-        let title = ChatParameters.usesGoogleSearch(id) ? "Google Search" : "Веб-поиск"
+    private var searchRow: some View {
         let current = ChatParameters.searchModes.first { $0.value == model.activeSearchMode }?.label ?? "Авто"
         return Menu {
-            Picker(title, selection: Binding(get: { model.activeSearchMode }, set: { value in
+            Picker("Веб-поиск", selection: Binding(get: { model.activeSearchMode }, set: { value in
                 Haptics.tap()
                 Task { await model.setSearchMode(value) }
             })) {
@@ -162,7 +160,7 @@ struct ComposerToolsSheet: View {
                 }
             }
         } label: {
-            ToolRowLabel(title: title, symbol: "globe", value: current, chevron: "chevron.up.chevron.down")
+            ToolRowLabel(title: "Веб-поиск", symbol: "globe", value: current, chevron: "chevron.up.chevron.down")
         }
         .accessibilityIdentifier("tools.search")
     }

@@ -9,10 +9,10 @@ enum PreviewScene: String, CaseIterable {
     case streaming, models
     /// Картинки в ленте и вложения в поле ввода.
     case media
-    /// «Настройки модели» текстовой модели и Nano Banana; настройки приложения.
-    case parameters, nano, settings
-    /// Этап 6: ветки и варианты ответа, память, базы знаний, видео Omni.
-    case branches, memory, knowledge, omni
+    /// «Настройки модели» и настройки приложения.
+    case parameters, settings
+    /// Этап 6: ветки и варианты ответа, память, базы знаний.
+    case branches, memory, knowledge
     /// Этап 7: студия картинок — главный экран, настройки, история, арт на весь экран.
     case studio, studioSettings, studioHistory, studioArt
     /// Этап 8: окно «Модели на телефоне» и чат с моделью телефона.
@@ -35,6 +35,8 @@ enum PreviewScene: String, CaseIterable {
     case longThread
     /// 0.17.8: формулы в ответе — в строке, отдельной строкой, в списке и таблице.
     case math
+    /// Схемы и рисунки ответа: Mermaid и SVG картинкой, на тёмной и светлой теме.
+    case diagrams, diagramsLight
     /// «Агент» ПК: сессия с шагами, правками и вопросом; список сессий.
     case agent, agentSessions
     /// Идущий ход (команда, очередь, фон), начало, выбор модели, раскрытые шаги, вопрос о папке.
@@ -46,7 +48,7 @@ enum PreviewScene: String, CaseIterable {
 
     /// Тема снимка: светлая — у сцен `light…`, у остальных тёмная.
     var appearance: Appearance {
-        [.light, .settingsLight, .agentSteps].contains(self) ? .light : .dark
+        [.light, .settingsLight, .agentSteps, .diagramsLight].contains(self) ? .light : .dark
     }
 
     /// Чаты телефона без связи с ПК: один уже был на ПК, второй ещё не дошёл.
@@ -112,13 +114,6 @@ enum PreviewScene: String, CaseIterable {
         HFFile(path: "Qwen3-4B-Instruct-2507-F16.gguf", size: 8_050_000_000),
     ]
 
-    static let omniCatalog: [String: Any] = [
-        "id": "aistudio/gemini-omni-1.2-flash",
-        "kind": "video",
-        "aspect_ratios": ["auto", "16:9", "9:16", "1:1"],
-        "features": ["video_tasks": true, "thinking_level": false, "system_instruction": true],
-    ]
-
     static let memorySample: MemorySnapshot = {
         var snapshot = MemorySnapshot()
         snapshot.version = 3
@@ -157,26 +152,6 @@ enum PreviewScene: String, CaseIterable {
         }
         return items
     }
-
-    static func omniFeed() -> [FeedMessage] {
-        ImageStore.put(sample(cold.0, cold.1, size: CGSize(width: 960, height: 540)), key: "video:pv2:poster")
-        return FeedMessage.build(from: [
-            ChatMessage(id: "o1", role: "user", content: "Оживи закат: медленный наезд камеры, лёгкие волны, звук прибоя."),
-            ChatMessage(id: "o2", role: "assistant", content: "Готово — 6 секунд, 720p.", model: "aistudio/gemini-omni-1.2-flash",
-                        arts: [FeedArt(id: "pv2", width: 1280, height: 720, isVideo: true)]),
-            ChatMessage(id: "o3", role: "user", content: "Продли ещё на пару секунд — пусть пролетит чайка."),
-            ChatMessage(id: "o4", role: "assistant", content: "", model: "aistudio/gemini-omni-1.2-flash",
-                        arts: [FeedArt(id: "pv3", status: "generating", width: 1280, height: 720, ready: false, isVideo: true)]),
-        ])
-    }
-
-    /// Описание модели картинок, как его отдаёт `/api/providers/aistudio`.
-    static let nanoCatalog: [String: Any] = [
-        "id": "aistudio/gemini-nano-banana-3",
-        "aspect_ratios": ["auto", "1:1", "3:2", "2:3", "16:9", "9:16"],
-        "image_sizes": ["1K", "2K", "4K", "8K"],
-        "features": ["thinking_level": true, "google_search": true, "image_search": true],
-    ]
 
     /// Нарисованная заглушка вместо настоящей картинки.
     private static func sample(_ top: UIColor, _ bottom: UIColor, size: CGSize) -> UIImage {
@@ -227,8 +202,8 @@ enum PreviewScene: String, CaseIterable {
                         attachments: [FeedAttachment(id: "att:m1:0", name: "референс.jpg", kind: .image),
                                       FeedAttachment(id: "att:m1:1", name: "бриф.md", kind: .markdown)]),
             ChatMessage(id: "m2", role: "assistant", content: "Готово: тёплый закат, солнце справа, спокойная вода.",
-                        model: "Nano Banana 3", arts: [FeedArt(id: "pv1", width: 1536, height: 1024)]),
-            ChatMessage(id: "m3", role: "user", content: "А теперь то же самое ночью, через ComfyUI."),
+                        model: "qwen4-35b-a3b", arts: [FeedArt(id: "pv1", width: 1536, height: 1024)]),
+            ChatMessage(id: "m3", role: "user", content: "А теперь то же самое ночью."),
             // Идущая генерация ComfyUI — плитка с процентом.
             ChatMessage(id: "m4", role: "assistant", content: "", model: "flux-dev",
                         arts: [FeedArt(id: "pv4", status: "generating", width: 1536, height: 1024, ready: false,
@@ -273,8 +248,8 @@ enum PreviewScene: String, CaseIterable {
 
     static let modelOptions: [ModelOption] = [
         ModelOption(id: "qwen4-35b-a3b", name: "Qwen4 35B-A3B", group: .local, loaded: true),
-        ModelOption(id: "aistudio/gemini-helium", name: "Gemini Helium", group: .studio, loaded: false),
-        ModelOption(id: "aistudio/gemini-4-carbon", name: "Gemini 4 Carbon", group: .studio, loaded: false),
+        ModelOption(id: "gemini/gemini-helium", name: HostedService.name("gemini/gemini-helium"), group: .hosted, loaded: false),
+        ModelOption(id: "gemini/gemini-4-carbon", name: HostedService.name("gemini/gemini-4-carbon"), group: .hosted, loaded: false),
         // Облачные сервисы — во «Других моделях», по разделу на сервис.
         ModelOption(id: "nvidia/qwen/qwen3.5-122b-a10b", name: HostedService.name("nvidia/qwen/qwen3.5-122b-a10b"),
                     group: .hosted, loaded: false),
@@ -297,7 +272,7 @@ enum PreviewScene: String, CaseIterable {
         FeedMessage.build(from: [
             ChatMessage(json: ["id": "su1", "role": "user", "content": "Что нового в SQLite 3.50?"]),
             ChatMessage(json: [
-                "id": "sa1", "role": "assistant", "model": "aistudio/gemini-helium",
+                "id": "sa1", "role": "assistant", "model": "gemini/gemini-helium",
                 "content": "Главное в **SQLite 3.50**:\n\n- функции `json_pretty` и `jsonb_*` работают быстрее;\n- `VACUUM INTO` сжимает базу без блокировки читателей;\n- исправлены редкие ошибки планировщика запросов.\n\nДля режима WAL обновление не требует миграции.",
                 "sources": [
                     ["title": "SQLite Release 3.50.0", "url": "https://www.sqlite.org/releaselog/3_50_0.html"],
@@ -414,6 +389,34 @@ enum PreviewScene: String, CaseIterable {
         }
         return FeedMessage.build(from: raw)
     }
+
+    /// Сцены `diagrams…`: схема с подписью в скобках без кавычек и рисунок без xmlns — как их пишут модели.
+    static let diagramFeed: [FeedMessage] = FeedMessage.build(from: [
+        ChatMessage(id: "m1", role: "user", content: "Покажи схемой, как сайт отвечает на вопрос"),
+        ChatMessage(id: "m2", role: "assistant", content: """
+        Сначала запрос ищется в кеше:
+
+        ```mermaid
+        flowchart TD
+          A[Запрос с телефона] --> B{Есть в кеше?}
+          B -->|да| C[Ответ сразу (без базы)]
+          B -->|нет| D[(База данных)]
+          D --> C
+        ```
+
+        Радиус со временем:
+
+        ```chart
+        {"type":"line","title":"Радиус Вселенной","unit":"млрд св. лет","x":{"label":"Возраст, млрд лет","values":[0,4,8,12,14]},"series":[{"name":"Наблюдаемая","data":[0,11.2,24.8,39.6,47.3]},{"name":"Достижимая","data":[0,8.1,12.3,15.6,17.1]}]}
+        ```
+
+        Достижимая часть Вселенной:
+
+        ```svg
+        <svg viewBox="0 0 400 240"><circle cx="200" cy="120" r="105" fill="none" stroke="currentColor" stroke-dasharray="6 5"/><circle cx="200" cy="120" r="42" fill="#4cb592" fill-opacity=".35" stroke="#4cb592"/><circle cx="200" cy="120" r="6" fill="#d9a441"/><text x="200" y="45" text-anchor="middle" fill="currentColor" font-size="15">Видим & не достигнем</text></svg>
+        ```
+        """, model: "chatgpt/gpt-6.3-astra"),
+    ])
 
     /// Сцена `math`: формулы модели (LaTeX) в тексте, отдельной строкой, в списке и таблице; цена — не формула.
     static let mathFeed: [FeedMessage] = FeedMessage.build(from: [

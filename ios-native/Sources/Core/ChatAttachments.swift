@@ -67,7 +67,7 @@ struct AttachmentError: LocalizedError {
 }
 
 /// Подготовка вложений так же, как на сайте (`frontend/src/chatAttachments.ts`):
-/// кроме оригиналов Nano Banana 3, картинки ужимаются до 1600 px и JPEG, PDF и Markdown уходят как есть.
+/// картинки ужимаются до 1600 px и JPEG, PDF и Markdown уходят как есть.
 enum AttachmentPrep {
     private static let textExtensions: Set<String> = [
         "txt", "csv", "tsv", "json", "jsonl", "yaml", "yml", "xml", "html", "htm", "css", "scss", "less",
@@ -92,10 +92,7 @@ enum AttachmentPrep {
     static let images: Set<String> = ["png", "jpg", "jpeg", "webp", "heic", "heif", "gif", "bmp"]
     private static let markdown: Set<String> = ["md", "markdown"]
 
-    private static func google(_ model: String) -> Bool {
-        model.hasPrefix("gemini/") || (model.hasPrefix("aistudio/") && !ChatParameters.isNano(model)
-            && ChatConfig.selectable(model))
-    }
+    private static func google(_ model: String) -> Bool { model.hasPrefix("gemini/") }
 
     /// Системный выбор файлов и проверка перед отправкой используют один список.
     static func extensions(for model: String) -> Set<String> {
@@ -103,7 +100,7 @@ enum AttachmentPrep {
         if google(model) {
             result.formUnion(audioMimes.keys)
             result.formUnion(videoMimes.keys)
-        } else if ChatParameters.isOmni(model) { result.insert("mp4") }
+        }
         return result
     }
 
@@ -120,16 +117,7 @@ enum AttachmentPrep {
                 return "Для модели на телефоне прикрепите файл «\(item.name)» заново как текст или выберите модель на сервере."
             }
             if item.kind == .video || item.kind == .audio {
-                let kind = fileKind(item.name)
-                if let reason = mediaProblem(kind, model: model) { return reason }
-                // Сравниваем длину base64 без раскодирования и обхода символов строки на каждую перерисовку.
-                if item.kind == .video, ChatParameters.isOmni(model) {
-                    let prefix = "data:video/mp4;base64,"
-                    if !item.dataURL.hasPrefix(prefix) { return "Omni принимает только видео MP4." }
-                    if item.dataURL.utf8.count - prefix.utf8.count > (32 << 20) {
-                        return "Omni принимает видео MP4 размером до 24 МБ."
-                    }
-                }
+                if let reason = mediaProblem(fileKind(item.name), model: model) { return reason }
             }
         }
         return nil
@@ -137,10 +125,8 @@ enum AttachmentPrep {
 
     private static func mediaProblem(_ kind: String, model: String) -> String? {
         if google(model) { return nil }
-        if audioMimes[kind] != nil { return "Аудио поддерживают модели Google (AI Studio и Gemini API)." }
-        guard videoMimes[kind] != nil else { return nil }
-        if ChatParameters.isOmni(model) { return kind == "mp4" ? nil : "Omni принимает только видео MP4." }
-        return "Видео поддерживают модели Google (AI Studio, Gemini API и Omni)."
+        if audioMimes[kind] != nil { return "Аудио поддерживают модели Gemini API." }
+        return videoMimes[kind] != nil ? "Видео поддерживают модели Gemini API." : nil
     }
 
     /// Проверяем размер до чтения из iCloud и ещё раз перед кодированием.
@@ -148,7 +134,7 @@ enum AttachmentPrep {
         if let reason = mediaProblem(kind, model: model) { throw AttachmentError(message: reason) }
         let limit: Int, label: String
         if audioMimes[kind] != nil { limit = 24; label = "аудио" }
-        else if videoMimes[kind] != nil { limit = ChatParameters.isOmni(model) ? 24 : 32; label = "видео" }
+        else if videoMimes[kind] != nil { limit = 32; label = "видео" }
         else if officeMimes[kind] != nil { limit = 15; label = "документ Office" }
         else if kind == "pdf" { limit = 64; label = "PDF" }
         else if textExtensions.contains(kind) || markdown.contains(kind) { limit = 5; label = "текстовый файл" }
@@ -165,7 +151,7 @@ enum AttachmentPrep {
         } else if let video = videoMimes[kind] {
             let box = String(decoding: data.dropFirst(4).prefix(4), as: UTF8.self)
             let valid = kind == "webm" ? data.starts(with: [0x1A, 0x45, 0xDF, 0xA3])
-                : data.count >= 12 && (ChatParameters.isOmni(model) ? box == "ftyp" : ["ftyp", "moov", "mdat", "wide"].contains(box))
+                : data.count >= 12 && ["ftyp", "moov", "mdat", "wide"].contains(box)
             guard valid else { throw AttachmentError(message: "Не удалось прочитать видео. Выберите другой файл.") }
             mime = video; type = .video
         } else if let office = officeMimes[kind] {

@@ -27,8 +27,8 @@ final class LiveStatusTests: XCTestCase {
 
     func testImagesAndErrors() {
         XCTAssertEqual(LiveStatus.label("Освобождение памяти LLM…"), "Рисую")
-        XCTAssertEqual(LiveStatus.label("Nano Banana создаёт изображение…"), "Рисую")
-        XCTAssertEqual(LiveStatus.label("Nano Banana продумывает изображение…"), "Думаю")
+        XCTAssertEqual(LiveStatus.label("Создаю изображение…"), "Рисую")
+        XCTAssertEqual(LiveStatus.label("Модель продумывает изображение…"), "Думаю")
         XCTAssertEqual(LiveStatus.label("Генерация видео…"), "Создаю видео")
         XCTAssertEqual(LiveStatus.label("Сохранение изображения…"), "Сохраняю")
         XCTAssertEqual(LiveStatus.label("Ошибка инструмента: Traceback (most recent call last)"), "Не вышло, пробую иначе")

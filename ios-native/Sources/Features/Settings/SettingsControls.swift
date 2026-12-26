@@ -361,7 +361,7 @@ struct ParameterRow: View {
     @State private var text = ""
     @FocusState private var typing: Bool
 
-    private var isLength: Bool { spec.key == "max_tokens" || spec.key == "nano_max_output_tokens" }
+    private var isLength: Bool { spec.key == "max_tokens" }
     private var unlimited: Bool { isLength && value == -1 }
     private var upper: Double { Swift.max(spec.max, value) }
     /// У длинных шкал (Top-K) «−»/«+» шагают крупнее.

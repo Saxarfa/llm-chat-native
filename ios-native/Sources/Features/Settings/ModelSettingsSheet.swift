@@ -56,27 +56,12 @@ private struct SettingsNoticeAlert: ViewModifier {
     }
 }
 
-/// Все параметры ответа модели: у моделей картинок — свои (Nano Banana, Omni), у остальных —
-/// рассуждения, контекст (у моделей телефона), числа и инструкция. Встраивается и в окно
-/// «Настройки модели», и прямо в страницу модели в настройках.
+/// Все параметры ответа модели: рассуждения, контекст (у моделей телефона), числа и инструкция.
+/// Встраивается и в окно «Настройки модели», и прямо в страницу модели в настройках.
 struct ModelParameters: View {
-    let modelID: String
-    /// Страница модели показывает инструкцию отдельным разделом выше — здесь её тогда нет.
-    var showsInstruction = true
-
-    var body: some View {
-        if ChatParameters.isNano(modelID) {
-            NanoParameters(modelID: modelID)
-        } else {
-            TextParameters(modelID: modelID, showsInstruction: showsInstruction)
-        }
-    }
-}
-
-/// Текстовые модели: рассуждения, контекст (у моделей телефона), числовые параметры, инструкция.
-private struct TextParameters: View {
     @Environment(AppModel.self) private var model
     let modelID: String
+    /// Страница модели показывает инструкцию отдельным разделом выше — здесь её тогда нет.
     var showsInstruction = true
     @State private var advanced = false
     @State private var instruction = false
@@ -90,7 +75,6 @@ private struct TextParameters: View {
         let onPhone = PhoneModelID.isPhone(modelID)
         // У моделей телефона показываются все параметры выборки llama.cpp, включая Presence и Frequency penalty.
         let specs = ChatParameters.allSpecs(for: modelID, onPhone: onPhone)
-            .map { ChatParameters.spec($0, for: modelID) }
         let main = specs.filter { ChatParameters.mainKeys.contains($0.key) }
         let rest = specs.filter { !ChatParameters.mainKeys.contains($0.key) }
         // У моделей телефона рассуждения по умолчанию выключены: они заметно замедляют ответ.
@@ -340,168 +324,6 @@ private struct PhoneAbilitiesSection: View {
             .padding(.horizontal, RowMetrics.plainLeading)
             .frame(minHeight: 58)
         }
-    }
-}
-
-/// Модели картинок AI Studio (Nano Banana, Omni): как `NanoChatParameters.tsx`.
-private struct NanoParameters: View {
-    @Environment(AppModel.self) private var model
-    let modelID: String
-
-    private struct Sample {
-        let spec: ParameterSpec
-        /// Значение модели, пока параметр не меняли (−1 у длины — «максимум»).
-        let fallback: Double
-    }
-
-    private static func samples(for model: String) -> [Sample] {
-        let sampling = ChatParameters.nanoSampling(model)
-        var result: [Sample] = []
-        if sampling.temperature, let spec = ChatParameters.nanoSpecs["nano_temperature"] {
-            result.append(Sample(spec: spec, fallback: 1))
-        }
-        if sampling.topP, let spec = ChatParameters.nanoSpecs["nano_top_p"] {
-            result.append(Sample(spec: spec, fallback: 0.95))
-        }
-        if sampling.textLimits, let spec = ChatParameters.nanoSpecs["nano_max_output_tokens"] {
-            result.append(Sample(spec: spec, fallback: -1))
-        }
-        return result
-    }
-
-    private static func list(_ value: Any?) -> [String]? {
-        let items = (value as? [Any])?.compactMap { $0 as? String } ?? []
-        return items.isEmpty ? nil : items
-    }
-
-    var body: some View {
-        let config = model.modelConfig(modelID)
-        let entry = model.imageCatalog[modelID] ?? [:]
-        let features = ChatConfig.dict(entry["features"])
-        let ratios = Self.list(entry["aspect_ratios"]) ?? ["auto"]
-        let imageTask = ChatParameters.isOmni(modelID) ? "auto" : (config["nano_image_task"] as? String ?? "auto")
-        let upscale = imageTask == "upscale"
-        let available = Self.list(entry["image_sizes"]) ?? ["1K"]
-        let sizes = upscale ? available.filter { ["2K", "4K", "8K"].contains($0) } : available
-        let savedRatio = (config["nano_aspect_ratio"] as? String) ?? ""
-        let ratio = ratios.contains(savedRatio) ? savedRatio : "auto"
-        let savedSize = (config["nano_image_size"] as? String) ?? ""
-        let size = sizes.contains(savedSize) ? savedSize : (sizes.contains("1K") ? "1K" : (sizes.first ?? "2K"))
-        let levels = (features["thinking_level"] as? Bool) == true ? ChatParameters.nanoThinkingLevels(modelID) : nil
-        let savedThinking = (config["nano_thinking"] as? String) ?? ""
-        let thinking = levels?.contains { $0.value == savedThinking } == true
-            ? savedThinking : ChatParameters.nanoDefaultThinking(modelID)
-        let samplingSpecs = Self.samples(for: modelID)
-        let googleSearch = (features["google_search"] as? Bool) == true
-        let imageSearch = (features["image_search"] as? Bool) == true
-        let video = ChatParameters.isOmni(modelID)
-        let tasks = video && (features["video_tasks"] as? Bool) == true
-        let savedTask = (config["nano_video_task"] as? String) ?? ""
-        let task = tasks && ChatParameters.omniTasks.contains { $0.value == savedTask } ? savedTask : "auto"
-        let durations = ChatParameters.omniDurations(modelID, task: task)
-        let savedDuration = ChatParameters.number(config["nano_video_duration"]).map { Int($0) } ?? 0
-        let duration = durations.contains(savedDuration) ? savedDuration : 5
-        let savedResolution = (config["nano_video_resolution"] as? String) ?? ""
-        let resolution = ChatParameters.omniResolutions.contains { $0.value == savedResolution } ? savedResolution : "720p"
-
-        if (entry["available"] as? Bool) == false {
-            SettingsNote(text: ChatConfig.text(entry["reason"]) ?? "Модель недоступна в текущем подключении AI Studio.",
-                         symbol: "exclamationmark.circle")
-        }
-
-        SettingsCard {
-            if ChatParameters.nanoOutputFormat(modelID) {
-                ChoiceRow(title: "Задача", choices: ChatParameters.imageTasks, selected: imageTask) { set("nano_image_task", $0) }
-                CardDivider()
-                ChoiceRow(title: "Фон", choices: ChatParameters.backgrounds,
-                          selected: config["nano_background"] as? String ?? "auto") { set("nano_background", $0) }
-                CardDivider()
-                ChoiceRow(title: "Формат ответа",
-                          choices: [Choice("text_image", "С текстом"), Choice("image", "Без текста")],
-                          selected: (config["nano_response_mode"] as? String) == "image" ? "image" : "text_image") { value in
-                    set("nano_response_mode", value)
-                }
-                CardDivider()
-            }
-            if tasks {
-                ChoiceRow(title: "Задача видео", choices: ChatParameters.omniTasks, selected: task) { value in
-                    set("nano_video_task", value)
-                }
-                CardDivider()
-            }
-            if !upscale && (!video || (task != "edit" && task != "extend")) {
-                ChoiceRow(title: "Соотношение сторон",
-                          choices: ratios.map { Choice($0, $0 == "auto" ? "Авто" : $0) }, selected: ratio) { value in
-                    set("nano_aspect_ratio", value)
-                }
-            }
-            if !video && sizes.count > 1 {
-                CardDivider()
-                ChoiceRow(title: "Размер", choices: sizes.map { Choice($0, $0 == "auto" ? "Авто" : $0) }, selected: size) { value in
-                    set("nano_image_size", value)
-                }
-            }
-            if video && task != "edit" {
-                if task != "extend" { CardDivider() }
-                ChoiceRow(title: "Длительность", choices: durations.map { Choice(String($0), "\($0) с") },
-                          selected: String(duration)) { value in
-                    set("nano_video_duration", Int(value) ?? 5)
-                }
-                CardDivider()
-                ChoiceRow(title: "Разрешение", choices: ChatParameters.omniResolutions, selected: resolution) { value in
-                    set("nano_video_resolution", value)
-                }
-            }
-            if let levels {
-                CardDivider()
-                ChoiceRow(title: "Рассуждения", choices: levels, selected: thinking) { value in
-                    set("nano_thinking", value)
-                }
-            }
-        }
-
-        if googleSearch || imageSearch {
-            SettingsCard {
-                if googleSearch {
-                    ToggleRow(title: "Google Search",
-                              isOn: (config["nano_google_search"] as? Bool) != false) { value in
-                        set("nano_google_search", value)
-                    }
-                }
-                if googleSearch && imageSearch { CardDivider() }
-                if imageSearch {
-                    ToggleRow(title: "Поиск по картинкам",
-                              isOn: (config["nano_image_search"] as? Bool) == true) { value in
-                        set("nano_image_search", value)
-                    }
-                }
-            }
-        }
-
-        if !samplingSpecs.isEmpty {
-            SettingsCard {
-                ForEach(Array(samplingSpecs.enumerated()), id: \.element.spec.id) { index, item in
-                    if index > 0 { CardDivider() }
-                    ParameterRow(spec: item.spec, value: ChatParameters.number(config[item.spec.key]) ?? item.fallback,
-                                 onCommit: { value in set(item.spec.key, ChatParameters.stored(value, spec: item.spec)) })
-                }
-            }
-        }
-
-        if !upscale && (features["system_instruction"] as? Bool) != false {
-            SectionCaption(text: "Инструкции для модели")
-            SettingsCard {
-                InstructionEditor(placeholder: "Системная инструкция",
-                                  saved: (config["nano_system_instruction"] as? String) ?? "") { text in
-                    await model.setModelValue("nano_system_instruction", text, model: modelID)
-                    return model.settingsNotice == nil
-                }
-            }
-        }
-    }
-
-    private func set(_ key: String, _ value: Any) {
-        Task { await model.setModelValue(key, value, model: modelID) }
     }
 }
 

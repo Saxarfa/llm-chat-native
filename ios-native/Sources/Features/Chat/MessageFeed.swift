@@ -889,6 +889,7 @@ private struct LiveAnswerView: View {
             }
             if !live.content.sources.isEmpty || !live.content.webSteps.isEmpty {
                 SourcesButton(sources: live.content.sources, steps: live.content.webSteps)
+                GoogleSuggestions(steps: live.content.webSteps)
             }
             ForEach(live.arts) { art in
                 ArtView(art: art)
@@ -1258,6 +1259,7 @@ private struct AssistantMessageView: View {
             }
             if !message.sources.isEmpty || !message.webSteps.isEmpty {
                 SourcesButton(sources: message.sources, steps: message.webSteps)
+                GoogleSuggestions(steps: message.webSteps)
             }
             if !message.error.isEmpty {
                 // Ошибка генерации — только здесь (в тексте ответа её больше нет), как `inline-error` на сайте.

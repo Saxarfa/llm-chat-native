@@ -5,35 +5,34 @@ import XCTest
 final class ModelPanelTests: XCTestCase {
     private let qwen = "qwen4-35b-a3b"
     private let claude = "claude/opus"
-    private let nano = "aistudio/gemini-nano-banana-3"
+    private let gemini = "gemini/gemini-helium"
     private let phone = PhoneModelID.make(file: "sample.gguf")
 
     private func catalog(_ prefs: [String: Any] = [:], query: String = "") -> PanelCatalog {
-        PanelCatalog([qwen, claude, nano, "groq/demo", phone].map {
+        PanelCatalog([qwen, claude, gemini, "groq/demo", phone].map {
             ModelOption(id: $0, name: $0, group: ChatConfig.group(of: $0), loaded: false)
         }, preferences: ModelPickerPreferences(prefs), query: query)
     }
 
     func testStandardListKeepsSiteModeAndSearch() {
         let blocks = ModelPanel().blocks
-        let main = catalog(["favorites": [nano]]).sections(blocks, current: qwen, recent: [])
-        XCTAssertEqual(main["main"]?.map(\.modelID), [nano, claude, qwen])
+        let main = catalog(["favorites": [gemini]]).sections(blocks, current: qwen, recent: [])
+        XCTAssertEqual(main["main"]?.map(\.modelID), [gemini, claude, qwen])
         let unified = catalog(["mode": "unified", "hiddenSources": ["groq"]])
-        XCTAssertEqual(unified.sections(blocks, current: qwen, recent: [])["main"]?.map(\.modelID), [claude, nano, qwen, phone])
+        XCTAssertEqual(unified.sections(blocks, current: qwen, recent: [])["main"]?.map(\.modelID), [claude, qwen, gemini, phone])
         XCTAssertEqual(catalog(query: "GROQ").items.map(\.id), ["groq/demo"])
         XCTAssertTrue(catalog(["hidden": [claude]], query: "opus").items.isEmpty)
     }
 
     func testAutomaticBlocksRespectOrderAndDoNotRepeat() {
-        let blocks: [PanelBlock] = [.init(.current), .init(.favorites), .init(.recent), .init(.images), .init(.cloud), .init(.phone), .init(.all)]
+        let blocks: [PanelBlock] = [.init(.current), .init(.favorites), .init(.recent), .init(.cloud), .init(.phone), .init(.all)]
         let prefs = catalog(["favorites": [qwen, claude]])
         let sections = prefs.sections(blocks, current: qwen, recent: ["missing", claude, qwen, "groq/demo"])
         XCTAssertEqual(sections["current"]?.map(\.modelID), [qwen])
         XCTAssertEqual(sections["favorites"]?.map(\.modelID), [claude])
         XCTAssertEqual(sections["recent"]?.map(\.modelID), ["groq/demo"])
-        XCTAssertEqual(sections["images"]?.map(\.modelID), [nano])
         XCTAssertEqual(sections["phone"]?.map(\.modelID), [phone])
-        XCTAssertEqual(sections["cloud"], [])
+        XCTAssertEqual(sections["cloud"]?.map(\.modelID), [gemini])
         XCTAssertEqual(sections["all"], [])
         XCTAssertEqual(prefs.sections(blocks.reversed(), current: qwen, recent: [claude, qwen, "groq/demo"]), sections)
     }
@@ -99,6 +98,22 @@ final class ModelPanelTests: XCTestCase {
         XCTAssertTrue(layout.needsCatalog)
     }
 
+    func testSavedLayoutForgetsRemovedModels() throws {
+        var panel = PanelPreferences()
+        var group = PanelBlock(.custom)
+        group.name = "Моя"
+        group.entries = [PanelEntry(modelID: qwen), PanelEntry(modelID: "aistudio/gemini-helium")]
+        panel.layout.blocks = [.init(.search), .init(.phone), group]
+        let saved = String(decoding: try JSONEncoder().encode(panel), as: UTF8.self)
+        // Так хранилась группа «Картинки».
+        let old = saved.replacingOccurrences(of: "\"kind\":\"phone\"", with: "\"kind\":\"images\"")
+        XCTAssertNotEqual(old, saved)
+        let restored = PanelPreferences.load(Data(old.utf8))
+        XCTAssertEqual(restored.template, .custom)
+        XCTAssertEqual(restored.custom.blocks.map(\.kind), [.search, .custom])
+        XCTAssertEqual(restored.custom.blocks.last?.entries, [PanelEntry(modelID: qwen)])
+    }
+
     func testPresetOnlyChangesGeneratedSettings() {
         var settings = ServerSettings()
         settings.modelConfigs[qwen] = ["thinking": true, "reasoning_effort": "xhigh", "temperature": 0.37]
@@ -121,7 +136,7 @@ final class ModelPanelTests: XCTestCase {
         }
         XCTAssertEqual(config(claude, "max")["reasoning_strength"] as? String, "max")
         XCTAssertEqual(config(phone, "off")["thinking"] as? Bool, false)
-        XCTAssertEqual(config(nano, "medium")["nano_thinking"] as? String, "medium")
+        XCTAssertEqual(config(gemini, "medium")["reasoning_strength"] as? String, "medium")
         XCTAssertEqual(config("groq/demo", "on")["thinking"] as? Bool, true)
         XCTAssertTrue(config(phone, "high").isEmpty)
         XCTAssertTrue(config(claude, "unknown").isEmpty)

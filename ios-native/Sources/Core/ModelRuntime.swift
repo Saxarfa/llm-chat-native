@@ -86,16 +86,11 @@ struct ModelRuntime: Equatable {
 enum ModelTools {
     static let all: [Choice] = [
         Choice("generate_image", "Создание изображений"), Choice("web_search", "Поиск в интернете"),
-        Choice("show_web_image", "Иллюстрации из интернета"), Choice("fetch_url", "Чтение веб-страниц"),
+        Choice("fetch_url", "Чтение веб-страниц"),
         Choice("search_knowledge", "Поиск в базе знаний"), Choice("read_knowledge", "Чтение документов"),
         Choice("read_chat_history", "Чтение истории чата"), Choice("remember_chat_note", "Заметки чата"),
         Choice("remember_memory", "Сохранение в память"), Choice("forget_memory", "Удаление из памяти"),
     ]
-
-    /// Иллюстрации из поиска умеет только AI Studio.
-    static func list(for model: String) -> [Choice] {
-        all.filter { $0.value != "show_web_image" || model.hasPrefix("aistudio/") }
-    }
 
     static func enabled(_ config: [String: Any]) -> Bool { config["toolCallingEnabled"] as? Bool != false }
 
@@ -111,28 +106,19 @@ enum ModelTools {
 /// Чем модель рисует в чате (`imageGenerationPreference`).
 struct ImageGenerator: Equatable {
     static let key = "imageGeneration"
-    static let sources = [Choice("default", "Общие настройки"), Choice("local", "Локальные"), Choice("aistudio", "Nano Banana")]
-    static let ratios = ["auto", "1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"]
-    static let sizes = ["auto", "1K", "2K", "4K", "8K"]
+    static let sources = [Choice("default", "Общие настройки"), Choice("local", "Локальные")]
 
     var source = "default"
     var checkpoint = ""
-    var ratio = "auto"
-    var size = "1K"
-    var auto4k = false
 
     init(_ raw: Any? = nil) {
         let json = ChatConfig.dict(raw)
-        source = ChatConfig.text(json["source"]) ?? "default"
+        // Прочее сохранённое — удалённые облачные картинки: действуют общие настройки.
+        source = json["source"] as? String == "local" ? "local" : "default"
         checkpoint = json["local_model"] as? String ?? ""
-        ratio = ChatConfig.text(json["aspect_ratio"]) ?? "auto"
-        size = ChatConfig.text(json["image_size"]) ?? "1K"
-        auto4k = json["allow_auto_4k"] as? Bool == true
     }
 
-    var json: [String: Any] {
-        ["source": source, "local_model": checkpoint, "aspect_ratio": ratio, "image_size": size, "allow_auto_4k": auto4k]
-    }
+    var json: [String: Any] { ["source": source, "local_model": checkpoint] }
 }
 
 /// Резервная копия аккаунта — тот же JSON, что скачивает и принимает сайт (`readChatArchive`).

@@ -27,9 +27,9 @@ final class AgentUITests: XCTestCase {
         try? screen.pngRepresentation.write(to: url.appendingPathComponent(name + ".png"))
     }
 
-    func testOpenAgentFromSidebar() {
-        let app = launch("sidebar")
-        let row = element(app, "sidebar.agent")
+    func testOpenAgentFromTabs() {
+        let app = launch("chat")
+        let row = element(app, "tab.agent")
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         sleep(1)
         row.tap()

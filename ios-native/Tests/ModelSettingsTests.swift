@@ -23,8 +23,7 @@ final class ModelSettingsTests: XCTestCase {
     }
 
     func testTools() {
-        XCTAssertFalse(ModelTools.list(for: "claude/x").contains { $0.value == "show_web_image" })
-        XCTAssertTrue(ModelTools.list(for: "aistudio/gemini-helium").contains { $0.value == "show_web_image" })
+        XCTAssertFalse(ModelTools.all.contains { $0.value == "show_web_image" })
         let config: [String: Any] = ["toolPermissions": ["web_search": false]]
         XCTAssertTrue(ModelTools.enabled(config))
         XCTAssertFalse(ModelTools.allowed(config, "web_search"))
@@ -36,8 +35,9 @@ final class ModelSettingsTests: XCTestCase {
 
     func testImageGenerator() {
         XCTAssertEqual(ImageGenerator(nil).source, "default")
-        let raw: [String: Any] = ["source": "aistudio", "local_model": "a", "aspect_ratio": "16:9", "image_size": "auto", "allow_auto_4k": true]
+        let raw: [String: Any] = ["source": "local", "local_model": "a"]
         XCTAssertTrue(NSDictionary(dictionary: ImageGenerator(raw).json).isEqual(to: raw))
+        XCTAssertEqual(ImageGenerator(["source": "aistudio", "aspect_ratio": "16:9"]).source, "default", "сохранено до удаления AI Studio")
     }
 
     private let models = [ModelOption(id: "claude/a", name: "A", group: .claude, loaded: false),
@@ -92,13 +92,12 @@ final class ModelSettingsTests: XCTestCase {
         }
     }
 
-    /// Один и тот же уровень называется одинаково у всех моделей чата, у Nano и у «Агента».
+    /// Один и тот же уровень называется одинаково у всех моделей чата и у «Агента».
     func testLevelNamesMatchEverywhere() {
-        for id in ["qwen4-35b-a3b", "claude/claude-opus-5-5", "aistudio/gemini-helium", "gemini/gemini-helium"] {
+        for id in ["qwen4-35b-a3b", "claude/claude-opus-5-5", "gemini/gemini-helium"] {
             guard case .levels(let levels)? = ChatParameters.reasoning(id) else { XCTFail(id); continue }
             checkLevelNames(levels, id)
         }
-        checkLevelNames(ChatParameters.nanoThinkingLevels("aistudio/gemini-nano-banana-3") ?? [], "nano")
     }
 
     private func checkLevelNames(_ levels: [Choice], _ id: String) {

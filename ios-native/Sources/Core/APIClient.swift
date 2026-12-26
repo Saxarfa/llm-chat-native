@@ -201,7 +201,7 @@ final class APIClient: @unchecked Sendable {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    /// Видео с сервера — во временный файл (ролики Omni крупные, в память их не кладём).
+    /// Видео с сервера — во временный файл (ролики крупные, в память их не кладём).
     func download(_ path: String, to destination: URL, timeout: TimeInterval = 300) async throws {
         var request = try makeRequest(path, method: "GET", json: nil)
         request.setValue("*/*", forHTTPHeaderField: "Accept")

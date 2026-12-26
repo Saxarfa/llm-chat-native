@@ -36,6 +36,7 @@ struct ActorPreset: Identifiable, Equatable {
         modelID = json["model_id"] as? String ?? ""
         config = Self.supported(ChatConfig.dict(json["config"]))
         imageSettings = ChatConfig.dict(json["image_settings"])
+        if imageSettings["source"] as? String == "aistudio" { imageSettings["source"] = "local" }
         knowledge = KnowledgeSelection(json["knowledge"])
     }
 

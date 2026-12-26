@@ -132,7 +132,7 @@ final class PhoneModelDataTests: XCTestCase {
         XCTAssertEqual(PhoneModels.visionKey(for: "m.gguf"), "Vision/m.gguf")
     }
 
-    /// Процент готовности арта — только у ComfyUI; у AI Studio его нет.
+    /// Процент готовности арта — только у ComfyUI; у прежних картинок AI Studio его нет.
     func testArtProgressOnlyForComfy() {
         let comfy = FeedArt(json: ["id": "a", "status": "generating", "progress": 42])
         XCTAssertEqual(comfy?.progress ?? -1, 0.42, accuracy: 0.0001)

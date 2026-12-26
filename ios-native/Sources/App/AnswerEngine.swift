@@ -26,7 +26,7 @@ extension AppModel {
         guard !offline, let api else { throw APIError.unreachable }
         let catalog = try await api.json("/api/translation/models")
         let known = ((catalog["models"] as? [[String: Any]]) ?? []).compactMap { ChatConfig.text($0["id"]) }
-        let usual = ChatConfig.text(settings.shared["model"]) ?? ChatConfig.fallbackModel
+        let usual = settings.usualModel
         let model = ChatConfig.text(catalog["default_model"]) ?? known.first
             ?? (PhoneModelID.isPhone(activeModelID) ? usual : activeModelID)
         guard !PhoneModelID.isPhone(model) else { throw APIError(status: 0, message: "Нет модели для перевода.") }

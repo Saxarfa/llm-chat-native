@@ -125,7 +125,7 @@ extension AppModel {
         let session = activeChatID ?? ""
         let previousChoice = panelChoice
         let changesLevel = model == activeModelID && !Set(patch.keys).isDisjoint(with: [
-            "thinking", "reasoning_strength", "reasoning_effort", "nano_thinking",
+            "thinking", "reasoning_strength", "reasoning_effort",
         ])
         if changesLevel { panelChoices[session] = nil }
         let previous = settings.modelConfigs[model]

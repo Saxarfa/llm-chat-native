@@ -56,7 +56,7 @@ final class AnswerPartsTests: XCTestCase {
         XCTAssertEqual(sources.first?.link?.scheme, FeedSource.chunkScheme)
         XCTAssertEqual(sources.first?.link?.host, id)
         XCTAssertNil(sources.last?.link)
-        XCTAssertEqual(Citations.links(in: "Срок — год [1], штраф [2].", sources: sources).count, 1)
+        XCTAssertEqual(Citations.find(in: "Срок — год [1], штраф [2].", sources: sources).count, 1)
     }
 
     func testSelectedText() {

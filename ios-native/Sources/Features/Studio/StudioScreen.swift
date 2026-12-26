@@ -25,7 +25,7 @@ private struct StudioWindowView: View {
 }
 
 /// Студия картинок — повторяет мобильную студию сайта (`MobileImageStudio.tsx`):
-/// сверху арт, под ним лента последних, внизу промпт, быстрые настройки и «Создать».
+/// сверху арт, под ним лента последних, внизу одна капсула: промпт, быстрые настройки и «Создать».
 struct StudioScreen: View {
     @Environment(AppModel.self) private var model
     let onMenu: DrawerAction
@@ -44,6 +44,14 @@ struct StudioScreen: View {
             // как на сайте (`data-prompt-focus` в `MobileImageStudio.css`). Иначе арт сжимался в полоску.
             if !typing {
                 VStack(spacing: 0) {
+                    Text("Студия")
+                        .font(.system(size: TextSize.screen, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 28)
+                        .padding(.top, 8)
+                        .padding(.bottom, 4)
+                        .accessibilityAddTraits(.isHeader)
                     StudioStage(onOpen: { openArt(from: $0) }, onDetails: { panel = .details })
                         .contentShape(Rectangle())
                         .onTapGesture { typing = false }
@@ -63,6 +71,7 @@ struct StudioScreen: View {
             }
             StudioComposer(typing: $typing, onPanel: { open($0) }, onWindow: { open($0) }, onOpenArt: { openArt() })
                 .frame(maxHeight: typing ? .infinity : nil, alignment: .top)
+            if !typing { SectionBar().transition(.opacity) }
         }
         .animation(.easeOut(duration: 0.2), value: typing)
         // Фокус в промпте — курсор в конец, кто бы ни поставил фокус: в этот момент поле прыгает вверх (сцена
@@ -111,28 +120,51 @@ struct StudioScreen: View {
         HStack(spacing: 8) {
             CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
             Spacer()
-            Text("Студия")
-                .font(.system(size: TextSize.body, weight: .semibold))
-                .foregroundStyle(Theme.ink)
-            Spacer()
-            ZStack(alignment: .topTrailing) {
-                CircleIconButton(symbol: "clock.arrow.circlepath", label: "История артов") { open(.history) }
-                    .accessibilityIdentifier("studio.history")
-                if !studio.completed.isEmpty {
-                    Circle().fill(Theme.ink).frame(width: 7, height: 7).offset(x: -4, y: 4)
-                        .allowsHitTesting(false)
+            HStack(spacing: 0) {
+                Button { open(.history) } label: {
+                    LineIcon("clock.arrow.circlepath", size: Theme.headerGlyph)
+                        .foregroundStyle(Theme.ink.opacity(0.92))
+                        .frame(width: 48, height: Theme.headerButton)
+                        .overlay(alignment: .topTrailing) {
+                            if !studio.completed.isEmpty {
+                                Circle().fill(Theme.ink).frame(width: 6, height: 6).offset(x: -10, y: 9)
+                            }
+                        }
+                        .contentShape(Rectangle())
                 }
+                .glassPressStyle()
+                .accessibilityLabel("История артов")
+                .accessibilityIdentifier("studio.history")
+                modeMenu
             }
-            CircleIconButton(symbol: "bubble.left", label: "Вернуться в сессию") {
-                Haptics.tap()
-                model.screen = .chat
-            }
+            .glassChrome(Capsule())
         }
         // Кнопки там же, где в чате (как у Claude): круги 44 pt, центр в 22 pt под безопасной зоной.
         .padding(.horizontal, Theme.headerInset)
         .frame(height: Theme.headerButton)
         .padding(.bottom, 4)
         .background(Theme.canvas)
+    }
+
+    /// Режимы запуска: цикл и закреплённый seed. Включённый — с галочкой.
+    private var modeMenu: some View {
+        Menu {
+            Toggle(isOn: Binding(get: { studio.loop }, set: { _ in Task { await studio.toggleLoop() } })) {
+                Label("Непрерывная генерация", icon: "repeat")
+            }
+            .disabled(studio.busy || (!studio.loop && (!studio.valid || !studio.available)))
+            Toggle(isOn: Binding(get: { studio.seedLocked }, set: { _ in studio.toggleSeedLock() })) {
+                Label("Закрепить seed", icon: "lock")
+            }
+        } label: {
+            LineIcon("ellipsis", size: Theme.headerGlyph)
+                .foregroundStyle(Theme.ink.opacity(0.92))
+                .frame(width: 48, height: Theme.headerButton)
+                .contentShape(Rectangle())
+        }
+        .disabled(!studio.ready)
+        .accessibilityLabel("Режимы генерации")
+        .accessibilityIdentifier("studio.modes")
     }
 
     private func open(_ kind: StudioPanel) {
@@ -621,7 +653,7 @@ struct SmallIconButton: View {
     }
 }
 
-/// Поле промпта, быстрые настройки и «Создать».
+/// Капсула студии: сверху промпт, снизу «+», быстрые настройки и «Создать». На время набора растёт до клавиатуры.
 private struct StudioComposer: View {
     @Environment(AppModel.self) private var model
     var typing: FocusState<Bool>.Binding
@@ -633,32 +665,61 @@ private struct StudioComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            chipRow
-            if studio.klein { kleinRow }
+            if studio.klein { kleinRow.padding(.horizontal, 8) }
             if typing.wrappedValue {
-                recentRow
+                recentRow.padding(.horizontal, 8)
             }
-            // Пока идёт набор, поле занимает всё место до «Создать» (а не висит над пустотой).
-            prompt
-                .frame(maxHeight: typing.wrappedValue ? .infinity : nil, alignment: .top)
-            HStack(spacing: 10) {
-                loopButton
-                seedButton
-                createButton
-            }
+            card
             if let text = message {
                 Text(text)
                     .font(.system(size: TextSize.caption))
                     .foregroundStyle(isError ? Theme.danger : Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
                     .accessibilityIdentifier("studio.message")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+        .padding(.bottom, typing.wrappedValue ? 8 : 0)
         .background(Theme.canvas)
         .disabled(!studio.ready)
+    }
+
+    private var card: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
+        return VStack(spacing: 4) {
+            // Пока идёт набор, поле занимает всё место до ряда кнопок (а не висит над пустотой).
+            prompt
+                .frame(maxHeight: typing.wrappedValue ? .infinity : nil, alignment: .top)
+            HStack(spacing: 4) {
+                addMenu
+                chips
+                createButton
+            }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 4)
+        }
+        .background(Theme.capsuleOpen, in: shape)
+        .overlay(shape.strokeBorder(Theme.capsuleLine).allowsHitTesting(false))
+    }
+
+    /// «+»: окна, которым не нужен свой чип.
+    private var addMenu: some View {
+        Menu {
+            Button("Настройки генерации", icon: "slider.horizontal.3") { onPanel(.settings) }
+                .accessibilityIdentifier("studio.settings")
+            Button("Перевести", icon: "character.bubble") { onPanel(.translation) }
+        } label: {
+            LineIcon("plus", size: IconSize.row)
+                .foregroundStyle(Theme.ink.opacity(0.9))
+                .frame(width: 36, height: 36)
+                .background(Theme.capsuleControl, in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Настройки и перевод")
+        .accessibilityIdentifier("studio.add")
     }
 
     private var chips: some View {
@@ -684,29 +745,12 @@ private struct StudioComposer: View {
                     .accessibilityIdentifier("studio.format")
                 Chip(title: studio.draft.loras.isEmpty ? "LoRA" : "LoRA · \(studio.draft.loras.count)", symbol: nil) { onPanel(.loras) }
                     .accessibilityIdentifier("studio.loras")
-                Button {
-                    onPanel(.settings)
-                } label: {
-                    LineIcon("slider.horizontal.3", size: IconSize.action)
-                        .foregroundStyle(Theme.ink)
-                        .frame(width: 40, height: 36)
-                        .background(Theme.fill, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PressScaleStyle())
-                .accessibilityLabel("Настройки генерации")
-                .accessibilityIdentifier("studio.settings")
                 StudioRecipeMenu(onPanel: onPanel)
-                Chip(title: "Перевести", symbol: "character.bubble") { onPanel(.translation) }
             }
         }
-        .modifier(EdgeToEdgeRow())
+        // Лента чипов — между «+» и «Создать», по этим краям и обрезается.
+        .clipShape(Capsule())
         .modifier(DrawerFreeZone())
-    }
-
-    private var chipRow: some View {
-        chips
     }
 
     /// FLUX 3 Klein: референсы (нажатие на миниатюру вставляет её тег), расширение промпта и рамки.
@@ -799,8 +843,7 @@ private struct StudioComposer: View {
     }
 
     private var prompt: some View {
-        let shape = RoundedRectangle(cornerRadius: Radius.large, style: .continuous)
-        return TextField("Опиши будущий арт…", text: Binding(
+        TextField("Опиши будущий арт…", text: Binding(
             get: { studio.draft.prompt },
             set: { value in
                 // Клавиша ввода подписана «Готово» и прячет клавиатуру: промпт — теги через запятую,
@@ -813,20 +856,19 @@ private struct StudioComposer: View {
                 studio.edit { $0.prompt = String(value.prefix(16000)) }
             }
         ), axis: .vertical)
-            .lineLimit(typing.wrappedValue ? 3...14 : 2...6)
+            .lineLimit(typing.wrappedValue ? 3...14 : 2...4)
             .submitLabel(.done)
-            .font(.system(size: TextSize.body))
+            .font(.system(size: TextSize.reading))
             .foregroundStyle(Theme.ink)
             .focused(typing)
             .padding(.leading, 16)
             .padding(.trailing, showsClear ? 44 : 16)
-            .padding(.vertical, 12)
+            .padding(.top, 14)
+            .padding(.bottom, 4)
             .frame(maxWidth: .infinity, maxHeight: typing.wrappedValue ? .infinity : nil, alignment: .topLeading)
-            .background(Theme.surface, in: shape)
-            .overlay(shape.strokeBorder(typing.wrappedValue ? Theme.capsuleLine : Theme.line))
-            // Касание в любом месте рамки (и под текстом) ставит курсор; в конец промпта его переносит
+            // Касание в любом месте поля (и под текстом) ставит курсор; в конец промпта его переносит
             // `StudioScreen` при получении фокуса.
-            .contentShape(shape)
+            .contentShape(Rectangle())
             .onTapGesture {
                 guard !typing.wrappedValue else { return }
                 typing.wrappedValue = true
@@ -855,41 +897,6 @@ private struct StudioComposer: View {
 
     private var showsClear: Bool { typing.wrappedValue && !studio.draft.prompt.isEmpty }
 
-    /// Замок seed: закреплённый seed повторяет композицию, пока меняется промпт.
-    private var seedButton: some View {
-        Button {
-            studio.toggleSeedLock()
-        } label: {
-            IconSwap(studio.seedLocked ? "lock.fill" : "lock.open", size: IconSize.row)
-                .foregroundStyle(studio.seedLocked ? Theme.buttonPrimaryText : Theme.ink)
-                .frame(width: 52, height: 52)
-                .background(studio.seedLocked ? Theme.buttonPrimary : Theme.fill,
-                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-        }
-        .buttonStyle(PressScaleStyle())
-        .disabled(!studio.ready)
-        .animation(.easeOut(duration: 0.2), value: studio.seedLocked)
-        .accessibilityLabel(studio.seedLocked ? "Открепить seed" : "Закрепить seed")
-        .accessibilityIdentifier("studio.seed")
-    }
-
-    private var loopButton: some View {
-        Button {
-            Task { await studio.toggleLoop() }
-        } label: {
-            LineIcon("repeat", size: IconSize.row)
-                .foregroundStyle(studio.loop ? Theme.buttonPrimaryText : Theme.ink)
-                .frame(width: 52, height: 52)
-                .background(studio.loop ? Theme.buttonPrimary : Theme.fill,
-                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-        }
-        .buttonStyle(PressScaleStyle())
-        .disabled(studio.busy || (!studio.loop && (!studio.valid || !studio.available)))
-        .opacity(studio.busy || (!studio.loop && (!studio.valid || !studio.available)) ? 0.4 : 1)
-        .accessibilityLabel(studio.loop ? "Выключить непрерывную генерацию" : "Включить непрерывную генерацию")
-        .accessibilityIdentifier("studio.loop")
-    }
-
     private var createButton: some View {
         Button {
             if studio.loop {
@@ -900,17 +907,23 @@ private struct StudioComposer: View {
                 Task { await studio.generate() }
             }
         } label: {
-            HStack(spacing: 8) {
+            Group {
                 if studio.busy {
-                    ProgressView().tint(Theme.buttonPrimaryText)
+                    ProgressView().tint(Theme.buttonPrimaryText).controlSize(.small)
                 } else {
-                    LineIcon(studio.loop ? "stop.fill" : "sparkles", size: IconSize.row)
+                    LineIcon(studio.loop ? "stop.fill" : "arrow.up", size: studio.loop ? IconSize.badge : IconSize.action)
                 }
-                Text(createTitle)
             }
+            .foregroundStyle(Theme.buttonPrimaryText)
+            .frame(width: 36, height: 36)
+            .background(Theme.buttonPrimary, in: Circle())
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PrimaryButtonStyle())
+        .buttonStyle(PressScaleStyle())
         .disabled(createDisabled)
+        .opacity(createDisabled && !studio.busy ? 0.45 : 1)
+        .accessibilityLabel(createTitle)
         .accessibilityIdentifier("studio.create")
     }
 
@@ -932,6 +945,7 @@ private struct StudioComposer: View {
         if let flash = studio.flash { return flash }
         if studio.loop, studio.loopPaused, !studio.settling { return "Следующий арт ждёт корректных настроек" }
         if let notice = studio.notice { return notice }
+        if studio.queueFull { return "Очередь полна" }
         if studio.seedLocked { return "Seed закреплён · \(studio.draft.seed)" }
         return nil
     }

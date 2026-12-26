@@ -15,6 +15,7 @@ struct ChatScreen: View {
     @State private var capsuleArrived = true
     @State private var showParameters = false
     @State private var showBranches = false
+    @State private var showContext = false
     /// Фрагмент базы знаний, открытый по номеру в тексте ответа.
     @State private var chunk: FeedSource?
     /// Сессия, стоимость которой открыта: id запоминается при открытии, и окно не пустеет, если сессию тем
@@ -72,13 +73,17 @@ struct ChatScreen: View {
         }
         .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: model.activeChatID != nil) {
             // Привязка замыканиями: набор текста перерисовывает только капсулу, а не весь экран.
-            ComposerBar(text: Binding(get: { model.composerText }, set: { model.composerText = $0 }),
-                        focused: $composerFocused, onCost: { costChat = CostChat(id: $0) })
-                // В новом чате капсула проявляется после логотипа; в открытом чате стоит всегда.
-                // (только при запуске: при переходе из открытого чата капсула уже на экране и не мигает).
-                .opacity(capsuleArrived ? 1 : 0)
-                .offset(y: capsuleArrived ? 0 : 12)
-                .animation(.spring(response: 0.5, dampingFraction: 0.86).delay(0.4), value: capsuleArrived)
+            VStack(spacing: 0) {
+                ComposerBar(text: Binding(get: { model.composerText }, set: { model.composerText = $0 }),
+                            focused: $composerFocused, onCost: { costChat = CostChat(id: $0) })
+                    // В новом чате капсула проявляется после логотипа; в открытом чате стоит всегда.
+                    // (только при запуске: при переходе из открытого чата капсула уже на экране и не мигает).
+                    .opacity(capsuleArrived ? 1 : 0)
+                    .offset(y: capsuleArrived ? 0 : 12)
+                    .animation(.spring(response: 0.5, dampingFraction: 0.86).delay(0.4), value: capsuleArrived)
+                if !composerFocused { SectionBar().transition(.opacity) }
+            }
+            .animation(Theme.keyboardMorph, value: composerFocused)
         }
         .onAppear {
             // Один раз за запуск: при возврате из студии или «Недавних» экран создаётся заново,
@@ -117,6 +122,7 @@ struct ChatScreen: View {
         .sheet(isPresented: $showBranches) {
             BranchesSheet()
         }
+        .sheet(isPresented: $showContext) { ContextSheet() }
         .sheet(item: $chunk) { KnowledgeSourceSheet(source: $0) }
         .sheet(item: $costChat) { chat in
             ChatCostSheet(chatID: chat.id)
@@ -135,16 +141,16 @@ struct ChatScreen: View {
             Button("Отмена", role: .cancel) { model.pendingDelete = nil }
         }
         .onAppear {
-            if [.parameters, .nano, .omni, .phoneParameters].contains(model.preview) { showParameters = true }
+            if model.preview == .parameters || model.preview == .phoneParameters { showParameters = true }
             if model.preview == .branches { showBranches = true }
             if model.preview == .cost, let id = model.activeChatID { costChat = CostChat(id: id) }
         }
     }
 
     /// Шапка как у Claude (замер 16.11.2026): стеклянные кнопки 44 pt в 20 pt от краёв, центр — в 22 pt
-    /// ниже безопасной зоны. Слева меню; в открытой сессии справа «Новая сессия» и «⋯» в общей капсуле;
+    /// ниже безопасной зоны. Слева меню; в открытой сессии — её название, справа кольцо контекста и «⋯» в общей капсуле;
     /// в новой — «Настройки модели» и призрак «Инкогнито»; в режиме инкогнито — заголовок
-    /// «Инкогнито» и светлый круг с призраком (нажатие выходит из режима). Названия сессии нет.
+    /// «Инкогнито» и светлый круг с призраком (нажатие выходит из режима).
     private var header: some View {
         let incognito = model.incognitoMode
         return ZStack {
@@ -157,7 +163,17 @@ struct ChatScreen: View {
             }
             HStack(spacing: 8) {
                 CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
-                Spacer()
+                if let chat = model.activeChat, !chat.temporary {
+                    Text(chat.title)
+                        .font(.system(size: TextSize.body, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                        .padding(.leading, 4)
+                        .id(chat.id)
+                        .transition(.opacity)
+                        .accessibilityIdentifier("chat.title")
+                }
+                Spacer(minLength: 0)
                 if let chat = model.activeChat, !chat.temporary {
                     openChatCapsule(chat)
                         .transition(.opacity.combined(with: .scale(scale: 0.86, anchor: .trailing)))
@@ -176,13 +192,27 @@ struct ChatScreen: View {
         .frame(height: Theme.headerButton)
     }
 
-    /// Открытая сессия: «Новая сессия» и «⋯» в общей стеклянной капсуле (у Claude ~97×44 pt).
+    /// Открытая сессия: кольцо контекста (когда занятость известна) и «⋯» в общей стеклянной капсуле.
     private func openChatCapsule(_ chat: ChatSummary) -> some View {
         HStack(spacing: 0) {
-            headerIcon(label: "Новая сессия", action: { model.activeChatID = nil }) {
-                LineIcon("square.and.pencil", size: Theme.headerGlyph)
+            if let share = model.activeContext?.fraction {
+                headerIcon(label: "Контекст: \(ContextSheet.percent(share))", action: {
+                    Keyboard.hide()
+                    showContext = true
+                }) {
+                    HeaderContextRing(share: share, spinning: model.compacting[chat.id] != nil,
+                                      pending: model.contextInfos[chat.id]?.pending.isEmpty == false)
+                }
+                .accessibilityIdentifier("chat.context")
+                .transition(.opacity)
             }
             Menu {
+                Button {
+                    model.activeChatID = nil
+                } label: {
+                    Label("Новая сессия", icon: "square.and.pencil")
+                }
+                Divider()
                 Button {
                     openParameters()
                 } label: {
@@ -215,6 +245,7 @@ struct ChatScreen: View {
             .accessibilityIdentifier("chat.more")
         }
         .glassChrome(Capsule())
+        .animation(Theme.spring, value: model.activeContext?.fraction == nil)
     }
 
     /// Новая сессия: «Настройки модели» и призрак «Инкогнито» в общей капсуле.
@@ -293,8 +324,8 @@ struct ChatScreen: View {
                 // С клавиатурой («Вместе с клавиатурой», выбрано пользователем 23.11.2026) логотип и приветствие
                 // остаются: стоят по центру свободного места, поднимаются с ним и чуть уменьшаются. Ничего не гаснет
                 // и не подменяется — прежний переезд приветствия в поле ввода требовал совпадения двух текстов.
-                VStack(spacing: 12) {
-                    Wordmark(size: 30, shown: arrived)
+                VStack(spacing: 14) {
+                    SeleneMark(size: 44, shown: arrived)
                     GreetingLine(text: Self.greeting(model), shown: arrived)
                 }
                 .scaleEffect(typing ? 0.92 : 1)
@@ -309,7 +340,7 @@ struct ChatScreen: View {
     /// Печатают в новой сессии: приветствие чуть уменьшается.
     private var typing: Bool { composerFocused && !model.incognito }
 
-    /// Появление нового чата «Восход»: волна, из-за неё луна, имя, приветствие по словам, капсула
+    /// Появление нового чата «Восход»: волна, из-за неё луна, приветствие по словам, капсула
     /// проявляется и чуть поднимается. Прячем без анимации, показываем следующим тактом — тогда
     /// отложенные анимации играют только на появление.
     private func playArrival(capsule: Bool) {
@@ -351,7 +382,7 @@ private struct GreetingLine: View {
     var body: some View {
         let words = text.split(separator: " ").map(String.init)
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .firstTextBaseline, spacing: 5.5) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
                 ForEach(words.indices, id: \.self) { index in
                     Text(words[index])
                         .opacity(shown ? 1 : 0)
@@ -364,8 +395,8 @@ private struct GreetingLine: View {
                 .opacity(shown ? 1 : 0)
                 .animation(.easeOut(duration: 0.4).delay(0.6), value: shown)
         }
-        .font(Theme.display(21))
-        .foregroundStyle(Theme.muted)
+        .font(Theme.display(26))
+        .foregroundStyle(Theme.caption)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text)
     }
@@ -484,8 +515,6 @@ struct ComposerBar: View {
     var body: some View {
         let live = model.activeLive
         let expanded = self.expanded
-        // Низ строки-капсулы — ровно по безопасной зоне, как у Claude (замер: 34 pt от низа экрана).
-        let resting: CGFloat = Screen.bottomInset > 0 ? 0 : 8
         VStack(spacing: 8) {
             if let problem = attachmentProblem {
                 Text(problem)
@@ -511,7 +540,8 @@ struct ComposerBar: View {
         }
         .padding(.horizontal, expanded ? 8 : 15)
         .padding(.top, 6)
-        .padding(.bottom, focused ? 8 : (expanded ? 2 : resting))
+        // Без клавиатуры под капсулой — панель разделов, отступ до неё задаёт она.
+        .padding(.bottom, focused ? 8 : 0)
         // Размытием под капсулой управляет softEdgeBar родительского экрана.
         .animation(Theme.keyboardMorph, value: expanded)
         .animation(Theme.keyboardMorph, value: focused)
@@ -669,7 +699,7 @@ struct ComposerBar: View {
                     case .context:
                         if let share = model.activeContext?.fraction { contextButton(share, compact: dense) }
                     case .search:
-                        if !ChatParameters.isNano(model.activeModelID) { searchMenu }
+                        searchMenu
                     case .reasoning:
                         if !model.panelLevels(model.activeModelID).isEmpty { levelMenu }
                     }
@@ -700,10 +730,8 @@ struct ComposerBar: View {
     }
 
     private var searchMenu: some View {
-        let id = model.activeModelID
-        let title = ChatParameters.usesGoogleSearch(id) ? "Google Search" : "Веб-поиск"
-        return Menu {
-            Picker(title, selection: Binding(get: { model.activeSearchMode }, set: { value in
+        Menu {
+            Picker("Веб-поиск", selection: Binding(get: { model.activeSearchMode }, set: { value in
                 Haptics.tap()
                 Task { await model.setSearchMode(value) }
             })) {

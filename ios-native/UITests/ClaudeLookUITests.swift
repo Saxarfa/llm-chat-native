@@ -125,13 +125,11 @@ final class ClaudeLookUITests: XCTestCase {
         snap("ui-l5b-search-keyboard")
     }
 
-    /// «Показать все» открывает «Недавние» со временем у каждой сессии; строка поиска внизу открывает тот же лист.
+    /// Значок у «Недавних» в шторке открывает «Недавние» со временем у каждой сессии; строка поиска внизу открывает тот же лист.
     func testRecentsPage() {
         let app = launch("sidebar")
         let all = app.buttons["sidebar.all"].firstMatch
         XCTAssertTrue(all.waitForExistence(timeout: 10))
-        // «Показать все» — в конце списка, под нижними кнопками шторки: сначала долистать.
-        app.swipeUp()
         sleep(1)
         all.tap()
         let field = element(app, "recents.search")
@@ -155,6 +153,7 @@ final class ClaudeLookUITests: XCTestCase {
         XCTAssertFalse(chip.exists, "в строке-капсуле модели нет")
         XCTAssertTrue(send.exists)
         XCTAssertFalse(send.isEnabled, "отправлять нечего")
+        XCTAssertLessThan(input.frame.maxY, element(app, "tab.chat").frame.minY, "панель разделов под капсулой")
         sleep(1)
         snap("ui-k1-pill")
         input.tap()
@@ -166,6 +165,7 @@ final class ClaudeLookUITests: XCTestCase {
         XCTAssertTrue(send.isEnabled)
         sleep(1)
         assertAboveKeyboard(send, in: app)
+        XCTAssertFalse(element(app, "tab.chat").exists, "с клавиатурой панели разделов нет")
         snap("ui-k3-text")
     }
 

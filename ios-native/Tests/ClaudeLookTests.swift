@@ -77,12 +77,12 @@ final class ClaudeLookTests: XCTestCase {
         await app.bootstrap()
         app.settings.modelProfiles["old-model"] = ["alias": "Старая"]
         app.settings.modelProfiles["phone/deleted.gguf"] = ["alias": "Удалённая"]
-        app.settings.modelProfiles["aistudio/gemini-9-test"] = ["alias": "Облачная"]
-        app.settings.modelProfiles["aistudio/gemini-helium"] = ["alias": "Быстрая"]
+        app.settings.modelProfiles["aistudio/gemini-helium"] = ["alias": "Облачная"]
+        app.settings.modelProfiles["gemini/gemini-9-test"] = ["alias": "Быстрая"]
         XCTAssertFalse(app.profileModels.contains("old-model"), "файла на ПК уже нет")
         XCTAssertFalse(app.profileModels.contains("phone/deleted.gguf"), "на телефоне не скачана")
-        XCTAssertFalse(app.profileModels.contains("aistudio/gemini-9-test"))
-        XCTAssertTrue(app.profileModels.contains("aistudio/gemini-helium"))
+        XCTAssertFalse(app.profileModels.contains("aistudio/gemini-helium"), "подключение удалено")
+        XCTAssertTrue(app.profileModels.contains("gemini/gemini-9-test"))
         XCTAssertEqual(app.profileModels.filter { $0 == "qwen4-35b-a3b" }.count, 1, "без повторов")
         await app.saveModelProfile("qwen4-35b-a3b", ["tagline": "Для кода"])
         XCTAssertEqual(ChatConfig.text(ChatConfig.dict(app.settings.modelProfiles["qwen4-35b-a3b"])["tagline"]), "Для кода")

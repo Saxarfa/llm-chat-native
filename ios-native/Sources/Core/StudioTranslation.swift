@@ -15,7 +15,7 @@ struct StudioTranslation {
             guard let id = raw["id"] as? String, seen.insert(id).inserted else { continue }
             list.append(Choice(id, raw["name"] as? String ?? id))
         }
-        for model in models where model.group != .phone && !ChatParameters.isNano(model.id) && seen.insert(model.id).inserted {
+        for model in models where model.group != .phone && seen.insert(model.id).inserted {
             list.append(Choice(model.id, model.name))
         }
         options = list

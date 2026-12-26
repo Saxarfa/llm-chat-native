@@ -41,8 +41,6 @@ struct RecentsScreen: View {
     }
 
     var body: some View {
-        // Поиск стоит как у Claude: низ капсулы на 5 pt ниже безопасной зоны, у полосы «домой».
-        let resting: CGFloat = Screen.bottomInset > 0 ? -5 : 8
         ScrollView {
             // Замер снимков Claude: строка 71 pt (название 17, время 15), значок с центром в 40 pt,
             // текст с 68 pt от края экрана.
@@ -123,31 +121,33 @@ struct RecentsScreen: View {
             .padding(.bottom, 13)
         }
         .softEdgeBar(edge: .bottom, tint: Theme.page) {
-            // Поиск, как у Claude: стеклянная капсула 47 pt в 28 pt от краёв.
-            Button {
-                guard !DrawerSwipe.blocksTaps else { return }
-                Haptics.tap()
-                showSearch = true
-            } label: {
-                HStack(spacing: 10) {
-                    LineIcon("magnifyingglass", size: IconSize.row, weight: .semibold)
-                        .foregroundStyle(Theme.ink.opacity(0.92))
-                    Text("Поиск")
-                        .font(.system(size: TextSize.body))
-                        .foregroundStyle(Theme.muted)
-                    Spacer()
+            // Поиск, как у Claude: стеклянная капсула 47 pt в 28 pt от краёв, под ней — панель разделов.
+            VStack(spacing: 0) {
+                Button {
+                    guard !DrawerSwipe.blocksTaps else { return }
+                    Haptics.tap()
+                    showSearch = true
+                } label: {
+                    HStack(spacing: 10) {
+                        LineIcon("magnifyingglass", size: IconSize.row, weight: .semibold)
+                            .foregroundStyle(Theme.ink.opacity(0.92))
+                        Text("Поиск")
+                            .font(.system(size: TextSize.body))
+                            .foregroundStyle(Theme.muted)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 47)
+                    .glassChrome(Capsule())
+                    .contentShape(Capsule())
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 47)
-                .glassChrome(Capsule())
-                .contentShape(Capsule())
+                .glassPressStyle()
+                .accessibilityLabel("Поиск сессий")
+                .accessibilityIdentifier("recents.search")
+                .padding(.horizontal, 28)
+                .padding(.top, 6)
+                SectionBar()
             }
-            .glassPressStyle()
-            .accessibilityLabel("Поиск сессий")
-            .accessibilityIdentifier("recents.search")
-            .padding(.horizontal, 28)
-            .padding(.top, 6)
-            .padding(.bottom, resting)
         }
         .background(Theme.page.ignoresSafeArea())
         .chatActions(renaming: $renaming, deleting: $deleting)

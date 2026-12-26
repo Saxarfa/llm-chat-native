@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Боковое меню, как в приложении Claude: логотип и поиск, разделы, недавние чаты
-/// («Показать все» — отдельный экран), внизу поверх списка — фото профиля (настройки) и «Новая сессия».
+/// Боковое меню, как в приложении Claude: логотип, сессии без значков, «Ещё»; внизу поверх списка — фото профиля
+/// (настройки), поиск и «Новая сессия». Разделы — в нижней панели (`SectionBar`).
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
     let onClose: DrawerAction
@@ -10,63 +10,59 @@ struct SidebarView: View {
     @State private var showSettings = false
     @State private var showPhone = false
     @State private var showSearch = false
+    @AppStorage("drawer_folders") private var showFolders = false
     @State private var openFolders = Set(UserDefaults.standard.stringArray(forKey: SidebarView.openFoldersKey) ?? [])
     private static let openFoldersKey = "open_folders"
 
     /// Сколько недавних чатов видно в шторке; остальные — на экране «Недавние».
-    private static let recentLimit = 12
+    private static let recentLimit = 8
 
     var body: some View {
         // Нижние кнопки стоят чуть ниже безопасной зоны, у полосы «домой», как у Claude.
         let resting: CGFloat = Screen.bottomInset > 0 ? -8 : 8
-        // Замер снимков Claude 16.11.2026 (шторка 320 pt на экране 440): строки 17 pt с шагом 50 pt,
-        // плашка выбранной — 48 pt от 18 pt до края минус 19, значок с центром в 36 pt, текст с 60 pt.
+        // Замер снимков Claude 26.12.2026 (шторка 374 pt на экране 420): строки 17 pt с шагом 48 pt,
+        // текст с 24 pt, справа поле 28 pt; плашка выбранной шире текста на 12 pt с обеих сторон.
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 if model.offline {
                     OfflineBanner(compact: true)
                         .padding(.bottom, 6)
                 }
-                navRow("Студия картинок", symbol: "photo.on.rectangle.angled", active: model.screen == .studio,
-                       busy: model.studio.pendingJob != nil) {
-                    open(.studio)
-                }
-                .accessibilityIdentifier("sidebar.studio")
-                if !model.agent.denied {
-                    navRow("Агент", symbol: "terminal", active: model.screen == .agent, busy: model.agent.busy) {
-                        open(.agent)
-                    }
-                    .accessibilityIdentifier("sidebar.agent")
-                }
-                navRow("Модели на телефоне", symbol: "iphone", active: false,
-                       busy: model.phone.hasActiveDownloads) {
-                    showPhone = true
-                }
-                .accessibilityIdentifier("sidebar.phone")
                 chatList
+                sectionTitle("Ещё")
+                moreRow("Модели на телефоне", symbol: "iphone", busy: model.phone.hasActiveDownloads) { showPhone = true }
+                    .accessibilityIdentifier("sidebar.phone")
+                if !model.folders.isEmpty {
+                    moreRow("Папки", symbol: "folder", open: showFolders) {
+                        withAnimation(Theme.appear) { showFolders.toggle() }
+                    }
+                    .accessibilityIdentifier("sidebar.folders")
+                    if showFolders {
+                        ForEach(model.folders) { folder in
+                            folderRow(folder)
+                                .padding(.leading, 38)
+                            if openFolders.contains(folder.id) {
+                                ForEach(model.chats(in: folder)) { chat in
+                                    row(chat).padding(.leading, 50)
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            .padding(.leading, 18)
-            .padding(.trailing, 19)
-            .padding(.top, 14 + Theme.headerOverhang)
-            // Строки 50 pt: без запаса «Показать все» оставалось под фото профиля и «Новой сессией»
-            // и не нажималось (UI-тест сборки 33).
+            .padding(.horizontal, 12)
+            .padding(.top, 4 + Theme.headerOverhang)
+            // Без запаса последняя строка оставалась под нижними кнопками и не нажималась (UI-тест сборки 33).
             .padding(.bottom, 72)
             .background(SidebarScrollsToTop())
         }
         .refreshable { await model.refreshChats() }
         // Штатное размытие прокрутки без тонированного Material поверх списка.
         .softEdgeBar(edge: .top, tint: Theme.rail) {
-            HStack {
-                Wordmark(size: 25)
-                Spacer()
-                CircleIconButton(symbol: "magnifyingglass", label: "Поиск сессий") {
-                    guard !DrawerSwipe.blocksTaps else { return }
-                    showSearch = true
-                }
-            }
-            .padding(.leading, 16)
-            .padding(.trailing, 16)
-            .frame(height: Theme.headerButton)
+            Wordmark(size: 27)
+                .padding(.horizontal, 24)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: Theme.headerButton)
         }
         .softEdgeBar(edge: .bottom, tint: Theme.rail) {
             footer
@@ -149,39 +145,27 @@ struct SidebarView: View {
                     row(chat)
                 }
             }
-            if !model.folders.isEmpty {
-                sectionTitle("Папки")
-                ForEach(model.folders) { folder in
-                    folderRow(folder)
-                    if openFolders.contains(folder.id) {
-                        ForEach(model.chats(in: folder)) { chat in
-                            row(chat).padding(.leading, 14)
-                        }
-                    }
+            HStack(spacing: 0) {
+                sectionTitle("Недавние")
+                Spacer(minLength: 0)
+                Button {
+                    guard !DrawerSwipe.blocksTaps else { return }
+                    Haptics.tap()
+                    open(.recents)
+                } label: {
+                    LineIcon("line.3.horizontal.decrease", size: IconSize.action)
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(PressScaleStyle())
+                .padding(.top, 14)
+                .accessibilityLabel("Все сессии")
+                .accessibilityIdentifier("sidebar.all")
             }
-            sectionTitle("Недавние")
             ForEach(recent.prefix(Self.recentLimit)) { chat in
                 row(chat)
             }
-            Button {
-                guard !DrawerSwipe.blocksTaps else { return }
-                Haptics.tap()
-                open(.recents)
-            } label: {
-                HStack(spacing: 8) {
-                    Text("Показать все")
-                    LineIcon("chevron.right", size: IconSize.inline, weight: .semibold)
-                }
-                .font(.system(size: TextSize.body))
-                .foregroundStyle(Theme.caption)
-                .padding(.leading, 7)
-                .frame(minHeight: 48)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressScaleStyle())
-            .padding(.top, 6)
-            .accessibilityIdentifier("sidebar.all")
         }
     }
 
@@ -197,9 +181,6 @@ struct SidebarView: View {
             UserDefaults.standard.set(Array(next), forKey: Self.openFoldersKey)
         } label: {
             HStack(spacing: ChatRowLabel.drawerGap) {
-                LineIcon("folder", size: ChatRowLabel.iconSize)
-                    .foregroundStyle(Theme.ink.opacity(0.92))
-                    .frame(width: ChatRowLabel.iconFrame)
                 Text(folder.name)
                     .font(.system(size: TextSize.body))
                     .foregroundStyle(Theme.ink)
@@ -212,8 +193,8 @@ struct SidebarView: View {
                     .foregroundStyle(Theme.subtle)
                     .rotationEffect(.degrees(open ? 90 : 0))
             }
-            .padding(.leading, 5)
-            .padding(.trailing, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, 16)
             .frame(minHeight: 48)
             .contentShape(Rectangle())
         }
@@ -225,65 +206,82 @@ struct SidebarView: View {
         .accessibilityIdentifier("sidebar.folder")
     }
 
-    private func navRow(_ title: String, symbol: String, active: Bool, busy: Bool,
-                        action: @escaping () -> Void) -> some View {
+    /// Строка раздела «Ещё»: значок, название, справа ход работы или стрелка раскрытия.
+    private func moreRow(_ title: String, symbol: String, busy: Bool = false, open: Bool? = nil,
+                         action: @escaping () -> Void) -> some View {
         Button {
             guard !DrawerSwipe.blocksTaps else { return }
             Haptics.tap()
             action()
         } label: {
-            HStack(spacing: ChatRowLabel.drawerGap) {
-                LineIcon(symbol, size: ChatRowLabel.iconSize)
+            HStack(spacing: 16) {
+                LineIcon(symbol, size: IconSize.large)
                     .foregroundStyle(Theme.ink.opacity(0.92))
-                    .frame(width: ChatRowLabel.iconFrame)
+                    .frame(width: 22)
                 Text(title)
                     .font(.system(size: TextSize.body))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if busy {
-                    // Модель отвечает в этой сессии — тот же «Атом», что у статусов ответа.
                     AtomIndicator(size: 16, orbits: true)
                 }
+                if let open {
+                    LineIcon("chevron.right", size: IconSize.inline, weight: .semibold)
+                        .foregroundStyle(Theme.subtle)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                }
             }
-            .padding(.leading, 5)
-            .padding(.trailing, 12)
+            .padding(.leading, 12)
+            .padding(.trailing, 16)
             .frame(minHeight: 48)
-            .background(active ? Theme.rowSelected : Color.clear,
-                        in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
     }
 
-    /// Подпись раздела, как «Недавние» у Claude: 15 pt светлым цветом, в 25 pt от края шторки.
+    /// Подпись раздела, как «Недавние» у Claude: 15 pt полужирным, с той же линии, что названия сессий.
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: TextSize.note))
-            .foregroundStyle(Theme.caption)
-            .padding(.horizontal, 7)
-            .padding(.top, 18)
-            .padding(.bottom, 9)
+            .font(.system(size: TextSize.note, weight: .semibold))
+            .foregroundStyle(Theme.muted)
+            .padding(.horizontal, 12)
+            .padding(.top, 24)
+            .padding(.bottom, 10)
     }
 
     private func row(_ chat: ChatSummary) -> some View {
         let active = chat.id == model.activeChatID && model.screen == .chat
+        let unread = model.unread.contains(chat.id)
         return Button {
             // Палец, ведший шторку, мог лечь на эту строку: после свайпа она не открывается.
             guard !DrawerSwipe.blocksTaps else { return }
             model.activeChatID = chat.id
             open(.chat)
         } label: {
-            ChatRowLabel(chat: chat, unread: model.unread.contains(chat.id))
-                .padding(.leading, 5)
-                .padding(.trailing, 12)
-                .frame(minHeight: 48)
-                .background(active ? Theme.rowSelected : Color.clear,
-                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-                .contentShape(Rectangle())
+            HStack(spacing: 12) {
+                Text(chat.title)
+                    .font(.system(size: TextSize.body))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if unread {
+                    Circle().fill(Theme.unread).frame(width: 8, height: 8).padding(.trailing, 5)
+                        .transition(.scale.combined(with: .opacity))
+                } else if chat.pinned {
+                    LineIcon("pin", size: IconSize.action).foregroundStyle(Theme.muted)
+                }
+            }
+            .animation(Theme.spring, value: unread)
+            .padding(.leading, 12)
+            .padding(.trailing, 16)
+            .frame(minHeight: 48)
+            .background(active ? Theme.fillActive : Color.clear,
+                        in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(RowPressStyle())
-        .accessibilityLabel(model.unread.contains(chat.id) ? "\(chat.title), Новый ответ" : chat.title)
+        .accessibilityLabel(unread ? "\(chat.title), Новый ответ" : chat.title)
         .contextMenu {
             ChatMenuItems(chat: chat, onRename: { renaming = chat }, onDelete: { deleting = chat })
         }
@@ -305,25 +303,35 @@ struct SidebarView: View {
             .glassPressStyle()
             .accessibilityLabel("Настройки")
 
-            Spacer()
+            // Поле поиска, как у Claude: открывает лист поиска.
+            Button {
+                guard !DrawerSwipe.blocksTaps else { return }
+                Haptics.tap()
+                showSearch = true
+            } label: {
+                Text("Поиск")
+                    .font(.system(size: TextSize.body))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 17)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 48)
+                    .glassChrome(Capsule())
+                    .contentShape(Capsule())
+            }
+            .glassPressStyle()
+            .accessibilityLabel("Поиск сессий")
 
             Button {
                 guard !DrawerSwipe.blocksTaps else { return }
+                Haptics.tap()
                 model.activeChatID = nil
                 open(.chat)
             } label: {
-                HStack(spacing: 9) {
-                    LineIcon("plus", size: IconSize.row)
-                    Text("Новая сессия")
-                        .font(.system(size: TextSize.body, weight: .medium))
-                        .lineLimit(1)
-                }
-                // На узком экране (шторка 295 pt) надпись переносилась на две строки.
-                .fixedSize()
-                .foregroundStyle(Theme.buttonPrimaryText)
-                .padding(.horizontal, 18)
-                .frame(height: 46)
-                .glassChrome(Capsule(), tint: Theme.buttonPrimary)
+                LineIcon("square.and.pencil", size: IconSize.large)
+                    .foregroundStyle(Theme.buttonPrimaryText)
+                    .frame(width: 48, height: 48)
+                    .glassChrome(Circle(), tint: Theme.buttonPrimary)
+                    .contentShape(Circle())
             }
             .glassPressStyle()
             .accessibilityLabel("Новая сессия")

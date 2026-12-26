@@ -37,10 +37,6 @@ extension AppModel {
         if PhoneModelID.isPhone(id) {
             return phone.infos[PhoneModelID.file(of: id)]?.thinking.canToggle == true ? toggle : []
         }
-        if ChatParameters.isNano(id) {
-            let features = ChatConfig.dict(imageCatalog[id]?["features"])
-            return features["thinking_level"] as? Bool == true ? ChatParameters.nanoThinkingLevels(id) ?? [] : []
-        }
         switch settings.reasoning(id) {
         case .levels(let levels): return levels
         case .toggle: return toggle
@@ -72,9 +68,6 @@ extension AppModel {
         if let level = panelChoice?.level { return level }
         let id = activeModelID
         let config = activeConfig
-        if ChatParameters.isNano(id) {
-            return ChatConfig.text(config["nano_thinking"]) ?? ChatParameters.nanoDefaultThinking(id)
-        }
         if case .levels? = settings.reasoning(id) { return ChatParameters.level(id, config: config) }
         return (config["thinking"] as? Bool ?? !PhoneModelID.isPhone(id)) ? "on" : "off"
     }
@@ -83,8 +76,6 @@ extension AppModel {
         guard modelID == activeModelID, panelLevels(modelID).contains(where: { $0.value == value }) else { return }
         if panelChoice != nil {
             panelChoices[activeChatID ?? ""] = PanelEntry(modelID: modelID, level: value)
-        } else if ChatParameters.isNano(modelID) {
-            await setModelValue("nano_thinking", value, model: modelID)
         } else if case .levels? = settings.reasoning(modelID) {
             await setModelValue("reasoning_strength", value, model: modelID)
         } else {

@@ -66,27 +66,12 @@ final class ChatSyncTests: XCTestCase {
     }
 
     func testIncompleteCatalogKeepsOnlyUnavailableServices() {
-        let old = ["local", "aistudio/gemini-helium", "claude/m", "chatgpt/g", "phone/file",
-                   "aistudio/gemini-4-argon", "aistudio/gemini-3.5-flash-lite"].map {
+        let old = ["local", "gemini/gemini-helium", "claude/m", "chatgpt/g", "phone/file", "aistudio/gemini-helium"].map {
             ModelOption(id: $0, name: $0, group: ChatConfig.group(of: $0), loaded: false)
         }
-        let fallback = ModelOption.refreshed([old[0]], previous: old, local: true, studio: true, hosted: false)
-        XCTAssertEqual(fallback.map(\.id), ["local", "claude/m", "chatgpt/g"])
-        XCTAssertEqual(ModelOption.refreshed([], previous: old, local: true, studio: false, hosted: true).map(\.id), ["aistudio/gemini-helium"])
-        XCTAssertTrue(ModelOption.refreshed([], previous: old, local: true, studio: true, hosted: true).isEmpty)
-    }
-
-    func testRetiredNanoStopsStayOutOfRequests() {
-        for id in ["aistudio/gemini-nano-banana-3", ChatParameters.omni12] {
-            var settings = ServerSettings()
-            settings.modelConfigs[id] = ["nano_stop_sequences": ["x"], "nano_max_output_tokens": 123, "nano_video_task": "edit"]
-            let request = ChatConfig.payload(chatID: "test", model: id, settings: settings, overrides: nil,
-                                             branch: "b", serverURL: nil, message: "", messageID: "q")
-            let config = ChatConfig.dict(request["settings"])
-            XCTAssertNil(config["nano_stop_sequences"])
-            XCTAssertEqual(config["nano_max_output_tokens"] as? Int, id == ChatParameters.omni12 ? 123 : nil)
-            XCTAssertEqual(config["nano_video_task"] as? String, "edit")
-            XCTAssertEqual(request["expected_branch_id"] as? String, "b")
-        }
+        let fallback = ModelOption.refreshed([old[0]], previous: old, local: true, hosted: false)
+        XCTAssertEqual(fallback.map(\.id), ["local", "gemini/gemini-helium", "claude/m", "chatgpt/g"])
+        XCTAssertEqual(ModelOption.refreshed([], previous: old, local: false, hosted: true).map(\.id), ["local"])
+        XCTAssertTrue(ModelOption.refreshed([], previous: old, local: true, hosted: true).isEmpty)
     }
 }

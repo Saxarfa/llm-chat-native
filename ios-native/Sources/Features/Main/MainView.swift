@@ -23,7 +23,7 @@ struct MainView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let width = min((geo.size.width * 0.733).rounded(), 330)
+            let width = min((geo.size.width * 0.89).rounded(), 392)
             let offset = min(max((isOpen ? width : 0) + dragX, 0), width)
             let progress = width > 0 ? offset / width : 0
 

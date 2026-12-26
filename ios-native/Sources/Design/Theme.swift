@@ -292,13 +292,12 @@ private extension UIResponder {
     }
 }
 
-/// Значок меню, как у Claude: две длинные линии и короткая (глиф ~18 pt, замер 16.11.2026).
+/// Значок меню, как у Claude: длинная линия и короткая (замер 26.12.2026).
 struct MenuGlyph: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 7) {
             Capsule().frame(width: 18, height: 1.75)
-            Capsule().frame(width: 18, height: 1.75)
-            Capsule().frame(width: 9, height: 1.75)
+            Capsule().frame(width: 11, height: 1.75)
         }
     }
 }

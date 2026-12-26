@@ -243,12 +243,6 @@ struct ModelPickerSheet: View {
                     let phone = otherModels.filter { $0.group == .phone }
                     if !phone.isEmpty { cards(phone.map { PanelEntry(modelID: $0.id) }, catalog) }
                     SettingsCard { managePhone }
-                    let images = otherModels.filter(PanelCatalog.image)
-                    if !images.isEmpty {
-                        SectionLabel("Картинки")
-                            .padding(.top, 10)
-                        cards(images.map { PanelEntry(modelID: $0.id) }, catalog)
-                    }
                     // Облачные сервисы — по разделу на каждый: подписка, затем ключи, как вкладки сайта.
                     ForEach(HostedService.allCases, id: \.self) { service in
                         let list = otherModels.filter { HostedService.of($0.id) == service }
@@ -446,8 +440,7 @@ private struct ReasoningPage: View {
     }
 
     private var reasoning: ChatParameters.Reasoning? {
-        if ChatParameters.isNano(modelID) { return .levels(model.panelLevels(modelID)) }
-        return PhoneModelID.isPhone(modelID) ? .toggle : model.settings.reasoning(modelID)
+        PhoneModelID.isPhone(modelID) ? .toggle : model.settings.reasoning(modelID)
     }
 
     private func levelRow(_ level: Choice, selected: Bool) -> some View {

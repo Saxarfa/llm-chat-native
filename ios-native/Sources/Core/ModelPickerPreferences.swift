@@ -38,7 +38,7 @@ struct ModelPickerPreferences {
 
     /// Источник модели, как `modelSource` сайта.
     private static func source(_ item: ModelOption) -> String {
-        HostedService.of(item.id)?.rawValue ?? (item.group == .studio ? "studio" : "local")
+        HostedService.of(item.id)?.rawValue ?? "local"
     }
 
     func shown(_ item: ModelOption) -> Bool {
@@ -105,10 +105,9 @@ struct ModelPickerPreferences {
     private static func rank(_ group: ModelOption.Group) -> Int {
         switch group {
         case .claude: return 0
-        case .studio: return 1
-        case .local: return 2
-        case .hosted: return 3
-        case .phone: return 4
+        case .local: return 1
+        case .hosted: return 2
+        case .phone: return 3
         }
     }
 }

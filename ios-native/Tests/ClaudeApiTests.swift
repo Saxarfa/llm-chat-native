@@ -96,13 +96,10 @@ final class ClaudeApiTests: XCTestCase {
         // Длины ответа нет ни у одной модели ПК и облака (сайт всегда шлёт −1); у телефона — есть.
         XCTAssertFalse(ChatParameters.supported("qwen4-35b-a3b", "max_tokens"))
         XCTAssertTrue(ChatParameters.supported("qwen4-35b-a3b", "top_k"))
-        for id in ["aistudio/gemini-4-carbon", "aistudio/gemini-4-neon", "aistudio/gemini-helium"] {
+        for id in ["gemini/gemini-4-carbon", "gemini/gemini-4-neon", "gemini/gemini-helium"] {
             XCTAssertTrue(ChatParameters.allSpecs(for: id, onPhone: false).isEmpty)
             XCTAssertTrue(ChatConfig.selectable(id))
         }
-        XCTAssertFalse(ChatConfig.selectable("aistudio/gemini-3.5-flash-lite"))
-        XCTAssertFalse(ChatConfig.selectable("aistudio/gemini-4-argon"))
-        XCTAssertEqual(ChatParameters.omniDurations(ChatParameters.omni12, task: "extend"), Array(3...10))
         XCTAssertTrue(ChatParameters.allSpecs(for: "phone/model.gguf", onPhone: true).contains { $0.key == "max_tokens" })
 
         var settings = ServerSettings()

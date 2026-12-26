@@ -13,9 +13,6 @@ struct PanelEntry: Codable, Hashable, Identifiable {
         if PhoneModelID.isPhone(modelID) {
             guard level == "on" || level == "off" else { return settings }
             patch = ["thinking": level == "on"]
-        } else if let levels = ChatParameters.nanoThinkingLevels(modelID) {
-            guard levels.contains(where: { $0.value == level }) else { return settings }
-            patch = ["nano_thinking": level]
         } else {
             switch settings.reasoning(modelID) {
             case .toggle:
@@ -37,7 +34,7 @@ struct PanelEntry: Codable, Hashable, Identifiable {
 
 struct PanelBlock: Codable, Equatable, Identifiable {
     enum Kind: String, Codable, CaseIterable {
-        case search, current, favorites, recent, reasoning, main, all, local, cloud, images, phone, other, settings, custom
+        case search, current, favorites, recent, reasoning, main, all, local, cloud, phone, other, settings, custom
 
         var title: String {
             switch self {
@@ -50,7 +47,6 @@ struct PanelBlock: Codable, Equatable, Identifiable {
             case .all: return "Все модели"
             case .local: return "На компьютере"
             case .cloud: return "Облако"
-            case .images: return "Картинки"
             case .phone: return "На телефоне"
             case .other: return "Другие модели"
             case .settings: return "Настройки модели"
@@ -174,7 +170,7 @@ struct PanelPreferences: Codable, Equatable {
             case .tiles:
                 return ModelPanel(blocks: [.init(.search), .init(.current), .init(.reasoning), .init(.favorites, .grid),
                                            .init(.recent, .chips), .init(.local, .grid), .init(.phone, .grid),
-                                           .init(.cloud, .grid), .init(.images, .grid), .init(.settings)],
+                                           .init(.cloud, .grid), .init(.settings)],
                                   avatar: 42, height: .tall)
             case .minimal:
                 return ModelPanel(blocks: [.init(.favorites, .portraits), .init(.recent, .chips), .init(.search)],
@@ -197,8 +193,20 @@ struct PanelPreferences: Codable, Equatable {
     }
 
     static func load(_ data: Data?) -> Self {
-        guard let data, let saved = try? JSONDecoder().decode(Self.self, from: data), saved.custom.valid else { return Self() }
+        guard let data, var saved = try? JSONDecoder().decode(Self.self, from: withoutPictures(data)), saved.custom.valid else { return Self() }
+        for index in saved.custom.blocks.indices {
+            saved.custom.blocks[index].entries.removeAll { !ChatConfig.selectable($0.modelID) }
+        }
         return saved
+    }
+
+    /// Группы «Картинки» больше нет: без неё сохранённая раскладка читается, а не сбрасывается целиком.
+    private static func withoutPictures(_ data: Data) -> Data {
+        guard var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var custom = json["custom"] as? [String: Any], let blocks = custom["blocks"] as? [[String: Any]] else { return data }
+        custom["blocks"] = blocks.filter { $0["kind"] as? String != "images" }
+        json["custom"] = custom
+        return (try? JSONSerialization.data(withJSONObject: json)) ?? data
     }
 
     static func recent(_ id: String, before: [String]) -> [String] {
@@ -219,12 +227,8 @@ struct PanelCatalog {
         byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     }
 
-    static func image(_ item: ModelOption) -> Bool {
-        item.group == .studio && (ChatParameters.isNano(item.id) || item.id.localizedCaseInsensitiveContains("omni"))
-    }
-
     static func other(_ item: ModelOption) -> Bool {
-        item.group == .phone || item.group == .hosted || image(item)
+        item.group == .phone || item.group == .hosted
     }
 
     func sections(_ blocks: [PanelBlock], current: String, recent: [String]) -> [String: [PanelEntry]] {
@@ -248,8 +252,7 @@ struct PanelCatalog {
                     case .main: include = preferences.unified || preferences.favorite(item.id) || !Self.other(item)
                     case .favorites: include = preferences.favorite(item.id)
                     case .local: include = item.group == .local
-                    case .cloud: include = item.group != .local && item.group != .phone && !Self.image(item)
-                    case .images: include = Self.image(item)
+                    case .cloud: include = item.group != .local && item.group != .phone
                     case .phone: include = item.group == .phone
                     default: include = false
                     }

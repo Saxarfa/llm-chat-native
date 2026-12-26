@@ -18,8 +18,7 @@ extension AppModel {
                 sendError = "Не удалось загрузить фото из галереи."
                 continue
             }
-            let chosen = activeModelID
-            await addPrepared(to: place) { try AttachmentPrep.image(data: data, name: "Фото", model: chosen) }
+            await addPrepared(to: place) { try AttachmentPrep.image(data: data, name: "Фото") }
         }
     }
 
@@ -34,8 +33,7 @@ extension AppModel {
                 sendError = "Не удалось загрузить фото из галереи."
                 continue
             }
-            let chosen = activeModelID
-            await addPrepared(to: place) { try AttachmentPrep.image(data: data, name: "Фото", model: chosen) }
+            await addPrepared(to: place) { try AttachmentPrep.image(data: data, name: "Фото") }
         }
     }
 
@@ -55,14 +53,7 @@ extension AppModel {
     func addCamera(_ image: UIImage) async {
         attachmentsBusy = true
         defer { attachmentsBusy = false }
-        let place = draftKey
-        let chosen = activeModelID
-        await addPrepared(to: place) {
-            if chosen == ChatParameters.nano3, let data = image.jpegData(compressionQuality: 0.95) {
-                return try AttachmentPrep.image(data: data, name: "Снимок", model: chosen)
-            }
-            return try AttachmentPrep.image(image, name: "Снимок")
-        }
+        await addPrepared(to: draftKey) { try AttachmentPrep.image(image, name: "Снимок") }
     }
 
     /// Файлы из приложения «Файлы».
@@ -186,7 +177,7 @@ extension AppModel {
         return url
     }
 
-    // MARK: - Видео модели (Omni)
+    // MARK: - Видео прежних ответов
 
     /// Где лежит скачанный ролик: папка кэшей, система чистит её сама при нехватке места.
     nonisolated static func videoURL(_ id: String) -> URL {

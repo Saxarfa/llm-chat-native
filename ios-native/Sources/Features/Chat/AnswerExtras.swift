@@ -95,7 +95,7 @@ private struct SourceIcon: View {
 }
 
 /// Лист «Источники»: номер, значок, заголовок, сайт; нажатие открывает страницу.
-private struct SourcesSheet: View {
+struct SourcesSheet: View {
     @State private var showSteps = false
     @State private var opened: FeedSource?
     let sources: [FeedSource]

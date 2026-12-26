@@ -80,8 +80,6 @@ private struct PanelModelLabel: View {
                 switch item.group {
                 case .local: parts.append("На компьютере")
                 case .phone: parts.append("На телефоне")
-                case .studio: parts.append(ChatParameters.isOmni(item.id) ? "AI Studio · создаёт видео"
-                                                    : PanelCatalog.image(item) ? "AI Studio · создаёт изображения" : "AI Studio")
                 case .hosted, .claude: parts.append(HostedService.of(item.id)?.title ?? item.group.title)
                 }
             }

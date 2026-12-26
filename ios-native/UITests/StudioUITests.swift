@@ -71,23 +71,23 @@ final class StudioUITests: XCTestCase {
         sleep(1)
     }
 
-    /// Шторка → «Студия картинок» → обратно в чат.
+    /// Шторка снимается, раздел открывается нижней панелью, ею же — обратно в чат.
     func testOpenStudioFromSidebar() {
         let app = launch("chat")
         let menu = app.buttons["Меню"].firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         menu.tap()
-        let row = element(app, "sidebar.studio")
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Поиск сессий"].firstMatch.waitForExistence(timeout: 5))
         sleep(1)
         snap("ui-01-sidebar")
-        row.tap()
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+        sleep(1)
+        element(app, "tab.studio").tap()
         XCTAssertTrue(element(app, "studio.create").waitForExistence(timeout: 5))
         sleep(1)
         snap("ui-02-studio")
-        app.buttons["Вернуться в сессию"].firstMatch.tap()
-        XCTAssertTrue(app.buttons["Настройки модели"].firstMatch.waitForExistence(timeout: 5)
-            || app.buttons["Новая сессия"].firstMatch.waitForExistence(timeout: 5))
+        element(app, "tab.chat").tap()
+        XCTAssertTrue(element(app, "chat.input").waitForExistence(timeout: 5))
     }
 
     /// Промпт → «Создать» → ход генерации → готовый арт на сцене.
@@ -108,6 +108,7 @@ final class StudioUITests: XCTestCase {
         XCTAssertTrue(element(app, "studio.thumb").waitForExistence(timeout: 3))
         sleep(1)
         XCTAssertFalse(element(app, "studio.canvas").exists, "сцена должна прятаться на время набора")
+        XCTAssertFalse(element(app, "tab.studio").exists, "с клавиатурой панели разделов нет")
         snap("ui-03-typing")
         // Клавиша ввода подписана «Готово»: нажатие прячет клавиатуру, перевода строки нет.
         prompt.typeText("\n")
@@ -181,7 +182,10 @@ final class StudioUITests: XCTestCase {
         button(app, contains: "Портрет").tap()
         wait(format, "label CONTAINS 'Портрет'")
 
-        element(app, "studio.settings").tap()
+        element(app, "studio.add").tap()
+        let settings = app.buttons["Настройки генерации"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
         XCTAssertTrue(app.staticTexts["Настройки генерации"].waitForExistence(timeout: 5))
         sleep(1)
         snap("ui-07-settings")

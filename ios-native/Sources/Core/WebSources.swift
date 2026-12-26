@@ -1,23 +1,55 @@
 import Foundation
 
+/// Сноски «[3]» и «[2, 5]» — плашки с именем сайта, как `citations.ts` и `AnswerSources.tsx` сайта.
 /// Ссылки сопоставляются по исходному индексу источника, а не по позиции после отсева битых записей.
 enum Citations {
     private static let groups = try? NSRegularExpression(pattern: #"\[[0-9]+(?:\s*[,;]\s*[0-9]+)*\]"#)
     private static let numbers = try? NSRegularExpression(pattern: #"[0-9]+"#)
+    /// Плашка с несколькими сайтами: открывает карточку с этими источниками.
+    static let scheme = "llmchat-cite"
 
-    static func links(in text: String, sources: [FeedSource]) -> [(Range<String.Index>, URL)] {
-        guard !sources.isEmpty, text.contains("["), let groups, let numbers else { return [] }
-        var links: [(Range<String.Index>, URL)] = []
-        for group in groups.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-            let indices = numbers.matches(in: text, range: group.range)
-            for index in indices {
-                guard let digits = Range(index.range, in: text), let number = Int(text[digits]), number > 0,
-                      let url = sources.first(where: { $0.id == number - 1 })?.link,
-                      let range = Range(indices.count == 1 ? group.range : index.range, in: text) else { continue }
-                links.append((range, url))
-            }
+    struct Group {
+        let range: Range<String.Index>
+        /// Источники группы в порядке текста, без повторов.
+        let sources: [FeedSource]
+        /// Номера без источника — остаются в тексте как были.
+        let missing: [Int]
+
+        var sites: Int { Set(sources.map(\.siteKey)).count }
+
+        /// Имя первого сайта и «+N». Пробелы неразрывные: плашку не переносит посередине.
+        var label: String {
+            var name = sources.first?.siteName ?? ""
+            if name.count > 24 { name = name.prefix(23) + "…" }
+            if sites > 1 { name += " +\(sites - 1)" }
+            return "\u{202F}" + name.replacingOccurrences(of: " ", with: "\u{00A0}") + "\u{202F}"
         }
-        return links
+
+        var link: URL? {
+            sites == 1 ? sources.first?.link
+                : URL(string: Citations.scheme + "://sources/" + sources.map { String($0.id) }.joined(separator: ","))
+        }
+    }
+
+    static func indices(of url: URL) -> [Int] {
+        url.lastPathComponent.split(separator: ",").compactMap { Int($0) }
+    }
+
+    static func find(in text: String, sources: [FeedSource]) -> [Group] {
+        guard !sources.isEmpty, text.contains("["), let groups, let numbers else { return [] }
+        return groups.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { match in
+            guard let range = Range(match.range, in: text) else { return nil }
+            var known: [FeedSource] = [], missing: [Int] = []
+            for found in numbers.matches(in: text, range: match.range) {
+                guard let digits = Range(found.range, in: text), let number = Int(text[digits]) else { continue }
+                if let source = sources.first(where: { $0.id == number - 1 }), source.link != nil {
+                    if !known.contains(where: { $0.id == source.id }) { known.append(source) }
+                } else {
+                    missing.append(number)
+                }
+            }
+            return known.isEmpty ? nil : Group(range: range, sources: known, missing: missing)
+        }
     }
 }
 
@@ -35,6 +67,8 @@ struct WebStep: Identifiable, Equatable {
     var note = ""
     var failed = false
     var web = true
+    /// Подсказки поиска Google: HTML со своими стилями, по условиям Google стоит рядом с ответом без изменений.
+    var suggestions: String?
 
     struct Hit: Equatable {
         let title: String
@@ -74,7 +108,8 @@ struct WebStep: Identifiable, Equatable {
             let links = (result["links"] as? [Any] ?? []).compactMap { FeedSource.web($0) }
             let failed = event["status"] as? String == "error"
             return WebStep(id: index, title: heading, detail: details.joined(separator: " · "), hits: hits, links: links,
-                           label: label(name), note: failed ? outcome(event, name: name) : "", failed: failed)
+                           label: label(name), note: failed ? outcome(event, name: name) : "", failed: failed,
+                           suggestions: ChatConfig.text(result["suggestions_html"]))
         }
     }
 

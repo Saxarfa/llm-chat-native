@@ -170,8 +170,6 @@ final class AppModel {
     @ObservationIgnored var serverChats: Set<String>?
     /// Сессии, которые разошлись с ПК и живут под новым именем: прежнее → новое (`actualID`).
     @ObservationIgnored var renamed: [String: String] = [:]
-    /// Описание моделей картинок AI Studio: соотношения сторон, размеры, возможности.
-    var imageCatalog: [String: [String: Any]] = [:]
     /// Ошибка сохранения параметров или настроек.
     var settingsNotice: String?
     /// Идёт смена ветки или варианта ответа: кнопки под ответами недоступны.
@@ -421,7 +419,6 @@ final class AppModel {
         unread = []
         chatMeta = chatMeta.filter { running.contains($0.key) }
         draftOverrides = [:]
-        imageCatalog = [:]
         settingsNotice = nil
         branchBusy = false
         pendingDelete = nil
@@ -554,10 +551,10 @@ final class AppModel {
             activeChatID = store.summaries.first?.id
             if let id = activeChatID { showLocal(id) }
             phase = .ready
-        case .chat, .sidebar, .thread, .threadTop, .streaming, .models, .media, .parameters, .nano, .settings,
-             .branches, .memory, .knowledge, .omni, .studio, .studioSettings, .studioHistory, .studioArt,
+        case .chat, .sidebar, .thread, .threadTop, .streaming, .models, .media, .parameters, .settings,
+             .branches, .memory, .knowledge, .studio, .studioSettings, .studioHistory, .studioArt,
              .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .phoneMemory, .phoneLoading, .context, .tools, .queue,
-             .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost, .longThread, .math,
+             .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost, .longThread, .math, .diagrams, .diagramsLight,
              .agent, .agentSessions, .agentLive, .agentStart, .agentModel, .agentSteps, .agentTrust,
              .trash, .actors, .modelOrder, .dataPage, .modelTools,
              .studioRecipe, .studioReferences, .studioBoxes, .studioComparison, .studioLoras, .studioTranslator:
@@ -573,11 +570,7 @@ final class AppModel {
                 chatMeta["7"] = ChatMeta(overrides: [:], branch: "main")
                 settings.modelConfigs["qwen4-35b-a3b"] = ["temperature": 0.9]
             }
-            if scene == .nano {
-                draftModel = "aistudio/gemini-nano-banana-3"
-                imageCatalog = ["aistudio/gemini-nano-banana-3": PreviewScene.nanoCatalog]
-            }
-            if scene == .media || scene == .nano {
+            if scene == .media {
                 activeChatID = "3"
                 thread = PreviewScene.mediaFeed()
                 threadState = .loaded
@@ -602,9 +595,9 @@ final class AppModel {
                 threadChatID = "7"
                 chatMeta["7"] = ChatMeta(overrides: ["searchMode": "auto"], branch: "main")
             }
-            if scene == .math {
+            if [.math, .diagrams, .diagramsLight].contains(scene) {
                 activeChatID = "7"
-                thread = PreviewScene.mathFeed
+                thread = scene == .math ? PreviewScene.mathFeed : PreviewScene.diagramFeed
                 threadState = .loaded
                 threadChatID = "7"
             }
@@ -641,14 +634,6 @@ final class AppModel {
                 threadState = .loaded
                 threadChatID = "7"
                 chatMeta["7"] = ChatMeta(overrides: [:], branch: "b2", branches: PreviewScene.branchSample)
-            }
-            if scene == .omni {
-                draftModel = "aistudio/gemini-omni-1.2-flash"
-                imageCatalog = ["aistudio/gemini-omni-1.2-flash": PreviewScene.omniCatalog]
-                activeChatID = "3"
-                thread = PreviewScene.omniFeed()
-                threadState = .loaded
-                threadChatID = "3"
             }
             if scene == .parameters || scene == .knowledge || scene == .tools {
                 knowledgeLibraries = PreviewScene.libraries

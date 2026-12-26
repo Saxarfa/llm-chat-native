@@ -44,9 +44,25 @@ struct AgentScreen: View {
         .softEdgeBar(edge: .top, tint: Theme.canvas, hasScrollContent: feed) { header }
         .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: feed) {
             if agent.folder != nil, !agent.denied {
-                AgentComposer(focused: $focused) { open(.model) }
-            } else if let problem = agent.problem {
-                AgentProblem(text: problem).padding(.horizontal, 15).padding(.bottom, 8)
+                VStack(spacing: 0) {
+                    AgentComposer(focused: $focused) { open(.model) }
+                    if !focused { SectionBar().transition(.opacity) }
+                }
+                .animation(Theme.keyboardMorph, value: focused)
+            } else {
+                VStack(spacing: 0) {
+                    if let problem = agent.problem {
+                AgentProblem(text: problem).padding(.horizontal, 15)
+                    }
+                    SectionBar()
+                }
+            }
+        }
+        // Схема из ответа — на весь экран, как в чате.
+        .overlay {
+            if let item = model.viewer, !item.isVideo {
+                ImageViewer(item: item) { model.viewer = nil }
+                    .id(item.id)
             }
         }
         .task(id: streamKey) {
@@ -101,10 +117,9 @@ struct AgentScreen: View {
         let agent = model.agent
         return HStack(spacing: 8) {
             CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
-            Spacer(minLength: 0)
             if agent.folder != nil {
                 Button { open(.sessions) } label: {
-                    VStack(spacing: 1) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(agent.title)
                             .font(.system(size: TextSize.body, weight: .semibold))
                             .foregroundStyle(Theme.ink)
@@ -117,13 +132,14 @@ struct AgentScreen: View {
                     .lineLimit(1)
                     .animation(AgentMotion.appear, value: agent.title)
                     .frame(minHeight: Theme.headerButton)
+                    .padding(.leading, 4)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PressScaleStyle())
                 .accessibilityIdentifier("agent.sessions")
-                Spacer(minLength: 0)
-                capsule
             }
+            Spacer(minLength: 0)
+            if agent.folder != nil { capsule }
         }
         .padding(.horizontal, Theme.headerInset)
         .frame(height: Theme.headerButton)
@@ -133,28 +149,28 @@ struct AgentScreen: View {
         let agent = model.agent
         let locked = !agent.ready || agent.busy
         return HStack(spacing: 0) {
-            Button {
-                Haptics.tap()
-                Task { await agent.renew() }
-            } label: {
-                LineIcon("square.and.pencil", size: Theme.headerGlyph)
-                    .foregroundStyle(Theme.ink.opacity(0.92))
-                    .frame(width: 48, height: Theme.headerButton)
-                    .contentShape(Rectangle())
-            }
-            .glassPressStyle()
-            .disabled(!agent.ready || !agent.started)
-            .accessibilityLabel("Новая сессия")
-            .accessibilityIdentifier("agent.new")
-            Menu {
-                if let share = agent.status?.share {
-                    Section("Контекст: \(Int((share * 100).rounded())) %") {
-                        Button("Сжать контекст", icon: "arrow.down.right.and.arrow.up.left") { Task { await agent.compact() } }
-                            .disabled(locked)
-                        Button("Очистить контекст", icon: "eraser") { Task { await agent.clearContext() } }
-                            .disabled(locked || !agent.started)
-                    }
+            // Кольцо контекста: нажатие — сжать или очистить.
+            if let share = agent.status?.share {
+                Menu {
+                    Button("Сжать контекст", icon: "arrow.down.right.and.arrow.up.left") { Task { await agent.compact() } }
+                        .disabled(locked)
+                    Button("Очистить контекст", icon: "eraser") { Task { await agent.clearContext() } }
+                        .disabled(locked || !agent.started)
+                } label: {
+                    HeaderContextRing(share: share)
                 }
+                .accessibilityLabel("Контекст: \(ContextSheet.percent(share))")
+                .accessibilityIdentifier("agent.context")
+                .transition(.opacity)
+            }
+            Menu {
+                Button("Новая сессия", icon: "square.and.pencil") {
+                    Haptics.tap()
+                    Task { await agent.renew() }
+                }
+                .disabled(!agent.ready || !agent.started)
+                .accessibilityIdentifier("agent.new")
+                Divider()
                 Button("Скопировать последний ответ", icon: "doc.on.doc") {
                     UIPasteboard.general.string = agent.lastAnswer
                     Haptics.success()
@@ -180,6 +196,7 @@ struct AgentScreen: View {
             .accessibilityIdentifier("agent.more")
         }
         .glassChrome(Capsule())
+        .animation(Theme.spring, value: agent.status?.share == nil)
     }
 
     private func rename() {
@@ -254,18 +271,35 @@ struct AgentProblem: View {
     }
 }
 
-/// Поле «Агента»: очередь и фоновые команды над ним, картинки, модель, «Стоп» и «Отправить».
+/// Поле «Агента»: очередь и фоновые команды над ним. Без клавиатуры — строка-капсула, как в чате; с клавиатурой,
+/// текстом или картинками — карточка с моделью.
 private struct AgentComposer: View {
     @Environment(AppModel.self) private var model
     @Binding var focused: Bool
     let onModel: () -> Void
     @State private var choosing = false
     @State private var picked: [PhotosPickerItem] = []
+    @State private var dictation = Dictation()
+
+    private var expanded: Bool {
+        focused || dictation.active || !model.agent.draft.isEmpty || !model.agent.pictures.isEmpty
+    }
 
     var body: some View {
         let agent = model.agent
+        let expanded = self.expanded
         VStack(spacing: 8) {
             if let problem = agent.problem { AgentProblem(text: problem) }
+            if let problem = dictation.problem {
+                Button { dictation.problem = nil } label: {
+                    Text(problem)
+                        .font(.system(size: TextSize.note))
+                        .foregroundStyle(Theme.danger)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(PressScaleStyle())
+            }
             if !agent.connected, agent.known, model.preview == nil { AgentLost() }
             ForEach(agent.status?.jobs ?? []) { job in
                 line(AgentText.shortCommand(job.command), symbol: "terminal", mono: true, action: "Остановить", icon: "stop.fill") {
@@ -277,16 +311,19 @@ private struct AgentComposer: View {
                     Task { await agent.withdraw(item) }
                 }
             }
-            card
+            card(expanded: expanded)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, expanded ? 8 : 15)
         .padding(.top, 6)
-        .padding(.bottom, focused ? 8 : 2)
+        .padding(.bottom, focused ? 8 : 0)
         .animation(.easeOut(duration: 0.18), value: agent.problem)
         .animation(AgentMotion.appear, value: agent.status?.queued.count)
         .animation(AgentMotion.appear, value: agent.status?.jobs.count)
         .animation(AgentMotion.appear, value: agent.pictures)
+        .animation(Theme.keyboardMorph, value: expanded)
         .animation(Theme.keyboardMorph, value: focused)
+        .onChange(of: agent.session) { _, _ in dictation.stop() }
+        .onDisappear { dictation.stop() }
         .photosPicker(isPresented: $choosing, selection: $picked, maxSelectionCount: max(1, AgentModel.pictureLimit - agent.pictures.count),
                       matching: .images, preferredItemEncoding: .compatible)
         .onChange(of: picked) { _, items in
@@ -296,54 +333,81 @@ private struct AgentComposer: View {
         }
     }
 
-    private var card: some View {
+    private func card(expanded: Bool) -> some View {
         let agent = model.agent
-        let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : 25, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             if !agent.pictures.isEmpty { pictures }
-            ComposerInput(text: Binding(get: { agent.draft }, set: { agent.draft = $0 }), focused: $focused,
-                          placeholder: "Задача для агента", maximumLines: 8)
-                .overlay(alignment: .topLeading) {
-                    if agent.draft.isEmpty {
-                        Text("Задача для агента")
-                            .font(.system(size: TextSize.reading))
-                            .foregroundStyle(Theme.muted)
-                            .allowsHitTesting(false)
+            // Одно и то же поле в обоих видах (меняются только отступы) — фокус не теряется.
+            ZStack(alignment: .bottom) {
+                ComposerInput(text: Binding(get: { agent.draft }, set: { agent.draft = $0 }), focused: $focused,
+                              placeholder: "Задача для агента", maximumLines: expanded ? 8 : 1)
+                    .overlay(alignment: .topLeading) {
+                        if agent.draft.isEmpty {
+                            Text("Задача для агента")
+                                .font(.system(size: TextSize.reading))
+                                .foregroundStyle(Theme.muted)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                        }
                     }
-                }
-                .allowsHitTesting(focused)
-                .padding(.horizontal, 15)
-                .padding(.top, 16)
-                .padding(.bottom, 12)
-                .accessibilityIdentifier("agent.input")
-            HStack(spacing: 8) {
-                round("plus", label: "Добавить картинки", ink: Theme.ink, face: Theme.capsuleControl) { choosing = true }
-                    .disabled(agent.pictures.count >= AgentModel.pictureLimit)
-                modelButton
-                Spacer(minLength: 0)
-                if agent.busy, agent.card == nil {
-                    round("stop.fill", label: "Остановить", ink: Theme.ink, face: Theme.capsuleControl, size: IconSize.badge) {
-                        Task { await agent.stop() }
-                    }
-                    .accessibilityIdentifier("agent.stop")
-                    .transition(AgentMotion.button)
-                }
-                if !agent.busy || agent.canSend {
-                    round("arrow.up", label: agent.busy ? "Добавить в очередь" : "Отправить", ink: .white, face: Theme.send) { submit() }
-                        .disabled(!agent.canSend)
-                        .opacity(agent.canSend ? 1 : 0.45)
-                        .accessibilityIdentifier("agent.send")
-                        .transition(AgentMotion.button)
-                }
+                    .allowsHitTesting(focused)
+                    .padding(.leading, expanded ? 13 : 58)
+                    .padding(.trailing, expanded ? 13 : 96)
+                    .padding(.top, expanded ? 16 : 15.5)
+                    .padding(.bottom, expanded ? 61 : 15.5)
+                    .accessibilityIdentifier("agent.input")
+                controls(expanded: expanded)
             }
-            .animation(.easeOut(duration: 0.18), value: agent.busy)
-            .animation(.easeOut(duration: 0.18), value: agent.canSend)
-            .padding(.horizontal, 8)
-            .padding(.bottom, 7)
         }
-        .background { shape.fill(Theme.capsuleOpen).onTapGesture { focused = true } }
+        .background { shape.fill(expanded ? Theme.capsuleOpen : Theme.capsule).onTapGesture { focused = true } }
         .overlay(shape.strokeBorder(Theme.capsuleLine).allowsHitTesting(false))
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+    }
+
+    private func controls(expanded: Bool) -> some View {
+        let agent = model.agent
+        return HStack(spacing: 8) {
+            round("plus", label: "Добавить картинки", ink: Theme.ink, face: Theme.capsuleControl) { choosing = true }
+                .disabled(agent.pictures.count >= AgentModel.pictureLimit)
+            if expanded { modelButton.transition(.opacity) }
+            Spacer(minLength: 0)
+            round(dictation.active ? "waveform" : "mic", label: dictation.active ? "Остановить диктовку" : "Диктовка",
+                  ink: dictation.active ? Theme.accent : Theme.ink.opacity(0.75),
+                  face: dictation.active ? Theme.accent.opacity(0.16) : Theme.capsuleControl) { dictate() }
+                .accessibilityIdentifier("agent.mic")
+            if agent.busy, agent.card == nil {
+                round("stop.fill", label: "Остановить", ink: Theme.ink, face: Theme.capsuleControl, size: IconSize.badge) {
+                    Task { await agent.stop() }
+                }
+                .accessibilityIdentifier("agent.stop")
+                .transition(AgentMotion.button)
+            }
+            if !agent.busy || agent.canSend {
+                // Нечего отправлять — светлая с бледной стрелкой, как в чате.
+                round("arrow.up", label: agent.busy ? "Добавить в очередь" : "Отправить",
+                      ink: agent.canSend ? .white : Theme.buttonPrimaryText.opacity(0.4),
+                      face: agent.canSend ? Theme.send : Theme.buttonPrimary) { submit() }
+                    .disabled(!agent.canSend)
+                    .accessibilityIdentifier("agent.send")
+                    .transition(AgentMotion.button)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: agent.busy)
+        .animation(.easeOut(duration: 0.18), value: agent.canSend)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 7)
+    }
+
+    private func dictate() {
+        let agent = model.agent
+        // Продиктованное остаётся в той сессии, где начали говорить.
+        let place = agent.session
+        Task {
+            await dictation.toggle(current: agent.draft) { value in
+                if agent.session == place { agent.draft = value }
+            }
+        }
     }
 
     private var modelButton: some View {
@@ -427,6 +491,8 @@ private struct AgentComposer: View {
     }
 
     private func submit() {
+        // Поздний итог диктовки вернул бы отправленное в поле.
+        dictation.cancel()
         focused = false
         Keyboard.hide()
         Task { await model.agent.send() }

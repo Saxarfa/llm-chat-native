@@ -13,7 +13,7 @@ struct FeedArt: Identifiable, Equatable {
     let isSVG: Bool
     let isVideo: Bool
     let error: String
-    /// Доля готовности 0…1 — только у генерации в ComfyUI (у AI Studio хода работы нет).
+    /// Доля готовности 0…1 — только у генерации в ComfyUI (у прежних картинок AI Studio хода работы нет).
     let progress: Double?
 
     var busy: Bool { ["queued", "preparing", "generating"].contains(status) }
@@ -66,7 +66,7 @@ struct FeedArt: Identifiable, Equatable {
         let count = (json[isVideo ? "video_count" : "image_count"] as? NSNumber)?.intValue ?? 0
         ready = status == "done" && count > 0
         error = (json["error"] as? String) ?? ""
-        if (json["provider"] as? String) != "aistudio", let value = (json["progress"] as? NSNumber)?.doubleValue {
+        if !["aistudio", "openai"].contains(json["provider"] as? String ?? ""), let value = (json["progress"] as? NSNumber)?.doubleValue {
             progress = min(max(value / 100, 0), 1)
         } else {
             progress = nil
@@ -83,7 +83,7 @@ struct ViewerItem: Identifiable, Equatable {
     enum Source: Equatable {
         case attachment(String)
         case art(String)
-        /// Видео Omni, уже скачанное в файл.
+        /// Видео из прежнего ответа, уже скачанное в файл.
         case video(String, URL)
     }
 
@@ -224,26 +224,7 @@ enum ImageStore {
 }
 
 extension AttachmentPrep {
-    static func image(data: Data, name: String, model: String = "") throws -> DraftAttachment {
-        if model == ChatParameters.nano3 {
-            guard data.count <= 64 << 20, let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-                  let width = meta[kCGImagePropertyPixelWidth] as? Int, let height = meta[kCGImagePropertyPixelHeight] as? Int,
-                  width > 0, height > 0, max(width, height) <= 16384, width * height <= 80 << 20 else {
-                throw AttachmentError(message: "Проверьте изображение: до 64 МБ и 80 Мп, сторона до 16384 пикселей.")
-            }
-            let type = CGImageSourceGetType(source) as String?
-            let bytes: Data
-            if type == "public.png" || type == "public.jpeg" { bytes = data }
-            else if let png = UIImage(data: data)?.pngData(), png.count <= 64 << 20 { bytes = png }
-            else { throw AttachmentError(message: "Не удалось подготовить PNG до 64 МБ.") }
-            let suffix = type == "public.jpeg" ? "jpeg" : "png"
-            let item = DraftAttachment(name: (name as NSString).deletingPathExtension + "." + suffix,
-                                       dataURL: "data:image/\(suffix);base64," + bytes.base64EncodedString(), kind: .image)
-            ImageStore.put(bytes, key: item.storeKey)
-            _ = ImageStore.attachmentImage(item.storeKey, thumb: true)
-            return item
-        }
+    static func image(data: Data, name: String) throws -> DraftAttachment {
         guard let source = ImageStore.downsample(data, maxPixel: 1600) else {
             throw AttachmentError(message: "Не удалось прочитать изображение.")
         }
@@ -298,7 +279,7 @@ extension AttachmentPrep {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
             throw AttachmentError(message: "Не удалось прочитать файл.")
         }
-        if images.contains(kind) { return try image(data: data, name: name, model: model) }
+        if images.contains(kind) { return try image(data: data, name: name) }
         return try phone ? phoneFile(data, name: name) : document(data, name: name, model: model)
     }
 }

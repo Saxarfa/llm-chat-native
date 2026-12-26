@@ -169,7 +169,7 @@ struct ActorEditor: View {
     }
 
     private var models: [Choice] {
-        var list = model.models.filter { !ChatParameters.isNano($0.id) }.map { Choice($0.id, $0.name) }
+        var list = model.models.map { Choice($0.id, $0.name) }
         if !actor.modelID.isEmpty, !list.contains(where: { $0.value == actor.modelID }) {
             list.insert(Choice(actor.modelID, model.settings.modelName(actor.modelID)), at: 0)
         }

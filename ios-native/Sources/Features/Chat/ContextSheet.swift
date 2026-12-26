@@ -29,6 +29,32 @@ struct ContextRing: View {
     static func color(_ share: Double) -> Color { share >= 0.85 ? Theme.danger : Theme.accent }
 }
 
+/// Кольцо контекста в шапке сессии: процент — числом внутри.
+struct HeaderContextRing: View {
+    let share: Double
+    var spinning = false
+    /// Модель предложила заметку и ждёт решения.
+    var pending = false
+
+    var body: some View {
+        ContextRing(share: share, lineWidth: 2.6, spinning: spinning)
+            .frame(width: 30, height: 30)
+            .overlay {
+                Text(String(Int((share * 100).rounded())))
+                    .font(.system(size: TextSize.micro, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                    .contentTransition(.numericText())
+                    .animation(.easeOut(duration: 0.3), value: share)
+            }
+            .overlay(alignment: .topTrailing) {
+                if pending { Circle().fill(Theme.accent).frame(width: 7, height: 7) }
+            }
+            .frame(width: 48, height: Theme.headerButton)
+            .contentShape(Rectangle())
+    }
+}
+
 /// Окно «Контекст» по нажатию на кружок: сколько занято, чем и сколько осталось; сжатие старой переписки.
 struct ContextSheet: View {
     @Environment(AppModel.self) private var model

@@ -69,7 +69,7 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(kinds("## ##"), [.heading(level: 2, text: "")])
     }
 
-    /// Текст приходит кусками разной длины (AI Studio — крупными).
+    /// Текст приходит кусками разной длины (иногда крупными).
     func testStreamMatchesFullParseOnChunks() {
         for sample in samples {
             let characters = Array(sample)
