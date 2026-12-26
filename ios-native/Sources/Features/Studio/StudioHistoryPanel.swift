@@ -151,7 +151,7 @@ struct StudioHistoryPanel: View {
         let whole = !all.isEmpty && picked.count == all.count
         if let export = studio.export {
             HStack(spacing: 8) {
-                AtomIndicator(size: 16, orbits: true)
+                MoonIndicator(size: 16)
                 WaveText(text: export.text, size: 14)
                 Spacer(minLength: 8)
                 Button("Отменить") { work?.cancel() }

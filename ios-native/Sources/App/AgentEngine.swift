@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Observation
 
 /// То, что меняется много раз в секунду: слова идущего ответа и вывод команд. Отдельно от `AgentModel`,
@@ -20,8 +21,7 @@ extension AppModel {
     }
 }
 
-/// «Агент» на ПК с телефона. Сессия живёт на сервере и открыта одна на все устройства: телефон видит и ведёт
-/// ту же, что и страница на ПК, а открытая здесь другая сессия сменится и там.
+/// Сессии общие с ПК. На телефоне своя открытая сессия и свой поток.
 @MainActor
 @Observable
 final class AgentModel {
@@ -30,6 +30,8 @@ final class AgentModel {
     var folder: String?
     var folders: [String] = []
     var projects: [AgentProject] = []
+    var showFolders = false
+    @ObservationIgnored private var catalogRequest = 0
     var blocks: [AgentBlock] = []
     var status: AgentStatus?
     var card: AgentCard?
@@ -54,6 +56,14 @@ final class AgentModel {
 
     var draft = "" { didSet { if draft != oldValue { keepDraft() } } }
     var pictures: [AgentPicture] = []
+    var documents: [AgentDocument] = []
+    var skills: [SlashCommand] = []
+    struct AgentDocument: Identifiable, Equatable {
+        let id = UUID()
+        let name: String
+        var file: URL?
+        var remote: String?
+    }
 
     struct AgentPicture: Identifiable, Equatable {
         let id = UUID()
@@ -111,6 +121,7 @@ final class AgentModel {
         folder = nil
         folders = []
         projects = []
+        showFolders = false
         running = []
         known = false
         denied = false
@@ -124,6 +135,8 @@ final class AgentModel {
         draftKey = ""
         draft = ""
         pictures = []
+        documents = []
+        skills = []
         fresh = false
         UserDefaults.standard.removeObject(forKey: Self.draftsKey)
         UserDefaults.standard.removeObject(forKey: Self.choiceKey)
@@ -140,8 +153,8 @@ final class AgentModel {
 
     // MARK: - Поток
 
-    /// Пока экран открыт: держит связь с открытой сессией. Смена сессии на другом устройстве закрывает поток —
-    /// тогда состояние читается заново и телефон переходит вслед за ним.
+    /// Пока экран открыт: держит связь с открытой сессией. У телефона она своя; пока он ничего не открывал или после
+    /// долгого отсутствия сервер показывает ту, что открыта на ПК. Закрытый поток значит: прочитать состояние заново.
     func follow() async {
         guard app?.preview == nil else { return }
         let owner = owner
@@ -191,9 +204,9 @@ final class AgentModel {
 
     func loadState() async throws {
         guard let api = app?.api else { throw APIError.unreachable }
-        let owner = owner
+        let owner = owner, initialEpoch = epoch
         let json = try await api.json("/api/agent/state", timeout: 15)
-        guard owner == self.owner else { return }
+        guard owner == self.owner, initialEpoch == epoch, !Task.isCancelled else { return }
         folder = ChatConfig.text(json["open"])
         folders = json["folders"] as? [String] ?? []
         known = true
@@ -226,7 +239,7 @@ final class AgentModel {
             switchDraft()
         }
         // Название сессии и список меняются с концом хода.
-        if kind == "snapshot" || (wasBusy == true && feed.status?.busy == false) { Task { await loadProjects() } }
+        if kind == "snapshot" || kind == "runningSessions" || feed.status?.session != before || (wasBusy == true && feed.status?.busy == false) { Task { await loadProjects() } }
         schedule()
         if kind == "snapshot", fresh {
             fresh = false
@@ -374,9 +387,25 @@ final class AgentModel {
     func loadProjects() async {
         guard app?.preview == nil, let api = app?.api else { return }
         let owner = owner
-        guard let json = try? await api.json("/api/agent/projects", timeout: 30), owner == self.owner else { return }
+        catalogRequest += 1
+        let request = catalogRequest
+        guard let json = try? await api.json("/api/agent/projects", timeout: 30), owner == self.owner,
+              request == catalogRequest, !Task.isCancelled else { return }
         let next = ((json["projects"] as? [Any]) ?? []).compactMap(AgentProject.init)
         if next != projects { projects = next }
+    }
+
+    func find(_ word: String) async throws -> [String: String] {
+        guard app?.preview == nil, let api = app?.api else { return [:] }
+        let account = owner
+        let response = try await api.json("/api/agent/search?q=" + APIClient.pathSafe(word))
+        guard account == owner else { return [:] }
+        var result: [String: String] = [:]
+        for match in response["found"] as? [[String: Any]] ?? [] {
+            guard let folder = match["folder"] as? String, let id = match["name"] as? String else { continue }
+            result[folder + "|" + id] = (match["piece"] as? [String])?.joined() ?? ""
+        }
+        return result
     }
 
     /// Открывает папку или её сессию. Прежняя работа на ПК не прерывается: харнес доводит её в фоне.
@@ -404,6 +433,8 @@ final class AgentModel {
                 question = asked
                 return false
             }
+            stream += 1
+            connected = false
             self.folder = ChatConfig.text(json["folder"]) ?? folder
             fresh = !resume
             epoch += 1
@@ -435,11 +466,13 @@ final class AgentModel {
         }
     }
 
-    func fork(at entry: Int? = nil) async {
+    func fork(at entry: Int? = nil, edited: String? = nil) async {
         guard let session, !busy else { return }
         var body: [String: Any] = ["session": session, "title": AgentText.forkTitle(title)]
         if let entry { body["at"] = entry }
-        await run { _ = try await $0.json("/api/agent/fork", method: "POST", body: body) }
+        if let edited { body["edited"] = edited }
+        body["expectedSession"] = session
+        if await run({ _ = try await $0.json("/api/agent/fork", method: "POST", body: body) }) { await loadProjects() }
     }
 
     /// По имени сессии: только что начатой в списке проекта ещё нет.
@@ -472,15 +505,82 @@ final class AgentModel {
 
     // MARK: - Работа
 
+    func loadSkills() async {
+        guard let session, app?.preview == nil, let api = app?.api else { return }
+        let account = owner
+        guard let response = try? await api.json("/api/agent/skills"), owner == account,
+              self.session == session, !Task.isCancelled else { return }
+        skills = (response["skills"] as? [[String: Any]] ?? []).compactMap {
+            guard let name = ChatConfig.text($0["name"]) else { return nil }
+            return SlashCommand(name, ChatConfig.text($0["description"]) ?? "Навык проекта", skill: true)
+        }
+    }
+
+    func skill(_ command: SlashCommand, session: String) async {
+        guard ready, self.session == session, !sending else { return }
+        let key = draftKey, account = owner, text = draft
+        sending = true
+        defer { sending = false }
+        let ok = await run { api in
+            let skill = try await api.json("/api/agent/skill?name=" + APIClient.pathSafe(command.name))
+            guard let version = ChatConfig.text(skill["version"]), account == owner, key == draftKey else {
+                throw APIError(status: 409, message: "Навык или сессия изменились.")
+            }
+            _ = try await api.json("/api/agent/skill", method: "POST",
+                body: ["session": session, "name": command.name, "version": version,
+                       "arguments": command.argument, "approve": true])
+        }
+        if ok, draftKey == key, draft == text { draft = "" }
+    }
+
+    func rewind(_ item: AgentItem, conversation: Bool, files: Bool, expected: String) async {
+        guard ready, !busy, item.rewind, session == expected else { return }
+        let key = draftKey
+        let ok = await run { api in
+            _ = try await api.json("/api/agent/rewind", method: "POST",
+                body: ["message": item.number, "conversation": conversation, "files": files, "expectedSession": expected])
+        }
+        guard key == draftKey, ok, conversation else { return }
+        recover(item)
+        await bringPictures(item.pictures)
+    }
+
+    private func recover(_ item: AgentItem) {
+        draft = [draft, AgentText.userWords(item.text)].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        for file in item.attachments where !file.id.isEmpty && !documents.contains(where: { $0.remote == file.id }) {
+            documents.append(AgentDocument(name: file.name, remote: file.id))
+        }
+    }
+
+    func exportConversation() {
+        func escape(_ value: String) -> String {
+            value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        var html = "<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>\(escape(title))</title>"
+        html += "<style>body{font:17px/1.5 system-ui;max-width:42em;margin:2em auto;padding:0 1em}p{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>\(escape(title))</h1>"
+        for item in feed.items where item.kind != "reasoning" {
+            let role = item.kind == "user" ? "Вы" : item.isCall ? "Шаг" : "Агент"
+            let words = item.isCall ? item.title : item.kind == "user" ? AgentText.userWords(item.text) : item.text
+            let content = ([words] + item.attachments.map(\.name) + item.findings).joined(separator: "\n")
+            if !content.isEmpty { html += "<p><b>\(role)</b><br>\(escape(content))</p>" }
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Selene-\(UUID().uuidString).html")
+        do {
+            try Data((html + "</html>").utf8).write(to: url, options: [.atomic, .completeFileProtection])
+            ChatShare.present(items: [url])
+        } catch { problem = "Не удалось подготовить файл." }
+    }
+
     var canSend: Bool {
-        ready && !sending && !tuning && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pictures.isEmpty)
+        ready && !sending && !tuning && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pictures.isEmpty || !documents.isEmpty)
     }
 
     /// Сообщение агенту. Во время работы оно встаёт в очередь харнеса.
     func send() async {
         guard canSend, let status else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sent = pictures
+        let sent = pictures, files = documents
         let key = draftKey
         sending = true
         defer { sending = false }
@@ -488,6 +588,23 @@ final class AgentModel {
         let done = await run { api in
             if pinStyle { _ = try await api.json("/api/agent/style", method: "POST", body: ["style": "classic"]) }
             var body: [String: Any] = ["text": text, "expectedSession": status.session]
+            var ids: [String] = []
+            for doc in files {
+                guard draftKey == key, self.session == status.session else { throw CancellationError() }
+                if let remote = doc.remote { ids.append(remote); continue }
+                guard let file = doc.file else { throw APIError.unreachable }
+                let access = file.startAccessingSecurityScopedResource()
+                defer { if access { file.stopAccessingSecurityScopedResource() } }
+                let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size <= 1_073_741_824 else { throw APIError(status: 413, message: "Размер файла больше 1 ГБ.") }
+                let reply = try await api.upload("/api/agent/attach?name=" + APIClient.pathSafe(doc.name),
+                                                 contentType: "application/octet-stream", file: file)
+                guard let id = ChatConfig.text(reply["id"]) else { throw APIError.unreachable }
+                ids.append(id)
+                if let index = documents.firstIndex(where: { $0.id == doc.id }) { documents[index].remote = id }
+            }
+            guard draftKey == key, self.session == status.session else { throw CancellationError() }
+            if !ids.isEmpty { body["files"] = ids }
             if !sent.isEmpty {
                 body["images"] = sent.enumerated().map { ["name": "картинка-\($0.offset + 1)", "data": $0.element.data.base64EncodedString()] }
             }
@@ -496,6 +613,7 @@ final class AgentModel {
         guard done else { return }
         // Пока сообщение уходило, могли дописать новое или сменить сессию.
         if key == draftKey, draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+        documents.removeAll { item in files.contains { $0.id == item.id } }
         pictures.removeAll { item in sent.contains { $0.id == item.id } }
     }
 
@@ -519,8 +637,8 @@ final class AgentModel {
     private func takeBack(_ item: AgentItem, session: String) async -> [String] {
         guard await run({ _ = try await $0.json("/api/agent/withdraw", method: "POST", body: ["message": item.number, "expectedSession": session]) })
         else { return [] }
-        let words = AgentText.userWords(item.text)
-        draft = [draft, words].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        guard self.session == session else { return [] }
+        recover(item)
         return item.pictures
     }
 
@@ -577,17 +695,36 @@ final class AgentModel {
         await choose(model: model == status.model ? nil : model, effort: effort)
     }
 
-    func compact() async { await run { _ = try await $0.json("/api/agent/compact", method: "POST", body: ["focus": ""], timeout: 60) } }
+    func canContinue(_ item: AgentItem) -> Bool {
+        feed.items.last(where: { $0.kind != "note" })?.id == item.id
+    }
+
+    func resumeTurn() async {
+        guard ready, !busy, let session else { return }
+        await run { _ = try await $0.json("/api/agent/go_on", method: "POST", body: ["expectedSession": session]) }
+    }
+
+    @discardableResult
+    func compact(focus: String = "") async -> Bool {
+        guard ready, !busy, status?.compacting != true, let session else { return false }
+        return await run {
+            _ = try await $0.json("/api/agent/compact", method: "POST", body: ["focus": focus, "expectedSession": session], timeout: 60)
+        }
+    }
 
     /// Модель начинает с пустого разговора, сессия и правила проекта остаются.
-    func clearContext() async { await run { _ = try await $0.json("/api/agent/fresh", method: "POST", body: [:]) } }
+    func clearContext() async {
+        guard ready, !busy, let session else { return }
+        await run { _ = try await $0.json("/api/agent/fresh", method: "POST", body: ["expectedSession": session]) }
+    }
 
     func undo(force: Bool) async { await run { _ = try await $0.json("/api/agent/undo", method: "POST", body: ["force": force], timeout: 60) } }
 
     func stopJob(_ job: AgentJob) async { await run { _ = try await $0.json("/api/agent/background_stop", method: "POST", body: ["id": job.id]) } }
 
     func picture(_ blob: String) async -> Data? {
-        try? await app?.api?.data("/api/agent/picture/" + APIClient.pathSafe(blob))
+        if app?.preview != nil, blob == "preview.beacon" { return UIImage(named: "StudioBeacon")?.pngData() }
+        return try? await app?.api?.data("/api/agent/picture/" + APIClient.pathSafe(blob))
     }
 
     @discardableResult
@@ -627,6 +764,17 @@ final class AgentModel {
                                      "models": ["claude-opus-5-6"], "efforts": ["low", "medium", "high"], "context": 48_000, "contextWindow": 200_000,
                                      "branch": "main"]
         known = true
+        if ProcessInfo.processInfo.arguments.contains("--sample-art") {
+            var art = status
+            art["busy"] = false
+            receive(["type": "snapshot", "status": art, "items": [
+                ["id": "u1", "kind": "user", "text": "Иллюстрация обложки"],
+                ["id": "c2.0", "kind": "call", "name": "make_image", "state": "ok", "pictures": [["blob": "preview.beacon"]]],
+                ["id": "e3", "kind": "end", "text": "Готово.", "turn": 1],
+            ] as [[String: Any]]])
+            flush()
+            return
+        }
         if scene == .agentTrust {
             question = AgentQuestion(["folder": "D:\\projects\\Погода", "trusted": false, "instructions": "# Правила\n\n- Тесты: npm test\n- Не трогать папку data"])
         }
@@ -677,6 +825,8 @@ final class AgentModel {
         let first = draftKey.isEmpty && !draft.isEmpty
         draftKey = key
         pictures = []
+        documents = []
+        skills = []
         if first { keepDraft() } else { draft = Self.drafts.first { $0["key"] == key }?["text"] ?? "" }
     }
 

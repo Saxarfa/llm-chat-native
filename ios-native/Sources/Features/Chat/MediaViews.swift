@@ -896,6 +896,11 @@ struct ImageViewer: View {
 
     private func load() async {
         switch item.source {
+        case .agentPicture(_, let bytes):
+            let full = await Task.detached(priority: .userInitiated) {
+                ImageStore.downsample(bytes, maxPixel: 4096)
+            }.value
+            if let full, !Task.isCancelled { set(full) }
         case .attachment(let key):
             if let loaded = await model.attachmentImage(key, thumb: false) { set(loaded) }
         case .art(let id):
@@ -971,6 +976,7 @@ struct ImageViewer: View {
         saving = true
         defer { saving = false }
         var original: Data?
+        if case .agentPicture(_, let bytes) = item.source { original = bytes }
         if case .art(let first) = item.source {
             original = await model.artFile(shownArt ?? first)
             guard original != nil else {

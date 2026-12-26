@@ -52,7 +52,7 @@ struct StudioFreeTranslator: View {
     private var action: some View {
         if request != nil {
             HStack {
-                AtomIndicator(size: 18, orbits: true)
+                MoonIndicator(size: 18)
                 WaveText(text: "Перевожу…", size: 15, color: Theme.muted)
                 Spacer()
                 Button("Отмена") { request = nil }

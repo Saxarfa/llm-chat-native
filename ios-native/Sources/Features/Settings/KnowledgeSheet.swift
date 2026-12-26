@@ -302,8 +302,8 @@ private struct LibraryView: View {
                             .lineLimit(2)
                         HStack(spacing: 6) {
                             if document.working {
-                                // Документ разбирается — как все статусы: «Атом» с орбитами и волна.
-                                AtomIndicator(size: 14, orbits: true)
+                                // Документ разбирается — как все статусы: Луна и волна.
+                                MoonIndicator(size: 14)
                                 WaveText(text: document.statusText, size: 13, color: Theme.subtle)
                             } else {
                                 Text(document.statusText)

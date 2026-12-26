@@ -1,10 +1,11 @@
 import PhotosUI
+import UniformTypeIdentifiers
 import SwiftUI
 
-/// «Агент» ПК на телефоне: та же сессия, что открыта на компьютере.
+/// «Агент» ПК на телефоне: общая история проектов, свой выбор сессии.
 struct AgentScreen: View {
     enum Panel: String, Identifiable {
-        case sessions, model, folders
+        case sessions, model, folders, context, tree, preferences
         var id: String { rawValue }
     }
 
@@ -18,6 +19,9 @@ struct AgentScreen: View {
     @State private var renaming = false
     @State private var name = ""
     @State private var deleting = false
+    @State private var clearSession: String?
+    @State private var requestedSkill: SlashCommand?
+    @State private var skillSession = ""
 
     /// Поток идёт, только пока экран открыт и приложение впереди; открытая отсюда папка начинает его заново.
     private var streamKey: String { "\(scenePhase == .active)-\(model.agent.epoch)" }
@@ -45,7 +49,7 @@ struct AgentScreen: View {
         .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: feed) {
             if agent.folder != nil, !agent.denied {
                 VStack(spacing: 0) {
-                    AgentComposer(focused: $focused) { open(.model) }
+                    AgentComposer(focused: $focused, onModel: { open(.model) }, onCommand: command)
                     if !focused { SectionBar().transition(.opacity) }
                 }
                 .animation(Theme.keyboardMorph, value: focused)
@@ -74,6 +78,9 @@ struct AgentScreen: View {
                 switch panel {
                 case .sessions: AgentSessionsSheet { self.panel = .folders }
                 case .model: AgentModelSheet()
+                case .context: AgentContextSheet().id(agent.session)
+                case .tree: AgentTreeSheet()
+                case .preferences: AgentPreferencesSheet()
                 case .folders: AgentFoldersSheet()
                 }
             }
@@ -81,12 +88,29 @@ struct AgentScreen: View {
             .presentationBackground(Theme.sheet)
             .presentationCornerRadius(Radius.panel)
         }
+        .onChange(of: agent.showFolders) { _, show in
+            if show { agent.showFolders = false; panel = .folders }
+        }
         .onChange(of: agent.question) { _, question in
             if question == nil { asked = nil } else if panel == nil { asked = question } else { panel = nil }
         }
         .sheet(item: $asked, onDismiss: { agent.question = nil }) { question in
             AgentTrustSheet(question: question)
         }
+        .task(id: agent.session) { await agent.loadSkills() }
+        .confirmationDialog("Очистить контекст? Правила проекта сохранятся.",
+                            isPresented: Binding(get: { clearSession != nil }, set: { if !$0 { clearSession = nil } }),
+                            titleVisibility: .visible, presenting: clearSession) { session in
+            Button("Очистить", role: .destructive) {
+                if agent.session == session { Task { await agent.clearContext() } }
+            }
+            Button("Отмена", role: .cancel) {}
+        }
+        .alert("Запустить навык проекта?", isPresented: Binding(get: { requestedSkill != nil },
+               set: { if !$0 { requestedSkill = nil } }), presenting: requestedSkill) { skill in
+            Button("Запустить") { Task { await agent.skill(skill, session: skillSession) } }
+            Button("Отмена", role: .cancel) {}
+        } message: { skill in Text(skill.id + "\n" + skill.label) }
         .alert("Название сессии", isPresented: $renaming) {
             TextField("", text: $name)
             Button("Сохранить") { rename() }
@@ -118,7 +142,7 @@ struct AgentScreen: View {
         return HStack(spacing: 8) {
             CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
             if agent.folder != nil, agent.started {
-                Button { open(.sessions) } label: {
+                Button { onMenu() } label: {
                     Text(agent.title)
                         .font(.system(size: TextSize.body, weight: .semibold))
                         .foregroundStyle(Theme.ink)
@@ -138,6 +162,7 @@ struct AgentScreen: View {
                 capsule
             } else if !agent.denied {
                 Menu {
+                    Button("Указания и память", icon: "doc.text") { open(.preferences) }
                     Button("Все сессии", icon: "text.bubble") { open(.sessions) }
                     Button("Открыть папку", icon: "folder") { open(.folders) }
                 } label: {
@@ -158,17 +183,12 @@ struct AgentScreen: View {
         let agent = model.agent
         let locked = !agent.ready || agent.busy
         return HStack(spacing: 0) {
-            // Кольцо контекста: нажатие — сжать или очистить.
-            if let share = agent.status?.share {
-                Menu {
-                    Button("Сжать контекст", icon: "arrow.down.right.and.arrow.up.left") { Task { await agent.compact() } }
-                        .disabled(locked)
-                    Button("Очистить контекст", icon: "eraser") { Task { await agent.clearContext() } }
-                        .disabled(locked || !agent.started)
-                } label: {
-                    HeaderContextRing(share: share)
+            if let status = agent.status {
+                Button { open(.context) } label: {
+                    HeaderContextRing(share: status.share ?? 0, spinning: status.compacting)
                 }
-                .accessibilityLabel("Контекст: \(ContextSheet.percent(share))")
+                .buttonStyle(PressScaleStyle())
+                .accessibilityLabel("Контекст")
                 .accessibilityIdentifier("agent.context")
                 .transition(.opacity)
             }
@@ -176,6 +196,8 @@ struct AgentScreen: View {
                 if let folder = agent.folder {
                     Text(AgentText.folderName(folder) + (agent.status?.branch.map { " · " + $0 } ?? ""))
                 }
+                Button("Указания и память", icon: "doc.text") { open(.preferences) }
+                Button("Дерево сессии", icon: "arrow.triangle.branch") { open(.tree) }
                 Button("Новая сессия", icon: "square.and.pencil") {
                     Haptics.tap()
                     Task { await agent.renew() }
@@ -209,6 +231,64 @@ struct AgentScreen: View {
         }
         .glassChrome(Capsule())
         .animation(Theme.spring, value: agent.status?.share == nil)
+    }
+
+    private func command(_ action: SlashCommand) {
+        let agent = model.agent
+        guard let session = agent.session, let folder = agent.folder, agent.ready else { return }
+        agent.problem = nil
+        let argument = action.argument
+        let input = agent.draft
+        if action.skill {
+            if !input.hasPrefix("/" + action.name) { agent.draft = action.id + " "; return }
+            focused = false
+            Keyboard.hide()
+            skillSession = session
+            requestedSkill = action
+            return
+        }
+        if agent.busy && ["clear", "fork", "compact"].contains(action.name) {
+            agent.problem = "Дождитесь конца ответа или остановите работу."
+            return
+        }
+        if ["model", "thinking"].contains(action.name), !argument.isEmpty {
+            let list = action.name == "model" ? agent.status?.models : agent.status?.efforts
+            guard list?.contains(argument) == true, !agent.busy, !agent.tuning else {
+                agent.problem = "Этот вариант сейчас недоступен."
+                return
+            }
+        }
+        if action.name == "copy" && agent.lastAnswer.isEmpty {
+            agent.problem = "Пока нет готового ответа."
+            return
+        }
+        focused = false
+        Keyboard.hide()
+        agent.draft = ""
+        switch action.name {
+        case "new": Task { await agent.renew() }
+        case "clear": clearSession = session
+        case "fork": Task { await agent.fork() }
+        case "tree": open(.tree)
+        case "context": open(.context)
+        case "name":
+            if argument.isEmpty { name = agent.title; renaming = true }
+            else { Task { await agent.rename(session, in: folder, to: argument) } }
+        case "copy": UIPasteboard.general.string = agent.lastAnswer; Haptics.success()
+        case "export": agent.exportConversation()
+        case "compact":
+            Task {
+                guard agent.session == session else { return }
+                if !(await agent.compact(focus: argument)), agent.session == session, agent.draft.isEmpty {
+                    agent.draft = input
+                }
+            }
+        case "model", "thinking":
+            if argument.isEmpty { open(.model) }
+            else if action.name == "model" { Task { await agent.choose(model: argument) } }
+            else { Task { await agent.choose(effort: argument) } }
+        default: break
+        }
     }
 
     private func rename() {
@@ -311,7 +391,7 @@ struct AgentScreen: View {
                 }
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if agent.running.contains(item.session.id) { AtomIndicator(size: 16, orbits: true) }
+                if agent.running.contains(item.session.id) { MoonIndicator(size: 16) }
             }
             .frame(minHeight: 72)
             .contentShape(Rectangle())
@@ -360,12 +440,18 @@ private struct AgentComposer: View {
     @Environment(AppModel.self) private var model
     @Binding var focused: Bool
     let onModel: () -> Void
+    let onCommand: (SlashCommand) -> Void
+    @State private var pickingFiles = false
+    private var commands: [SlashCommand] {
+        let agent = model.agent
+        return SlashCommand.agent(agent.status, skills: agent.skills)
+    }
     @State private var choosing = false
     @State private var picked: [PhotosPickerItem] = []
     @State private var dictation = Dictation()
 
     private var expanded: Bool {
-        focused || dictation.active || !model.agent.draft.isEmpty || !model.agent.pictures.isEmpty
+        focused || dictation.active || !model.agent.draft.isEmpty || !model.agent.pictures.isEmpty || !model.agent.documents.isEmpty
     }
 
     var body: some View {
@@ -394,6 +480,10 @@ private struct AgentComposer: View {
                     Task { await agent.withdraw(item) }
                 }
             }
+            if agent.draft.first == "/", focused {
+                let choices = SlashCommand.suggestions(agent.draft, from: commands)
+                if !choices.isEmpty { CommandMenu(commands: choices, choose: onCommand) }
+            }
             card(expanded: expanded)
         }
         .padding(.horizontal, expanded ? 7 : 16)
@@ -403,6 +493,14 @@ private struct AgentComposer: View {
         .animation(AgentMotion.appear, value: agent.status?.queued.count)
         .animation(AgentMotion.appear, value: agent.status?.jobs.count)
         .animation(AgentMotion.appear, value: agent.pictures)
+        .animation(Theme.appear, value: agent.draft.first == "/")
+        .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else { return }
+            for url in urls {
+                guard agent.documents.count < 20 else { agent.problem = "До 20 файлов за раз."; break }
+                if !url.hasDirectoryPath { agent.documents.append(.init(name: url.lastPathComponent, file: url)) }
+            }
+        }
         .animation(Theme.keyboardMorph, value: expanded)
         .animation(Theme.keyboardMorph, value: focused)
         .onChange(of: agent.session) { _, _ in dictation.stop() }
@@ -420,6 +518,26 @@ private struct AgentComposer: View {
         let agent = model.agent
         let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : Radius.composer, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
+            if !agent.documents.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(agent.documents) { file in
+                            Button {
+                                agent.documents.removeAll { $0.id == file.id }
+                            } label: {
+                                HStack {
+                                    Text(file.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
+                                    LineIcon("xmark", size: IconSize.inline)
+                                }
+                                .font(.system(size: TextSize.note)).foregroundStyle(Theme.ink)
+                                .padding(10).background(Theme.fill, in: Capsule())
+                            }
+                        }
+                    }.noScrollToTop()
+                }
+                .padding(.horizontal, 12).padding(.top, 10)
+                .modifier(DrawerFreeZone())
+            }
             if !agent.pictures.isEmpty { pictures }
             // Одно и то же поле в обоих видах (меняются только отступы) — фокус не теряется.
             ZStack(alignment: .bottom) {
@@ -451,8 +569,17 @@ private struct AgentComposer: View {
     private func controls(expanded: Bool) -> some View {
         let agent = model.agent
         return HStack(spacing: 8) {
-            round("plus", label: "Добавить картинки", ink: Theme.ink, face: Theme.capsuleControl) { choosing = true }
-                .disabled(agent.pictures.count >= AgentModel.pictureLimit)
+            Menu {
+                Button("Фото", icon: "photo") { choosing = true }
+                    .disabled(agent.pictures.count >= AgentModel.pictureLimit)
+                Button("Файлы", icon: "doc.text") { pickingFiles = true }.disabled(agent.documents.count >= 20)
+                Button("Команды", icon: "terminal") { agent.draft = "/"; focused = true }
+                    .disabled(!agent.draft.isEmpty)
+            } label: {
+                LineIcon("plus", size: IconSize.action).foregroundStyle(Theme.ink)
+                    .frame(width: 36, height: 36).background(Theme.capsuleControl, in: Circle())
+            }
+            .accessibilityLabel("Добавить")
             if expanded { modelButton.transition(.opacity) }
             Spacer(minLength: 0)
             round(dictation.active ? "waveform" : "mic", label: dictation.active ? "Остановить диктовку" : "Диктовка",
@@ -575,6 +702,11 @@ private struct AgentComposer: View {
     private func submit() {
         // Поздний итог диктовки вернул бы отправленное в поле.
         dictation.cancel()
+        let input = model.agent.draft
+        if input.first == "/" {
+            if let action = SlashCommand.parse(input, from: commands) { onCommand(action); return }
+            if input == "/" || !SlashCommand.suggestions(input, from: commands).isEmpty { return }
+        }
         focused = false
         Keyboard.hide()
         Task { await model.agent.send() }
@@ -582,11 +714,12 @@ private struct AgentComposer: View {
 
     private func add(_ items: [PhotosPickerItem]) async {
         let agent = model.agent
+        let session = agent.session
         for item in items {
             do {
                 guard let raw = try await item.loadTransferable(type: Data.self) else { continue }
                 let data = try StudioFile.picture(raw).data
-                guard agent.pictures.count < AgentModel.pictureLimit else { return }
+                guard agent.session == session, agent.pictures.count < AgentModel.pictureLimit else { return }
                 agent.pictures.append(AgentModel.AgentPicture(data: data))
             } catch {
                 agent.problem = (error as? APIError)?.message ?? "Не удалось загрузить фото из галереи."

@@ -181,14 +181,19 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// Отправка файла телом запроса как есть (документ в базу знаний).
-    func upload(_ path: String, data body: Data, contentType: String) async throws -> [String: Any] {
+    func upload(_ path: String, data body: Data = Data(), contentType: String, file: URL? = nil) async throws -> [String: Any] {
         var request = try makeRequest(path, method: "POST", json: nil)
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 180
         let data: Data
         let status: Int
         do {
-            let (payload, response) = try await session.upload(for: request, from: body)
+            let (payload, response): (Data, URLResponse)
+            if let file {
+                (payload, response) = try await session.upload(for: request, fromFile: file)
+            } else {
+                (payload, response) = try await session.upload(for: request, from: body)
+            }
             data = payload
             status = (response as? HTTPURLResponse)?.statusCode ?? 0
         } catch {

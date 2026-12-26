@@ -1,4 +1,3 @@
-import QuickLook
 import SwiftUI
 
 /// Лента сессии агента. Идёт за новым, пока человек сам у её конца.
@@ -235,7 +234,7 @@ private struct AgentStatusLine: View {
 
     private func line(_ phase: String) -> some View {
         HStack(spacing: FeedMetrics.statusSpacing) {
-                AtomIndicator(size: FeedMetrics.statusLine, orbits: true)
+                MoonIndicator(size: FeedMetrics.statusLine)
                 ZStack(alignment: .leading) {
                     WaveText(text: phase)
                         .id(phase)
@@ -278,7 +277,13 @@ private struct AgentBlockView: View {
     private func content(_ item: AgentItem) -> some View {
         switch item.kind {
         case "user": AgentUserMessage(item: item)
-        case "text": MarkdownView(blocks: model.agent.markdown(item))
+        case "text":
+            MarkdownView(blocks: model.agent.markdown(item))
+            if !item.pictures.isEmpty { AgentPictures(blobs: item.pictures) }
+        case "findings":
+            ForEach(Array(item.findings.enumerated()), id: \.offset) { _, finding in
+                AgentNote(text: finding, bad: false)
+            }
         case "summary": AgentSummary(item: item)
         case "question":
             if item.state == "run" { AgentAskForm(item: item) } else { answered(item) }
@@ -298,6 +303,10 @@ private struct AgentBlockView: View {
 }
 
 private struct AgentUserMessage: View {
+    @State private var editing = false
+    @State private var edited = ""
+    @State private var rewindSession: String?
+    @State private var editingSession: String?
     @Environment(AppModel.self) private var model
     let item: AgentItem
 
@@ -306,6 +315,12 @@ private struct AgentUserMessage: View {
         let words = AgentText.userWords(item.text)
         VStack(alignment: .trailing, spacing: 8) {
             if !item.pictures.isEmpty { AgentPictures(blobs: item.pictures) }
+            ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, file in
+                Label(file.name, line: "doc.text", size: IconSize.inline)
+                    .font(.system(size: TextSize.note)).foregroundStyle(Theme.ink)
+                    .lineLimit(1).truncationMode(.middle).padding(12)
+                    .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.control))
+            }
             if !words.isEmpty {
                 Text(words)
                     .font(.system(size: TextSize.reading))
@@ -316,12 +331,59 @@ private struct AgentUserMessage: View {
                     .padding(.vertical, 10)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
                     .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
-                    .contextMenu {
-                        Button("Скопировать", icon: "doc.on.doc") { UIPasteboard.general.string = words }
-                        Button("Новая ветка отсюда", icon: "arrow.triangle.branch") { Task { await agent.fork(at: item.number) } }
-                            .disabled(!agent.ready || agent.busy)
-                    }
             }
+        }
+        .contextMenu {
+            if !words.isEmpty { Button("Скопировать", icon: "doc.on.doc") { UIPasteboard.general.string = words } }
+            if item.editable {
+                Button("Изменить в новой ветке", icon: "pencil") {
+                    edited = words
+                    editingSession = agent.session
+                    editing = true
+                }
+                .disabled(!agent.ready || agent.busy)
+            }
+            Button("Новая ветка отсюда", icon: "arrow.triangle.branch") { Task { await agent.fork(at: item.number) } }
+                .disabled(!agent.ready || agent.busy)
+            if item.rewind {
+                Button("Вернуться к сообщению", icon: "clock") { rewindSession = agent.session }
+                    .disabled(!agent.ready || agent.busy)
+            }
+        }
+        .sheet(isPresented: $editing) {
+            VStack {
+                SheetHeader(title: "Изменить в новой ветке")
+                TextEditor(text: $edited).scrollContentBackground(.hidden)
+                    .foregroundStyle(Theme.ink).padding(.horizontal, 16)
+                Button("Отправить в новой ветке") {
+                    let value = edited
+                    editing = false
+                    Task {
+                        if editingSession == agent.session { await agent.fork(at: item.number, edited: value) }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || agent.busy)
+                .padding(.bottom, 18)
+            }
+            .presentationBackground(Theme.sheet)
+            .presentationDetents([.medium, .large])
+        }
+        .confirmationDialog("Вернуться к состоянию до сообщения?",
+                            isPresented: Binding(get: { rewindSession != nil }, set: { if !$0 { rewindSession = nil } }),
+                            titleVisibility: .visible, presenting: rewindSession) { session in
+            Button("Только разговор", role: .destructive) {
+                Task { await agent.rewind(item, conversation: true, files: false, expected: session) }
+            }
+            Button("Только файлы", role: .destructive) {
+                Task { await agent.rewind(item, conversation: false, files: true, expected: session) }
+            }
+            Button("Разговор и файлы", role: .destructive) {
+                Task { await agent.rewind(item, conversation: true, files: true, expected: session) }
+            }
+            Button("Отмена", role: .cancel) {}
+        } message: { _ in
+            Text("Восстановление файлов отменит правки агента с этого сообщения. При возврате разговора последующие ответы исчезнут из сессии.")
         }
         .padding(.leading, 44)
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -434,8 +496,13 @@ private struct AgentSteps: View {
                         .padding(.leading, 28)
                         .transition(.opacity)
                 }
+                if !open {
+                    let pictures = steps.filter { $0.id != active?.id }.flatMap(\.pictures)
+                    if !pictures.isEmpty { AgentPictures(blobs: pictures) }
+                }
             }
         }
+        .animation(AgentMotion.appear, value: open)
         .onAppear { if model.preview == .agentSteps { open = true } }
     }
 }
@@ -448,10 +515,10 @@ private struct AgentStep: View {
     var body: some View {
         let failure = step.failure
         VStack(alignment: .leading, spacing: 6) {
-            AgentFoldRow(symbol: failure == nil ? step.symbol : "exclamationmark.triangle", title: step.title, detail: failure ?? "",
+            AgentFoldRow(symbol: failure == nil ? step.symbol : "exclamationmark.triangle", title: step.title, detail: failure ?? step.time,
                          bad: failure != nil, added: step.files.reduce(0) { $0 + $1.added }, removed: step.files.reduce(0) { $0 + $1.removed },
                          mono: !step.command.isEmpty && step.title.lowercased() != step.note.lowercased(), active: step.running, open: open) { open.toggle() }
-            if step.running, !open { AgentTail(id: step.id, lines: 3, delay: 1).transition(.opacity) }
+            if step.running, !open { AgentTail(id: step.id, helper: step.isHelper, lines: 3, delay: 1).transition(.opacity) }
             if open { details(failure).transition(.opacity) }
             if !step.pictures.isEmpty { AgentPictures(blobs: step.pictures) }
         }
@@ -465,9 +532,9 @@ private struct AgentStep: View {
                 ForEach(step.files) { AgentDiff(file: $0) }
                 if step.moved.count == 2 { AgentNote(text: step.moved[0] + " → " + step.moved[1]) }
                 if step.running {
-                    AgentTail(id: step.id, lines: 40)
+                    AgentTail(id: step.id, helper: step.isHelper, lines: 40)
                 } else if !step.printed.isEmpty, step.files.isEmpty || failure != nil || !step.command.isEmpty {
-                    AgentCode(text: AgentText.tail(step.printed))
+                    AgentCode(text: AgentText.tail(step.isHelper ? AgentText.helperSteps(step.printed) : step.printed))
                 }
         }
         .padding(.bottom, 8)
@@ -478,13 +545,15 @@ private struct AgentStep: View {
 private struct AgentTail: View {
     @Environment(AppModel.self) private var model
     let id: String
+    let helper: Bool
     let lines: Int
     /// Быстрая команда кончается раньше, чем её вывод успел бы мелькнуть.
     var delay = 0.0
     @State private var late = false
 
     var body: some View {
-        let text = model.agent.live.outputs[id] ?? ""
+        let raw = model.agent.live.outputs[id] ?? ""
+        let text = helper ? AgentText.helperSteps(raw) : raw
         let shown = !text.isEmpty && (late || delay == 0)
         ZStack(alignment: .topLeading) {
             if shown { AgentCode(text: AgentText.lastLines(text, lines)).transition(.opacity) }
@@ -579,6 +648,10 @@ private struct AgentTurnEnd: View {
         VStack(alignment: .leading, spacing: 8) {
             if item.text != "Готово." { AgentNote(text: stopped ? "Остановлено" : item.text, bad: item.bad && !stopped) }
             if !item.files.isEmpty { changes }
+            if item.bad, agent.canContinue(item) {
+                Button("Продолжить") { Task { await agent.resumeTurn() } }
+                    .disabled(!agent.ready || agent.busy)
+            }
             HStack(spacing: 4) {
                 if !answer.isEmpty { CopyButton(text: answer, label: "Скопировать ответ", compact: true) }
                 Button { Task { await agent.fork(at: item.number) } } label: {
@@ -768,46 +841,57 @@ private struct AgentPictures: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(Array(blobs.enumerated()), id: \.offset) { _, blob in AgentPictureView(blob: blob) }
+                ForEach(Array(blobs.enumerated()), id: \.offset) { _, blob in AgentPictureView(blob: blob, single: blobs.count == 1).id(blob) }
             }
             .noScrollToTop()
         }
-        .fixedSize(horizontal: blobs.count < 3, vertical: false)
+        .fixedSize(horizontal: blobs.count == 1, vertical: false)
+        .modifier(DrawerFreeZone(leadingGap: 30))
     }
 }
 
 private struct AgentPictureView: View {
     @Environment(AppModel.self) private var model
     let blob: String
+    let single: Bool
     @State private var image: UIImage?
-    @State private var file: URL?
-    @State private var opened: URL?
+    @State private var bytes: Data?
+    @State private var probe = FrameProbe()
+    @State private var failed = false
+    @State private var retry = 0
 
     var body: some View {
         Button {
-            guard !DrawerSwipe.blocksTaps, let file else { return }
-            opened = file
+            guard !DrawerSwipe.blocksTaps else { return }
+            if failed { retry += 1; return }
+            guard let bytes, let image else { return }
+            Keyboard.hide()
+            model.viewer = ViewerItem(source: .agentPicture(blob, bytes),
+                                      origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.control, image: image))
         } label: {
             Theme.fill
                 .overlay {
                     if let image { Image(uiImage: image).resizable().scaledToFill().transition(.opacity) }
+                    else if failed { Text("Повторить").foregroundStyle(Theme.muted) }
+                    else { MoonIndicator(size: 24) }
                 }
                 .animation(AgentMotion.appear, value: image == nil)
-                .frame(width: 132, height: 132)
+                .frame(width: single ? 212 : 132, height: single ? 194 : 132)
+                .frameProbe(probe)
                 .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         }
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel("Открыть картинку")
-        .quickLookPreview($opened)
-        .task(id: blob) {
-            guard image == nil, let data = await model.agent.picture(blob) else { return }
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("agent-" + APIClient.pathSafe(blob) + "." + (ImageStore.fileExtension(data) ?? "png"))
-            image = await Task.detached(priority: .utility) {
-                try? data.write(to: url, options: .atomic)
-                return ImageStore.downsample(data, maxPixel: 420)
-            }.value
-            file = url
+        .accessibilityIdentifier("agent.picture")
+        .task(id: retry) {
+            guard image == nil else { return }
+            failed = false
+            guard let data = await model.agent.picture(blob) else { failed = !Task.isCancelled; return }
+            let thumb = await Task.detached(priority: .utility) { ImageStore.downsample(data, maxPixel: 720) }.value
+            guard !Task.isCancelled else { return }
+            bytes = data
+            image = thumb
+            failed = thumb == nil
         }
     }
 }

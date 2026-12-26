@@ -319,6 +319,8 @@ struct AppearancePicker: View {
                                     .strokeBorder(selected ? Theme.accent : Theme.line, lineWidth: selected ? 1.5 : 1)
                             )
                         Text(option.title)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
                             .font(.system(size: TextSize.note, weight: selected ? .medium : .regular))
                             .foregroundStyle(selected ? Theme.accent : Theme.muted)
                     }
@@ -346,15 +348,17 @@ private struct AppearanceSample: View {
             switch option {
             case .light:
                 Color(hex: 0xF7F5F0)
+            case .oled:
+                Color.black
             case .dark:
-                Color(hex: 0x151515)
+                Color(hex: 0x181818)
             case .system:
                 Color(hex: 0x151515)
                 Color(hex: 0xF7F5F0)
                     .clipShape(Diagonal())
             }
             VStack(alignment: .leading, spacing: 5) {
-                Capsule().frame(width: 34, height: 3)
+                Capsule().frame(maxWidth: 34).frame(height: 3)
                 Capsule().frame(width: 22, height: 3)
                 Spacer()
                 HStack {

@@ -32,7 +32,16 @@ struct MainView: View {
 
                 // Шторка и экраны получают постоянные `DrawerAction`, а не свежие замыкания: так на каждом кадре
                 // свайпа (новый `dragX`) их тела не считаются заново целиком (аудит 20.11.2026).
-                SidebarView(onClose: close)
+                Group {
+                    if model.screen == .agent {
+                        AgentSessionsSheet(onFolders: {
+                            close()
+                            model.agent.showFolders = true
+                        }, onClose: close, visible: isOpen)
+                    } else {
+                        SidebarView(onClose: close)
+                    }
+                }
                     .frame(width: width)
                     // Закрываясь, меню чуть уезжает влево и гаснет (вход в чат «Навстречу», 18.11.2026);
                     // от хода карточки, поэтому так же ведёт себя и под пальцем. Гаснет под слоем цвета
@@ -145,7 +154,7 @@ struct MainView: View {
             isOpen = open
             dragX = 0
         }
-        if open {
+        if open && model.screen != .agent {
             Task { await model.refreshChats() }
         }
     }
@@ -210,8 +219,8 @@ extension EnvironmentValues {
     /// Шторку ведут пальцем или она ещё доезжает. Для `Menu`: его открытие не перехватить проверкой
     /// `DrawerSwipe.blocksTaps` в действии, поэтому на это время меню выключается (`.disabled`).
     @Entry var drawerSwiping = false
-    /// Вид сейчас не видно (закрытая шторка лежит под чатом): «Атом», волна и живой фон не перерисовываются
-    /// впустую — раньше «Атом» у «Студии картинок» крутился под чатом всю генерацию (аудит 20.11.2026).
+    /// Вид сейчас не видно (закрытая шторка лежит под чатом): Луна, волна и живой фон не перерисовываются
+    /// впустую — раньше Луна у «Студии картинок» двигалась под чатом всю генерацию (аудит 20.11.2026).
     @Entry var motionPaused = false
 }
 

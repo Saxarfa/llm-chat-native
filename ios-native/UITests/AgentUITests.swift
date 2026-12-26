@@ -61,6 +61,56 @@ final class AgentUITests: XCTestCase {
         snap("ui-agent-03-typing")
     }
 
+    func testSlideAndRelease() {
+        let app = launch("chat")
+        let chat = element(app, "tab.chat")
+        XCTAssertTrue(chat.waitForExistence(timeout: 10))
+        let studio = element(app, "tab.studio")
+        let workspace = element(app, "tab.workspace")
+        let middle = CGVector(dx: 0.5, dy: 0.5)
+        workspace.coordinate(withNormalizedOffset: middle).press(forDuration: 0.45, thenDragTo: studio.coordinate(withNormalizedOffset: middle))
+        XCTAssertTrue(element(app, "studio.prompt").waitForExistence(timeout: 8))
+        XCTAssertTrue(studio.isSelected)
+    }
+
+    func testAgentDrawerAndCommands() {
+        let app = launch("agent")
+        let title = element(app, "agent.sessions")
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        title.tap()
+        XCTAssertTrue(element(app, "agent.search").waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["График температуры"].exists)
+        snap("ui-agent-drawer")
+        app.buttons["Закрыть"].firstMatch.tap()
+        sleep(1)
+        app.staticTexts["Задача для агента"].firstMatch.tap()
+        app.skipKeyboardTip()
+        element(app, "agent.input").typeText("/con")
+        let context = element(app, "command.context")
+        XCTAssertTrue(context.waitForExistence(timeout: 6))
+        snap("ui-agent-commands")
+        context.tap()
+        XCTAssertTrue(app.staticTexts["Занято токенов"].waitForExistence(timeout: 8))
+        snap("ui-agent-context")
+    }
+
+    func testAgentPicture() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview=agent", "--sample-art"]
+        app.launch()
+        let picture = element(app, "agent.picture")
+        XCTAssertTrue(picture.waitForExistence(timeout: 10))
+        sleep(1)
+        snap("ui-agent-art")
+        picture.tap()
+        let close = element(app, "viewer.close")
+        XCTAssertTrue(close.waitForExistence(timeout: 6))
+        snap("ui-agent-viewer")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(picture.isHittable)
+    }
+
     func testSessionsSheet() {
         let app = launch("agentSessions")
         XCTAssertTrue(app.staticTexts["Тёмная тема"].waitForExistence(timeout: 10))

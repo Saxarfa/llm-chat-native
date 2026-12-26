@@ -224,7 +224,7 @@ struct SidebarView: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if busy {
-                    AtomIndicator(size: 16, orbits: true)
+                    MoonIndicator(size: 16)
                 }
                 if let open {
                     LineIcon("chevron.right", size: IconSize.inline, weight: .semibold)

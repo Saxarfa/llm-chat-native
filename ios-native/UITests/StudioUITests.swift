@@ -118,6 +118,21 @@ final class StudioUITests: XCTestCase {
         XCTAssertFalse(element(app, "studio.stop").exists)
     }
 
+    func testPromptCaret() {
+        let app = launch("studio")
+        let prompt = element(app, "studio.prompt")
+        XCTAssertTrue(prompt.waitForExistence(timeout: 10))
+        let small = prompt.frame.height
+        prompt.tap()
+        app.skipKeyboardTip()
+        XCTAssertTrue(element(app, "studio.thumb").waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(prompt.frame.height, small + 60)
+        prompt.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 3, dy: 15)).tap()
+        prompt.typeText("123 ")
+        let typed = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "123 "), evaluatedWith: prompt)
+        wait(for: [typed], timeout: 10)
+    }
+
     /// Промпт → «Создать» → ход генерации → готовый арт на сцене.
     func testGenerateArt() {
         let app = launch("studio")
@@ -125,8 +140,10 @@ final class StudioUITests: XCTestCase {
         XCTAssertTrue(prompt.waitForExistence(timeout: 10))
         prompt.tap()
         app.skipKeyboardTip()
+        // Касание после текста ставит курсор в конец даже в пустой нижней части редактора.
+        XCTAssertTrue(element(app, "studio.thumb").waitForExistence(timeout: 5))
+        prompt.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.9)).tap()
         prompt.typeText(", дракон в облаках")
-        // Набранное — в конце промпта: курсор при фокусе уходит в конец (до 0.16.5 вставал в начало).
         // Медленная машина CI дописывает буквы уже после набора.
         let typed = expectation(for: NSPredicate(format: "value ENDSWITH %@", ", дракон в облаках"), evaluatedWith: prompt)
         wait(for: [typed], timeout: 15)

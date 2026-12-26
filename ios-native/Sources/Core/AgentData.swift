@@ -56,6 +56,11 @@ struct AgentReply: Equatable {
     var json: [String: Any] { ["choices": choices.sorted(), "words": words.trimmingCharacters(in: .whitespacesAndNewlines)] }
 }
 
+struct AgentGiven: Equatable, Identifiable {
+    let id: String
+    let name: String
+}
+
 struct AgentItem: Equatable, Identifiable {
     let id: String
     let kind: String
@@ -69,6 +74,11 @@ struct AgentItem: Equatable, Identifiable {
     var files: [AgentFile] = []
     var moved: [String] = []
     var pictures: [String] = []
+    var attachments: [AgentGiven] = []
+    var findings: [String] = []
+    var rewind = false
+    var editable = false
+    var isHelper: Bool { ["task", "task_work", "Agent", "Task"].contains(name) }
     var questions: [AgentAsk] = []
     var answer = ""
     var time = ""
@@ -94,6 +104,18 @@ struct AgentItem: Equatable, Identifiable {
         files = AgentFile.list(json[kind == "end" ? "changes" : "diff"])
         moved = ChatConfig.dict(json["diff"])["moved"] as? [String] ?? []
         pictures = ((json["pictures"] as? [[String: Any]]) ?? []).compactMap { $0["blob"] as? String }
+        rewind = json["rewind"] as? Bool ?? false
+        editable = json["editable"] as? Bool ?? false
+        attachments = (json["files"] as? [[String: Any]] ?? []).compactMap {
+            guard let name = $0["name"] as? String else { return nil }
+            return AgentGiven(id: $0["id"] as? String ?? "", name: name)
+        }
+        findings = (json["findings"] as? [[String: Any]] ?? []).map {
+            let file = $0["file"] as? String ?? ""
+            let line = AgentText.int($0["line"]).map { ":" + String($0) } ?? ""
+            return [file + line, $0["summary"] as? String ?? "", $0["scenario"] as? String ?? ""]
+                .filter { !$0.isEmpty }.joined(separator: "\n")
+        }
         questions = ((json["questions"] as? [[String: Any]]) ?? []).map { item in
             let options = (item["options"] as? [[String: Any]]) ?? []
             return AgentAsk(question: item["question"] as? String ?? "", options: options.map { $0["label"] as? String ?? "" },
@@ -162,7 +184,8 @@ struct AgentItem: Equatable, Identifiable {
         case "web_search", "web_fetch": return "globe"
         case "browser": return "macwindow"
         case "screenshot", "computer": return "display"
-        case "task": return "person.2"
+        case "make_image": return "photo"
+        case "task", "task_work", "Agent", "Task": return "person.2"
         default: return "wrench"
         }
     }
@@ -184,6 +207,10 @@ struct AgentStatus: Equatable {
     var used = 0
     var limit = 0
     var compacting = false
+    var compactAt = 0
+    var estimated = false
+    var parts: [String: Int] = [:]
+    var servers: [String] = []
     var queued: [AgentItem] = []
     var jobs: [AgentJob] = []
     /// Ход, правки которого можно откатить.
@@ -216,7 +243,19 @@ struct AgentStatus: Equatable {
         func sum(_ values: [String: Any], _ keys: [String]) -> Int { keys.reduce(0) { $0 + (AgentText.int(values[$1]) ?? 0) } }
         let measured = AgentText.int(json["context"]) ?? 0
         let spent = sum(usage, ["input", "cache_read", "cache_write", "output"])
+        estimated = measured <= 0
         used = measured > 0 ? measured : spent > 0 ? spent : sum(parts, ["system", "tools", "project", "messages"])
+        if text("provider") != "claude_code" {
+            servers = (json["mcp"] as? [[String: Any]] ?? []).compactMap {
+                guard let name = ChatConfig.text($0["name"]) else { return nil }
+                let tools = AgentText.int($0["tools"]) ?? 0
+                let total = AgentText.int($0["of"]) ?? tools
+                let summary = ChatConfig.text($0["error"]) ?? "инструментов \(tools) из \(total)"
+                return name + " · " + summary
+            }
+        }
+        self.parts = parts.compactMapValues { AgentText.int($0) }
+        compactAt = AgentText.int(json["compactAt"]) ?? 0
         let window = AgentText.int(json["contextWindow"]) ?? 0
         limit = window > 0 ? window : AgentText.int(json["compactAt"]) ?? 0
     }
@@ -513,12 +552,14 @@ enum AgentText {
     static let tools = ["browser": "Браузер", "read_file": "Чтение", "write_file": "Запись", "edit_file": "Правка", "apply_patch": "Правка",
                         "run_command": "Команда", "list_files": "Папка", "search": "Поиск", "delete_file": "Удаление", "move_file": "Перенос",
                         "web_search": "Поиск в сети", "web_fetch": "Страница", "command_output": "Вывод", "stop_command": "Остановка",
-                        "screenshot": "Снимок экрана", "computer": "Окно", "task": "Подагент"]
+                        "screenshot": "Снимок экрана", "computer": "Окно", "task": "Подагент", "task_work": "Подагент",
+                        "make_image": "Картинка"]
     static let phases = ["run_command": "Выполняет команду", "command_output": "Выполняет команду", "stop_command": "Останавливает команду",
                          "read_file": "Читает файл", "list_files": "Смотрит папку", "search": "Ищет в проекте", "web_search": "Ищет в интернете",
                          "edit_file": "Вносит правки", "write_file": "Вносит правки", "apply_patch": "Вносит правки", "take_files": "Вносит правки",
                          "delete_file": "Удаляет файл", "move_file": "Переносит файл", "web_fetch": "Читает страницу",
-                         "browser": "Работает в браузере", "task": "Запустил подагента", "screenshot": "Делает снимок", "computer": "Работает с окном"]
+                         "browser": "Работает в браузере", "task": "Запустил подагента", "task_work": "Запустил подагента",
+                         "make_image": "Рисует картинку", "screenshot": "Делает снимок", "computer": "Работает с окном"]
     static let efforts = ["low": "Низкий", "medium": "Средний", "high": "Высокий", "xhigh": "Очень высокий", "max": "Максимальный", "ultra": "Ультра"]
 
     static func int(_ raw: Any?) -> Int? { (raw as? NSNumber)?.intValue }
@@ -575,6 +616,28 @@ enum AgentText {
 
     /// Конец длинного вывода: весь он повесил бы раскладку.
     static func tail(_ text: String, limit: Int = 6000) -> String { text.count > limit ? "…\n" + text.suffix(limit) : text }
+
+    static func helperSteps(_ text: String) -> String {
+        let failed = " — не вышло"
+        var steps = [String]()
+        var last = [String: [Int]]()
+        for line in text.split(separator: "\n").map(String.init) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
+            if line.hasSuffix(failed), let i = last[String(line.dropLast(failed.count))]?.popLast() {
+                steps[i] = line
+            } else {
+                last[line, default: []].append(steps.count)
+                steps.append(line)
+            }
+        }
+        var runs = [(line: String, times: Int)]()
+        for step in steps {
+            if runs.last?.line == step {
+                let i = runs.count - 1
+                runs[i].times += 1
+            } else { runs.append((step, 1)) }
+        }
+        return runs.map { $0.times > 1 ? "\($0.line) ×\($0.times)" : $0.line }.joined(separator: "\n")
+    }
 
     static func lastLines(_ text: String, _ count: Int) -> String {
         var lines = text.split(separator: "\n", omittingEmptySubsequences: false)

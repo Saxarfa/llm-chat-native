@@ -908,11 +908,11 @@ private struct LiveAnswerView: View {
         .animation(.easeOut(duration: 0.3), value: live.text.isEmpty)
     }
 
-    /// Модель сейчас рассуждает, и текст рассуждений уже идёт (его строка несёт «Атом»).
+    /// Модель сейчас рассуждает, и текст рассуждений уже идёт (его строка несёт Луна).
     private var working: Bool { live.isThinking && !live.reasoning.isEmpty && !live.stopping }
 }
 
-/// Статус под содержимым ответа — та же строка, что шапка ответа: «Атом» 20 + подпись, высотой
+/// Статус под содержимым ответа — та же строка, что шапка ответа: Луна 20 + подпись, высотой
 /// `FeedMetrics.statusLine`. Встаёт туда, где появится следующая строка текста: после шапки — на место первой
 /// строки ответа, так что текст сменяет статус без сдвига.
 private struct StatusLine: View {
@@ -920,7 +920,7 @@ private struct StatusLine: View {
 
     var body: some View {
         HStack(spacing: FeedMetrics.statusSpacing) {
-            AtomIndicator(size: FeedMetrics.statusLine, orbits: true)
+            MoonIndicator(size: FeedMetrics.statusLine)
             LivePhaseLabel(phase: phase)
         }
         .foregroundStyle(Theme.muted)
@@ -981,112 +981,6 @@ private struct LivePhaseLabel: View {
             guard !Task.isCancelled else { return }
             shown = next
             shownAt = Date()
-        }
-    }
-}
-
-/// Индикатор рассуждения «Атом» (вариант A, выбран пользователем 16.11.2026 по макету): три точки
-/// летят по наклонённым орбитам (0°, 60°, 120°) с разной скоростью и шлейфом из пяти точек,
-/// в центре пульсирует ядро. Размеры считаются в сетке 28×28 и масштабируются под `size`.
-///
-/// `active: false` — «Атом» в покое (строка готовых размышлений, 18.11.2026): электронов нет, ядро не
-/// пульсирует, кадры не идут. При смене `active` с true на false электроны за `collapse` секунд
-/// ускоряются и стягиваются в ядро, затем ядро вспыхивает и от него расходится кольцо.
-/// `orbits` — тонкие линии орбит; без них «Атом» в покое был бы одной точкой.
-struct AtomIndicator: View {
-    var size: CGFloat = 24
-    var active = true
-    var orbits = false
-
-    /// Когда рассуждение закончилось (идёт завершающее движение).
-    @State private var stoppedAt: Date?
-    /// Завершающее движение доиграно — рисуется неподвижный «Атом», кадры остановлены.
-    @State private var settled: Bool
-    /// «Атом» не видно (закрытая шторка) — кадры не идут.
-    @Environment(\.motionPaused) private var motionPaused
-
-    private static let tilts: [Double] = [0, 60, 120].map { $0 * .pi / 180 }
-    private static let periods: [Double] = [1.5, 2.1, 2.8]
-    /// Сколько секунд электроны стягиваются в ядро.
-    static let collapse: Double = 0.32
-    private static let finale: Double = 1.0
-
-    init(size: CGFloat = 24, active: Bool = true, orbits: Bool = false) {
-        self.size = size
-        self.active = active
-        self.orbits = orbits
-        _settled = State(initialValue: !active)
-    }
-
-    var body: some View {
-        // 60 кадров в секунду: на экране 120 Гц точки летели бы с той же скоростью, а работы вдвое больше.
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: settled || motionPaused)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
-            // Секунды с конца рассуждения: nil — рассуждение идёт, .infinity — «Атом» в покое.
-            let since: Double? = active ? nil : (settled ? .infinity : stoppedAt.map { context.date.timeIntervalSince($0) } ?? .infinity)
-            Canvas { graphics, canvasSize in
-                let unit = canvasSize.width / 28
-                let center = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
-                // Доля радиуса орбиты у электронов: 1 — летят, 0 — стянулись в ядро.
-                let spread: Double = since.map { max(0, 1 - $0 / Self.collapse) }.map { $0 * $0 } ?? 1
-                // Стягиваясь, электроны ускоряются.
-                let clock = time + min(since ?? 0, Self.collapse) * 2.5
-
-                if orbits {
-                    for tilt in Self.tilts {
-                        let ellipse = Path(ellipseIn: CGRect(x: -11 * unit, y: -4.2 * unit, width: 22 * unit, height: 8.4 * unit))
-                            .applying(CGAffineTransform(rotationAngle: tilt)
-                                .concatenating(CGAffineTransform(translationX: center.x, y: center.y)))
-                        graphics.stroke(ellipse, with: .color(Theme.muted.opacity(0.5)), lineWidth: 1)
-                    }
-                }
-                if spread > 0.01 {
-                    for orbit in 0..<3 {
-                        let tilt = Self.tilts[orbit]
-                        for step in 0..<5 {
-                            let angle = (clock - Double(step) * 0.05) * 2 * .pi / Self.periods[orbit]
-                            let x = 11 * spread * cos(angle)
-                            let y = 4.2 * spread * sin(angle)
-                            let dx = x * cos(tilt) - y * sin(tilt)
-                            let dy = x * sin(tilt) + y * cos(tilt)
-                            let radius = (2.1 - Double(step) * 0.32) * unit
-                            let rect = CGRect(x: center.x + dx * unit - radius, y: center.y + dy * unit - radius,
-                                              width: radius * 2, height: radius * 2)
-                            let alpha = (1 - Double(step) * 0.2) * min(1, spread * 1.4)
-                            graphics.fill(Path(ellipseIn: rect), with: .color(Theme.muted.opacity(alpha)))
-                        }
-                    }
-                }
-                // Вспышка: после стягивания ядро вздувается и опадает, кольцо расходится и гаснет.
-                let flash: Double? = since.flatMap { value -> Double? in
-                    let part = (value - Self.collapse) / 0.55
-                    return part > 0 && part < 1 ? part : nil
-                }
-                if let flash {
-                    let ring = (3 + 10 * flash) * unit
-                    graphics.stroke(Path(ellipseIn: CGRect(x: center.x - ring, y: center.y - ring, width: ring * 2, height: ring * 2)),
-                                    with: .color(Theme.ink.opacity((1 - flash) * 0.9)), lineWidth: 1)
-                }
-                let pulse = since == nil ? 0.5 * sin(time * 5) : 0
-                let core = (1.8 + pulse) * (1 + 1.1 * sin(.pi * (flash ?? 0))) * unit
-                graphics.fill(Path(ellipseIn: CGRect(x: center.x - core, y: center.y - core, width: core * 2, height: core * 2)),
-                              with: .color(flash == nil ? Theme.muted : Theme.ink))
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-        .onChange(of: active) { _, now in
-            if now {
-                stoppedAt = nil
-                settled = false
-            } else {
-                let moment = Date()
-                stoppedAt = moment
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: UInt64(Self.finale * 1_000_000_000))
-                    if stoppedAt == moment { settled = true }
-                }
-            }
         }
     }
 }
@@ -1347,9 +1241,9 @@ enum FeedMetrics {
     static let messageGap: CGFloat = 26
     /// Между частями ответа: шапка, текст, арты, статус, ряд значков.
     static let partGap: CGFloat = 12
-    /// Видимая высота строки статуса: «Атом» 20 pt и подпись 15 pt.
+    /// Видимая высота строки статуса: Луна 20 pt и подпись 15 pt.
     static let statusLine: CGFloat = 20
-    /// От «Атома» до подписи.
+    /// От луны до подписи.
     static let statusSpacing: CGFloat = 7
     /// Зона нажатия строк и значков.
     static let hitHeight: CGFloat = 44
@@ -1570,7 +1464,7 @@ private struct AnswerMoreMenu: View {
     }
 }
 
-/// Размышления модели — шапка ответа (вид выбран пользователем 18.11.2026 по макету): «Атом», подпись,
+/// Размышления модели — шапка ответа (вид выбран пользователем 18.11.2026 по макету): Луна, подпись,
 /// стрелка; свёрнуты, раскрываются по нажатию. Пока модель думает — электроны летят, по слову
 /// «Размышляет» идёт волна. Когда рассуждение кончилось — электроны стягиваются в ядро, вспышка, и
 /// снизу по буквам въезжает «<имя модели> · размышляла». У готовых ответов строка неподвижна.
@@ -1581,7 +1475,7 @@ private struct ReasoningView: View {
     var modelName: String?
     let modelID: String
     let level: ContextLevel?
-    /// Идёт рассуждение: «Атом» живой.
+    /// Идёт рассуждение: Луна движется.
     var spark = false
     /// Начальный этап ответа до первого фрагмента рассуждений.
     let phase: String?
@@ -1634,7 +1528,7 @@ private struct ReasoningView: View {
                     if !modelID.isEmpty, phase == nil, !spark, !thinkingLabel {
                         ModelPortrait(modelID: modelID, size: FeedMetrics.statusLine, level: level)
                     } else {
-                        AtomIndicator(size: FeedMetrics.statusLine, active: phase != nil || spark, orbits: true)
+                        MoonIndicator(size: FeedMetrics.statusLine, active: phase != nil || spark)
                     }
                     Group {
                         if phase != nil || spark || thinkingLabel {
@@ -1704,7 +1598,7 @@ private struct ReasoningView: View {
                 thinkingLabel = true
                 celebrate = false
             } else if thinkingLabel {
-                try? await Task.sleep(nanoseconds: UInt64(AtomIndicator.collapse * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: UInt64(MoonIndicator.collapse * 1_000_000_000))
                 guard !Task.isCancelled else { return }
                 celebrate = true
                 withAnimation(StatusSwap.animation) { thinkingLabel = false }
@@ -1862,7 +1756,7 @@ private final class RevealState {
 /// те же, что у обычного текста, и ширина слова не меняется.
 ///
 /// Это вид всех статусов работы в приложении (решение пользователя 18.11.2026: «все статусы — как
-/// строка размышлений»): «Атом» с орбитами + слово с волной. Размер и цвет — у каждого места свои.
+/// строка размышлений»): Луна + слово с волной. Размер и цвет — у каждого места свои.
 struct WaveText: View {
     let text: String
     var size: CGFloat = 15
@@ -2044,7 +1938,7 @@ private struct ReasoningTimeline: View {
                     Capsule().fill(Theme.fillActive).frame(width: 3)
                         .scaleEffect(y: appeared ? 1 : 0.01, anchor: .top)
                 }
-                // Полоса — под центром «Атома» (20 pt) в строке выше.
+                // Полоса — под центром луны (20 pt) в строке выше.
                 .padding(.leading, 8.5)
                 .animation(Self.reveal, value: appeared)
         } else {
@@ -2091,7 +1985,7 @@ private struct ReasoningTimeline: View {
                     .animation(Self.reveal.delay(delay(step.id)), value: appeared)
                 }
             }
-            // Точки — под центром «Атома» (20 pt) в строке выше.
+            // Точки — под центром луны (20 pt) в строке выше.
             .padding(.leading, 3)
             .animation(Self.reveal, value: steps.count)
         }

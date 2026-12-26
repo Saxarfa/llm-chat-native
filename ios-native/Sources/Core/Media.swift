@@ -82,6 +82,7 @@ struct FeedArt: Identifiable, Equatable {
 struct ViewerItem: Identifiable, Equatable {
     enum Source: Equatable {
         case attachment(String)
+        case agentPicture(String, Data)
         case art(String)
         /// Видео из прежнего ответа, уже скачанное в файл.
         case video(String, URL)
@@ -99,6 +100,7 @@ struct ViewerItem: Identifiable, Equatable {
     var id: String {
         switch source {
         case .attachment(let key): return key
+        case .agentPicture(let blob, _): return "agent:" + blob
         case .art(let art): return "art:" + art
         case .video(let id, _): return "video:" + id
         }

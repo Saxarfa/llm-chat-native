@@ -3,16 +3,31 @@ import UIKit
 
 /// Цвета приложения: тёмные — классическая тёмная тема сайта, светлые — светлая (`frontend/src/theme.css`).
 /// Каждый цвет сам меняется вместе с темой (светлая, тёмная или как в системе — см. `Appearance`).
+/// OLED и тёмная используют один UIUserInterfaceStyle. Отдельное наблюдаемое значение
+/// обновляет и уже открытые листы SwiftUI при переключении между ними.
+@Observable
+private final class Palette {
+    static let shared = Palette()
+    var oled = Appearance.saved == .oled
+}
+
 enum Theme {
-    static let canvas = dynamic(dark: 0x181818, light: 0xF7F5F0)
-    static let surface = dynamic(dark: 0x242424, light: 0xFFFDF8)
-    static let rail = dynamic(dark: 0x181818, light: 0xEEEBE3)
+    static var canvas: Color { Palette.shared.oled ? Color(hex: 0x000000) : canvasBase }
+    private static let canvasBase = dynamic(dark: 0x181818, light: 0xF7F5F0)
+    static var surface: Color { Palette.shared.oled ? Color(hex: 0x171717) : surfaceBase }
+    private static let surfaceBase = dynamic(dark: 0x242424, light: 0xFFFDF8)
+    static var rail: Color { Palette.shared.oled ? Color(hex: 0x000000) : railBase }
+    private static let railBase = dynamic(dark: 0x181818, light: 0xEEEBE3)
     static let ink = dynamic(dark: 0xEDEDED, light: 0x302E28)
-    static let muted = dynamic(dark: 0x999999, light: 0x686256)
-    static let subtle = dynamic(dark: 0x909090, light: 0x736C5F)
+    static var muted: Color { Palette.shared.oled ? Color(hex: 0xACACAC) : mutedBase }
+    private static let mutedBase = dynamic(dark: 0x999999, light: 0x686256)
+    static var subtle: Color { Palette.shared.oled ? Color(hex: 0x999999) : subtleBase }
+    private static let subtleBase = dynamic(dark: 0x909090, light: 0x736C5F)
     static let caption = dynamic(dark: 0x999999, light: 0x5E594E)
-    static let rowSelected = dynamic(UIColor(hex: 0x262626), UIColor(hex: 0x514832, alpha: 0.12))
-    static let page = dynamic(dark: 0x181818, light: 0xF2F0EA)
+    static var rowSelected: Color { Palette.shared.oled ? Color(hex: 0x202020) : rowSelectedBase }
+    private static let rowSelectedBase = dynamic(UIColor(hex: 0x262626), UIColor(hex: 0x514832, alpha: 0.12))
+    static var page: Color { Palette.shared.oled ? Color(hex: 0x000000) : pageBase }
+    private static let pageBase = dynamic(dark: 0x181818, light: 0xF2F0EA)
     /// Синяя точка у сессии, ответ в которой пришёл, пока её не открывали.
     static let unread = dynamic(dark: 0x4076CF, light: 0x2F6FDB)
     static let line = dynamic(UIColor.white.withAlphaComponent(0.075), UIColor(hex: 0x514832, alpha: 0.11))
@@ -30,15 +45,21 @@ enum Theme {
     static let amber = dynamic(dark: 0xD9A94F, light: 0x8A5A0B)
     /// Синий акцент, как в настройках iOS: переключатели, галочки выбора, выбранная плитка.
     static let accent = dynamic(dark: 0x4A8DF0, light: 0x2F6FDB)
-    static let card = dynamic(dark: 0x1D1D1D, light: 0xFFFFFF)
-    static let sheet = dynamic(dark: 0x181818, light: 0xF2F0EA)
+    static var card: Color { Palette.shared.oled ? Color(hex: 0x101010) : cardBase }
+    private static let cardBase = dynamic(dark: 0x1D1D1D, light: 0xFFFFFF)
+    static var sheet: Color { Palette.shared.oled ? Color(hex: 0x000000) : sheetBase }
+    private static let sheetBase = dynamic(dark: 0x181818, light: 0xF2F0EA)
     /// Пузырь вопроса в ленте.
-    static let bubble = dynamic(dark: 0x162029, light: 0xE8F1FA)
+    static var bubble: Color { Palette.shared.oled ? Color(hex: 0x101C26) : bubbleBase }
+    private static let bubbleBase = dynamic(dark: 0x162029, light: 0xE8F1FA)
     static let send = Color(hex: 0xC6613F)
-    static let capsule = dynamic(dark: 0x151515, light: 0xFFFDF8)
-    static let capsuleOpen = capsule
-    static let capsuleLine = dynamic(UIColor(hex: 0x303030), UIColor(hex: 0x514832, alpha: 0.13))
-    static let capsuleControl = dynamic(UIColor(hex: 0x242424), UIColor(hex: 0x514832, alpha: 0.08))
+    static var capsule: Color { Palette.shared.oled ? Color(hex: 0x0C0C0C) : capsuleBase }
+    private static let capsuleBase = dynamic(dark: 0x151515, light: 0xFFFDF8)
+    static var capsuleOpen: Color { capsule }
+    static var capsuleLine: Color { Palette.shared.oled ? Color(hex: 0x353535) : capsuleLineBase }
+    private static let capsuleLineBase = dynamic(UIColor(hex: 0x303030), UIColor(hex: 0x514832, alpha: 0.13))
+    static var capsuleControl: Color { Palette.shared.oled ? Color(hex: 0x252525) : capsuleControlBase }
+    private static let capsuleControlBase = dynamic(UIColor(hex: 0x242424), UIColor(hex: 0x514832, alpha: 0.08))
 
     private static func dynamic(dark: UInt32, light: UInt32) -> Color {
         dynamic(UIColor(hex: dark), UIColor(hex: light))
@@ -93,7 +114,7 @@ extension UIColor {
 
 /// Тема приложения: выбирается в «Настройки → Внешний вид», хранится на телефоне.
 enum Appearance: String, CaseIterable {
-    case light, dark, system
+    case light, dark, oled, system
 
     static let key = "appearance"
 
@@ -101,6 +122,7 @@ enum Appearance: String, CaseIterable {
         switch self {
         case .light: return "Светлая"
         case .dark: return "Тёмная"
+        case .oled: return "OLED"
         case .system: return "Системная"
         }
     }
@@ -108,7 +130,7 @@ enum Appearance: String, CaseIterable {
     var style: UIUserInterfaceStyle {
         switch self {
         case .light: return .light
-        case .dark: return .dark
+        case .dark, .oled: return .dark
         case .system: return .unspecified
         }
     }
@@ -120,6 +142,7 @@ enum Appearance: String, CaseIterable {
     /// Тема всего окна — вместе с ним и все шторки поверх.
     @MainActor
     func apply() {
+        Palette.shared.oled = self == .oled
         for scene in UIApplication.shared.connectedScenes {
             guard let windows = (scene as? UIWindowScene)?.windows else { continue }
             for window in windows { window.overrideUserInterfaceStyle = style }
@@ -246,22 +269,6 @@ enum Keyboard {
     @MainActor
     fileprivate static weak var focused: UIResponder?
 
-    /// Курсор — в конец текста поля, в котором идёт ввод. Для полей, которым фокус ставим сами (нажатие
-    /// по рамке): UIKit оставлял курсор в начале, и набранное вставало перед прежним текстом —
-    /// «…в облакахдевушка-рыцарь…» на снимке ui-03-typing 0.16.4. Фокус приходит не сразу — до трёх попыток.
-    @MainActor
-    static func caretToEnd(attempts: Int = 3) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            focused = nil
-            UIApplication.shared.sendAction(#selector(UIResponder.llmchatRememberFocused), to: nil, from: nil, for: nil)
-            guard let input = focused as? UITextInput else {
-                if attempts > 1 { caretToEnd(attempts: attempts - 1) }
-                return
-            }
-            input.selectedTextRange = input.textRange(from: input.endOfDocument, to: input.endOfDocument)
-        }
-    }
-
     /// В каком-то поле стоит курсор — открыта клавиатура (или ввод идёт с внешней).
     @MainActor
     static var isEditing: Bool {
@@ -273,7 +280,7 @@ enum Keyboard {
 }
 
 private extension UIResponder {
-    /// Ответ первого ответчика на `Keyboard.caretToEnd` и `Keyboard.isEditing`: запоминает себя.
+    /// Ответ первого ответчика на `Keyboard.isEditing`: запоминает себя.
     @objc func llmchatRememberFocused() {
         Keyboard.focused = self
     }

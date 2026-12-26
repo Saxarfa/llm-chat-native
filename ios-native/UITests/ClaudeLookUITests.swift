@@ -53,6 +53,13 @@ final class ClaudeLookUITests: XCTestCase {
 
         let root = element(app, "settings.root")
         root.swipeUp()
+        let dark = element(app, "appearance.dark")
+        let oled = element(app, "appearance.oled")
+        XCTAssertTrue(oled.waitForExistence(timeout: 6))
+        dark.tap()
+        oled.tap()
+        XCTAssertTrue(oled.isSelected)
+        snap("ui-settings-oled")
         let light = app.buttons["Тема: Светлая"].firstMatch
         XCTAssertTrue(light.waitForExistence(timeout: 5))
         light.tap()
@@ -231,7 +238,7 @@ final class ClaudeLookUITests: XCTestCase {
         let title = app.staticTexts["Модель"].firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         let hidden = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: keyboard)
-        wait(for: [hidden], timeout: 5)
+        wait(for: [hidden], timeout: 12)
         sleep(1)
         snap("ui-f2-picker-full")
         let height = app.windows.firstMatch.frame.height

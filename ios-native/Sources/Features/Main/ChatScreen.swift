@@ -408,6 +408,7 @@ struct ComposerBar: View {
     @State private var showPhotos = false
     @State private var showCamera = false
     @State private var showFiles = false
+    @State private var compactRequested = false
     @State private var showTools = false
     /// Что выбрали в меню «+»: открывается, когда меню закрылось.
     @State private var pendingSource: ComposerToolsSheet.Source?
@@ -510,6 +511,10 @@ struct ComposerBar: View {
         let live = model.activeLive
         let expanded = self.expanded
         VStack(spacing: 8) {
+            if focused, text.first == "/" {
+                let choices = SlashCommand.suggestions(text, from: commands)
+                if !choices.isEmpty { CommandMenu(commands: choices, choose: perform) }
+            }
             if let problem = attachmentProblem {
                 Text(problem)
                     .font(.system(size: TextSize.note))
@@ -547,6 +552,7 @@ struct ComposerBar: View {
         .animation(.easeOut(duration: 0.15), value: canSend)
         .animation(.easeOut(duration: 0.18), value: model.sendError)
         .animation(.easeOut(duration: 0.18), value: model.draftAttachments)
+        .animation(Theme.appear, value: text.first == "/")
         .animation(.easeOut(duration: 0.18), value: model.activeQueue)
         .sheet(isPresented: $showModels, onDismiss: confirmFocus) {
             ModelPickerSheet(height: model.panel.layout.height)
@@ -560,8 +566,8 @@ struct ComposerBar: View {
         .sheet(isPresented: $showTools, onDismiss: openPending) {
             ComposerToolsSheet { source in pendingSource = source }
         }
-        .sheet(isPresented: $showContext, onDismiss: confirmFocus) {
-            ContextSheet()
+        .sheet(isPresented: $showContext, onDismiss: { compactRequested = false; confirmFocus() }) {
+            ContextSheet(requestCompact: compactRequested)
         }
         .sheet(isPresented: $showModelSettings) {
             ModelSettingsSheet()
@@ -1142,8 +1148,38 @@ struct ComposerBar: View {
         .accessibilityLabel(label)
     }
 
+    private var commands: [SlashCommand] {
+        guard model.editing == nil, model.draftPastes.isEmpty, model.draftAttachments.isEmpty else { return [] }
+        return SlashCommand.chat.filter {
+            if $0.name == "agent" { return !model.agent.denied }
+            if ["context", "compact"].contains($0.name) { return model.activeChatID != nil }
+            return true
+        }
+    }
+
+    private func perform(_ action: SlashCommand) {
+        dictation.cancel()
+        text = ""
+        returnFocus = false
+        focused = false
+        Keyboard.hide()
+        switch action.name {
+        case "new": model.activeChatID = nil
+        case "tools": showTools = true
+        case "model": showModels = true
+        case "studio": model.screen = .studio
+        case "agent": model.screen = .agent
+        case "compact": compactRequested = true; showContext = true
+        default: showContext = true
+        }
+    }
+
     private func submit() {
         guard canSend else { return }
+        if text.first == "/", let command = SlashCommand.parse(text, from: commands) {
+            perform(command)
+            return
+        }
         dictation.cancel()
         // Как у Claude: после отправки клавиатура уходит, капсула сворачивается в строку.
         returnFocus = false

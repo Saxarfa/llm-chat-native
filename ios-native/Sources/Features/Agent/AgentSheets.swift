@@ -1,10 +1,73 @@
 import SwiftUI
 
-/// Проекты агента и их сессии. Выбранная откроется и на ПК.
+/// Общий каталог для шторки и окна сессий. Выбор сессии на ПК независим.
 struct AgentSessionsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let onFolders: () -> Void
+    var onClose: DrawerAction? = nil
+    var visible = true
+    @Environment(\.scenePhase) private var phase
+    @State private var query = ""
+    @State private var found: [String: String] = [:]
+    @State private var searching = false
+    @State private var failed = false
+    @State private var folded = Set<String>()
+
+    private var needle: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var filtered: [AgentProject] {
+        guard !needle.isEmpty else { return model.agent.projects }
+        return model.agent.projects.compactMap { project in
+            if project.folder.localizedCaseInsensitiveContains(needle) { return project }
+            var result = project
+            result.sessions = project.sessions.filter {
+                $0.title.localizedCaseInsensitiveContains(needle) || found[project.folder + "|" + $0.id] != nil
+            }
+            return result.sessions.isEmpty ? nil : result
+        }
+    }
+
+    private func finish() {
+        Keyboard.hide()
+        if let onClose { onClose() } else { dismiss() }
+    }
+
+    private var search: some View {
+        HStack(spacing: 10) {
+            LineIcon("magnifyingglass", size: IconSize.inline).foregroundStyle(Theme.muted)
+            TextField("Поиск по сессиям", text: $query)
+                .autocorrectionDisabled()
+                .foregroundStyle(Theme.ink)
+                .accessibilityIdentifier("agent.search")
+            if searching { MoonIndicator(size: 16) }
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    LineIcon("xmark.circle.fill", size: IconSize.inline).foregroundStyle(Theme.subtle)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 44)
+        .background(Theme.fill, in: Capsule())
+        .padding(.horizontal, RowMetrics.cardInset)
+        .task(id: needle) {
+            let word = needle
+            found = [:]
+            failed = false
+            searching = !word.isEmpty
+            guard !word.isEmpty else { return }
+            do {
+                try await Task.sleep(for: .milliseconds(260))
+                let matches = try await model.agent.find(word)
+                guard !Task.isCancelled, word == needle else { return }
+                found = matches
+            } catch {
+                guard !Task.isCancelled else { return }
+                failed = true
+            }
+            searching = false
+        }
+    }
     @State private var expanded: Set<String> = []
     @State private var renaming: AgentSession?
     @State private var folder = ""
@@ -16,10 +79,31 @@ struct AgentSessionsSheet: View {
     var body: some View {
         let agent = model.agent
         VStack(spacing: 0) {
-            SheetHeader(title: "Сессии агента", busy: agent.opening)
+            if onClose != nil {
+                HStack {
+                    Text("Агент").font(Theme.display(27)).foregroundStyle(Theme.ink)
+                    Spacer()
+                    if agent.opening { MoonIndicator(size: 20) }
+                    CircleIconButton(symbol: "folder", label: "Открыть папку", action: onFolders)
+                    CircleIconButton(symbol: "xmark", label: "Закрыть", action: finish)
+                }
+                .padding(.horizontal, 18).padding(.vertical, 10)
+                .accessibilityIdentifier("agent.drawer")
+            } else {
+                SheetHeader(title: "Сессии агента", busy: agent.opening)
+            }
+            search
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    ForEach(agent.projects) { project in
+                    if failed {
+                        Text("Поиск по сообщениям недоступен. Показаны совпадения по названию.").foregroundStyle(Theme.muted)
+                    }
+                    if filtered.isEmpty, !searching {
+                        Text(needle.isEmpty ? "Откройте папку проекта" : "Ничего не найдено")
+                            .foregroundStyle(Theme.muted).padding(.top, 18)
+                    }
+                    if let problem = agent.problem, onClose != nil { AgentProblem(text: problem) }
+                    ForEach(filtered) { project in
                         section(project)
                     }
                     SettingsCard {
@@ -33,9 +117,19 @@ struct AgentSessionsSheet: View {
                 .padding(.horizontal, RowMetrics.cardInset)
                 .padding(.bottom, 24)
             }
+            .background(ScrollsToTop(enabled: visible))
+            .scrollDismissesKeyboard(.interactively)
             .refreshable { await agent.loadProjects() }
         }
-        .task { await agent.loadProjects() }
+        .animation(AgentMotion.appear, value: folded)
+        .onChange(of: visible) { _, active in if !active { query = "" } }
+        .task(id: visible && phase == .active) {
+            guard visible, phase == .active, model.preview == nil else { return }
+            while !Task.isCancelled {
+                await agent.loadProjects()
+                try? await Task.sleep(for: .seconds(6))
+            }
+        }
         .alert("Название сессии", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("", text: $name)
             Button("Сохранить") {
@@ -58,9 +152,21 @@ struct AgentSessionsSheet: View {
     @ViewBuilder
     private func section(_ project: AgentProject) -> some View {
         let agent = model.agent
-        let all = expanded.contains(project.id) || project.sessions.count <= Self.limit
+        let all = !needle.isEmpty || expanded.contains(project.id) || project.sessions.count <= Self.limit
         HStack(spacing: 8) {
-            Text(project.name)
+            Button {
+                if !folded.insert(project.id).inserted { folded.remove(project.id) }
+            } label: {
+                HStack(spacing: 8) {
+                    LineIcon("folder", size: IconSize.inline)
+                    Text(project.name)
+                    LineIcon("chevron.right", size: IconSize.badge)
+                        .rotationEffect(.degrees(folded.contains(project.id) ? 0 : 90))
+                }
+                .frame(minHeight: 42)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
                 .font(.system(size: TextSize.note))
                 .foregroundStyle(Theme.muted)
                 .lineLimit(1)
@@ -70,7 +176,7 @@ struct AgentSessionsSheet: View {
                 Haptics.tap()
                 Task {
                     await agent.renew(in: project.folder)
-                    if agent.problem == nil { dismiss() }
+                    if agent.problem == nil { finish() }
                 }
             } label: {
                 LineIcon("square.and.pencil", size: IconSize.action)
@@ -84,7 +190,7 @@ struct AgentSessionsSheet: View {
         }
         .padding(.top, 6)
         .padding(.bottom, -6)
-        if !project.sessions.isEmpty {
+        if !project.sessions.isEmpty, !folded.contains(project.id) || !needle.isEmpty {
             SettingsCard {
                 ForEach(Array((all ? project.sessions : Array(project.sessions.prefix(Self.limit))).enumerated()), id: \.element.id) { index, session in
                     if index > 0 { CardDivider() }
@@ -107,12 +213,12 @@ struct AgentSessionsSheet: View {
 
     private func row(_ session: AgentSession, _ project: AgentProject) -> some View {
         let agent = model.agent
-        let current = session.id == agent.session
+        let current = session.id == agent.session && AgentText.sameFolder(project.folder, agent.folder)
         let working = agent.running.contains(session.id) || (current && agent.busy)
         let own = AgentText.sameFolder(project.folder, agent.folder)
         return Button {
             Haptics.tap()
-            Task { if await agent.open(project.folder, session: session.id) || agent.question != nil { dismiss() } }
+            Task { if await agent.open(project.folder, session: session.id) || agent.question != nil { finish() } }
         } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -124,12 +230,13 @@ struct AgentSessionsSheet: View {
                             .foregroundStyle(Theme.ink)
                             .lineLimit(1)
                     }
-                    Text(RelativeTime.text(session.changed))
+                    Text(found[project.folder + "|" + session.id] ?? RelativeTime.text(session.changed))
+                        .lineLimit(2)
                         .font(.system(size: TextSize.caption))
                         .foregroundStyle(Theme.subtle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if working { AtomIndicator(size: 16, orbits: true) }
+                if working { MoonIndicator(size: 16) }
                 if current { SelectedMark() }
             }
             .padding(.horizontal, RowMetrics.plainLeading)

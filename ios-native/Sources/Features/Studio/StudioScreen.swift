@@ -91,12 +91,6 @@ struct StudioScreen: View {
             if !typing { SectionBar().transition(.opacity) }
         }
         .animation(.easeOut(duration: 0.2), value: typing)
-        // Фокус в промпте — курсор в конец, кто бы ни поставил фокус: в этот момент поле прыгает вверх (сцена
-        // убирается), и UIKit оставлял курсор в начале — набранное вставало перед прежним промптом
-        // (снимки ui-03-typing 0.16.4 и 0.16.5 (46); нажатие поле обрабатывает раньше нашего жеста).
-        .onChange(of: typing) { _, focused in
-            if focused { Keyboard.caretToEnd() }
-        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) { if !typing { header } }
         .backgroundPreferenceValue(StudioLight.self) { sample in
@@ -369,9 +363,9 @@ private struct StudioStage: View {
         HStack(spacing: 8) {
             if let status = studio.status {
                 HStack(spacing: 6) {
-                    // Идёт работа — как все статусы: «Атом» с орбитами и волна (18.11.2026).
+                    // Идёт работа — как все статусы: Луна и волна (18.11.2026).
                     if studio.pendingJob != nil {
-                        AtomIndicator(size: 16, orbits: true)
+                        MoonIndicator(size: 16)
                         WaveText(text: status, size: 13, weight: .medium)
                     } else {
                         Circle().fill(Theme.muted).frame(width: 6, height: 6)
@@ -783,9 +777,15 @@ private struct StudioComposer: View {
         return ZStack(alignment: .bottomTrailing) {
             prompt
                 .padding(.trailing, editing ? 0 : 130)
-                .padding(.bottom, editing ? 56 : 0)
+                .padding(.bottom, editing ? 52 : 0)
                 .frame(maxWidth: .infinity, minHeight: 56, maxHeight: editing ? .infinity : nil, alignment: editing ? .topLeading : .leading)
             HStack(spacing: 0) {
+                if showsClear {
+                    quickAction("xmark.circle.fill", title: "Очистить промпт") {
+                        studio.edit { $0.prompt = "" }
+                    }
+                    .accessibilityIdentifier("studio.prompt.clear")
+                }
                 quickAction("repeat", title: studio.loop ? "Выключить непрерывную генерацию" : "Включить непрерывную генерацию",
                             active: studio.loop) { Task { await studio.toggleLoop() } }
                     .disabled(studio.busy || (!studio.loop && !studio.valid))
@@ -973,56 +973,49 @@ private struct StudioComposer: View {
     }
 
     private var prompt: some View {
-        TextField("Опишите арт…", text: Binding(
+        let editing = typing.wrappedValue
+        let value = Binding<String>(
             get: { studio.draft.prompt },
-            set: { value in
-                // Клавиша ввода подписана «Готово» и прячет клавиатуру: промпт — теги через запятую,
-                // абзацы в нём не нужны. Вставленный многострочный текст не трогаем.
-                if StudioPromptInput.isReturnPress(old: studio.draft.prompt, new: value) {
+            set: { next in
+                if StudioPromptInput.isReturnPress(old: studio.draft.prompt, new: next) {
                     Haptics.tap()
                     typing.wrappedValue = false
                     return
                 }
-                studio.edit { $0.prompt = String(value.prefix(16000)) }
+                studio.edit { $0.prompt = String(next.prefix(16000)) }
             }
-        ), axis: .vertical)
-            .lineLimit(typing.wrappedValue ? 3...14 : 1...3)
-            .submitLabel(.done)
+        )
+        // Один нативный редактор для обеих высот. Перекомпоновка не меняет выделение.
+        // Измеритель задаёт высоту закрытой капсулы, но не ограничивает текст при наборе.
+        return Text(editing || value.wrappedValue.isEmpty ? " " : value.wrappedValue)
             .font(.system(size: TextSize.reading))
-            .foregroundStyle(Theme.ink)
-            .focused(typing)
-            .padding(.leading, 16)
-            .padding(.trailing, showsClear ? 44 : 16)
-            .padding(.top, typing.wrappedValue ? 14 : 12)
-            .padding(.bottom, typing.wrappedValue ? 4 : 12)
-            .frame(maxWidth: .infinity, maxHeight: typing.wrappedValue ? .infinity : nil, alignment: .topLeading)
-            // Касание в любом месте поля (и под текстом) ставит курсор; в конец промпта его переносит
-            // `StudioScreen` при получении фокуса.
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard !typing.wrappedValue else { return }
-                typing.wrappedValue = true
-            }
-            .overlay(alignment: .topTrailing) {
-                // Длинный промпт с телефона не стереть — одна кнопка очищает поле.
-                if showsClear {
-                    Button {
-                        Haptics.tap()
-                        studio.edit { $0.prompt = "" }
-                    } label: {
-                        LineIcon("xmark.circle.fill", size: IconSize.row)
-                            .foregroundStyle(Theme.subtle)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .padding(2)
-                    .accessibilityLabel("Очистить промпт")
-                    .accessibilityIdentifier("studio.prompt.clear")
-                    .transition(.opacity)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 9)
+            .hidden()
+            .accessibilityHidden(true)
+            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: editing ? .infinity : nil)
+            .overlay(alignment: .topLeading) {
+                if value.wrappedValue.isEmpty {
+                    Text("Опишите арт…")
+                        .font(.system(size: TextSize.reading))
+                        .foregroundStyle(Theme.subtle)
+                        .padding(.leading, 5).padding(.top, 8)
+                        .allowsHitTesting(false)
                 }
+                TextEditor(text: value)
+                    .font(.system(size: TextSize.reading))
+                    .foregroundStyle(Theme.ink)
+                    .scrollContentBackground(.hidden)
+                    .scrollDismissesKeyboard(.never)
+                    .submitLabel(.done)
+                    .focused(typing)
+                    .accessibilityLabel("Промпт")
+                    .accessibilityIdentifier("studio.prompt")
             }
-            .accessibilityLabel("Промпт")
-            .accessibilityIdentifier("studio.prompt")
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
     }
 
     private var showsClear: Bool { typing.wrappedValue && !studio.draft.prompt.isEmpty }

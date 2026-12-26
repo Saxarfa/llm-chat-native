@@ -9,6 +9,38 @@ final class AgentTests: XCTestCase {
         ["id": id, "kind": "call", "name": "run_command", "command": "npm test", "target": "npm test", "state": state, "output": output]
     }
 
+    func testSlashCommands() {
+        let state = AgentStatus(["models": ["example/one"], "efforts": ["low", "high"]])
+        let options = SlashCommand.agent(state, skills: [SlashCommand("review", "Обзор", skill: true)])
+        XCTAssertEqual(SlashCommand.suggestions("/thi", from: options).map(\.id), ["/thinking", "/thinking low", "/thinking high"])
+        XCTAssertEqual(SlashCommand.parse("/compact   первое и второе", from: options)?.argument, "первое и второе")
+        XCTAssertEqual(SlashCommand.parse("/model example/one", from: options)?.argument, "example/one")
+        XCTAssertEqual(SlashCommand.parse("/review код", from: options)?.skill, true)
+        XCTAssertNil(SlashCommand.parse("см. /clear", from: options))
+        XCTAssertNil(SlashCommand.parse("/tmp/example", from: options))
+        XCTAssertNil(SlashCommand.parse("/clear файл", from: options))
+    }
+
+    func testHelperRunsAndFailure() {
+        let text = "Чтение\nЧтение\nЧтение\nЧтение — не вышло\nПоиск\nПоиск\nЧтение"
+        XCTAssertEqual(AgentText.helperSteps(text), "Чтение ×2\nЧтение — не вышло\nПоиск ×2\nЧтение")
+        XCTAssertTrue(item(["kind": "call", "id": "c9.1", "name": "Task"]).isHelper)
+    }
+
+    func testProjectHistory() {
+        let record = item(["kind": "user", "id": "u1", "editable": true, "rewind": true,
+                           "files": [["name": "a.txt", "id": "files/a"]], "pictures": [["blob": "art1"]]])
+        XCTAssertTrue(record.rewind && record.editable)
+        XCTAssertEqual(record.attachments.map(\.name), ["a.txt"])
+        XCTAssertEqual(record.pictures, ["art1"])
+        let state = AgentStatus(["contextParts": ["tools": 72, "messages": 20], "contextWindow": 1000,
+                                 "compactAt": 800, "mcp": [["name": "helper", "tools": 2, "of": 4]]])
+        XCTAssertEqual(state.servers, ["helper · инструментов 2 из 4"])
+        XCTAssertTrue(state.estimated)
+        XCTAssertEqual(state.used, 92)
+        XCTAssertEqual(state.compactAt, 800)
+    }
+
     func testTurnIsAssembled() {
         var feed = AgentFeed()
         feed.apply(["type": "snapshot", "items": [["id": "u1", "kind": "user", "text": "Поправь"]], "status": ["session": "s", "folder": "D:\\a", "busy": true]])

@@ -57,6 +57,8 @@ struct HeaderContextRing: View {
 
 /// Окно «Контекст» по нажатию на кружок: сколько занято, чем и сколько осталось; сжатие старой переписки.
 struct ContextSheet: View {
+    var requestCompact = false
+    @State private var requested = false
     @Environment(AppModel.self) private var model
     @State private var info: CompactInfo?
     @State private var busy = false
@@ -70,6 +72,7 @@ struct ContextSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     if let usage { usageSection(usage) }
                     if let info { compactSection(info) }
+                    if info == nil, let problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
                     if let info, info.onServer {
                         ContextNotes(info: info, locked: busy || info.busy || model.activeLive != nil) { action, values in
                             act { try await model.changeNotes($0, action: action, values: values) }
@@ -94,28 +97,31 @@ struct ContextSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(Radius.panel)
-        .task(id: model.summaryRevision) { info = await model.compactInfo() ?? info }
+        .task(id: model.summaryRevision) {
+            let session = model.activeChatID
+            info = await model.compactInfo() ?? info
+            guard requestCompact, !requested, session == model.activeChatID, !Task.isCancelled else { return }
+            requested = true
+            guard let info, !info.busy, model.activeLive == nil, model.preview == nil else {
+                problem = "Сжатие сейчас недоступно."
+                return
+            }
+            act { _ in try await model.compactNow() }
+        }
     }
 
     private func height(_ usage: ContextUsage?) -> CGFloat {
         let rows = usage?.instruction == nil ? 1 : usage?.summary == nil ? 3 : 4
-        return 150 + CGFloat(rows) * RowMetrics.height + (info == nil ? 0 : 66 + RowMetrics.height * 3)
+        return 234 + CGFloat(rows) * RowMetrics.height + (info == nil ? 0 : 66 + RowMetrics.height * 3)
     }
 
     // MARK: - Занято
 
     @ViewBuilder private func usageSection(_ usage: ContextUsage) -> some View {
         let approx = usage.estimated ? "≈ " : ""
-        HStack(alignment: .firstTextBaseline) {
-            Text(approx + Self.format(usage.used))
-                .font(.system(size: TextSize.title, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Theme.ink)
-            Spacer(minLength: 12)
-            Text(summary(usage))
-                .font(.system(size: RowMetrics.text).monospacedDigit())
-                .foregroundStyle(Theme.muted)
-        }
-        .padding(.horizontal, 4)
+        let progress = model.activeChatID.flatMap { model.compacting[$0] }
+        ContextMeter(used: usage.used, capacity: usage.capacity, estimated: usage.estimated,
+                     compacting: progress != nil || info?.busy == true, caption: progressTitle(progress))
         if let share = usage.fraction {
             bar(usage, share)
                 .padding(.horizontal, 4)
@@ -134,11 +140,6 @@ struct ContextSheet: View {
             }
             row("Свободно", usage.capacity.map { approx + Self.format(max(0, $0 - usage.used)) } ?? "—", color: nil)
         }
-    }
-
-    private func summary(_ usage: ContextUsage) -> String {
-        guard let capacity = usage.capacity, let share = usage.fraction else { return "предел неизвестен" }
-        return "из \(Self.format(capacity)) · \(Self.percent(share))"
     }
 
     private func bar(_ usage: ContextUsage, _ share: Double) -> some View {
@@ -224,7 +225,7 @@ struct ContextSheet: View {
                         .foregroundStyle(Theme.ink)
                     Spacer(minLength: 8)
                     if busy || progress != nil {
-                        ProgressView().controlSize(.small).tint(Theme.muted)
+                        MoonIndicator(size: 19)
                     }
                 }
                 .font(.system(size: RowMetrics.text))
@@ -235,6 +236,7 @@ struct ContextSheet: View {
             .buttonStyle(RowPressStyle())
             .disabled(busy || progress != nil || info.busy || model.activeLive != nil)
             .accessibilityIdentifier("context.compact")
+            .animation(Theme.appear, value: progress?.done)
         }
         if let problem {
             SettingsNote(text: problem, symbol: "exclamationmark.triangle")
