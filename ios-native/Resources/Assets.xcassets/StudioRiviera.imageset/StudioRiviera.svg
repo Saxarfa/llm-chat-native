@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480">
+  <defs>
+    <linearGradient id="sea" x1=".5" y1="0" x2=".5" y2="1">
+      <stop stop-color="#0C8BA4"/><stop offset="1" stop-color="#00456C"/>
+    </linearGradient>
+  </defs>
+  <rect width="480" height="480" fill="#A8D9D6"/>
+  <circle cx="339" cy="143" r="85" fill="#FFF2BB"/>
+  <path fill="#FDF8DD" d="M44 91c57 0 69-64 141-21 21 12 63 21 89 25H0v-4zm296 64c69-5 68-51 140-34v34z"/>
+  <path fill="#60A1AB" d="M480 182l-32-10-30 24-65 17-39 33h166z"/>
+  <path fill="#2E7084" d="M480 204l-49 12-20-2-33 16-42 15h144z"/>
+  <path fill="#1B676A" d="M0 71q44 25 76 74l92 24 48 38 70 28 18 13H0z"/>
+  <path fill="url(#sea)" d="M0 244h480v236H0z"/>
+  <path fill="#61C8C4" d="M0 265c167-83 450 14 242 48-91 15-42 100 130 156l-372 8z"/>
+  <path fill="#FFE5AB" d="M0 280c176-46 356 2 233 30-123 28-24 110 64 152H0z"/>
+  <path fill="#FFF0C3" d="M173 219h56v42h-56zm68 7h20v37h-20zm-123-38h36v39h-36z"/>
+  <path fill="#ED9C48" d="m118 188 19-18 17 18zm123 38 10-12 10 12zm-71-7 23-16h17l22 16zm-39 9h38v50h-38zm90 12h26v31h-26z"/>
+  <path fill="#BE5830" d="m131 228 20-16 19 16zM0 173h102v114H0zm101 71h31v39h-31z"/>
+  <path fill="#144F56" d="M0 264l41-49 60 22 18 26 76-11 53 24 22 15H0z"/>
+  <path stroke="#0A5966" fill="none" stroke-width="6" d="M185 227v8m17-8v8m17-8v8m-71 1v8m-16-45v8m10-8v8m87 40v8"/>
+  <path fill="#083F44" d="M68 287C6 223 74 43 77 47c5 0 28 193-9 240zm26-7c-24-66 2-131 15-160 8 49 15 121-15 160zm118-75c-5-23-5-52 3-71 6 18 8 53-3 71zm10 0c0-25 4-34 10-51 6 30 4 38 0 51z"/>
+  <path fill="#FFF9E0" d="M345 328l43-69v69zm48 0v-61q23 29 23 61zm-51 6h81l-19 9h-47zm-41-61 18-25v25zm-2 3h33l-7 4h-20z"/>
+  <path fill="#82D8CE" d="m321 352 77-2 37 3-56-1zm117-61 30-3 12 3zm-178 26 28-3 37 3zm-38 37 46-2 37 4zm104 30 68-4 34 3-33 3zm28 44 95-3-47 6z"/>
+  <path fill="#004540" d="M0 303c105-103 87 36 185 44 70 8 68 84 187 133H0z"/>
+  <path fill="#0F6762" d="M0 282q107 11 104 118c-42-21-68-53-104-118zm138 179q0-89 69-110c-8 43-19 70-69 110zm19 19c80-63 136-33 150 0zM0 407q44-40 109 37-49 20-109-37z"/>
+  <g fill="#F47744"><circle cx="55" cy="342" r="26"/><circle cx="116" cy="392" r="23"/><circle cx="178" cy="402" r="14"/><circle cx="28" cy="446" r="32"/></g>
+  <g fill="#F6BF43"><circle cx="64" cy="384" r="22"/><circle cx="148" cy="373" r="15"/><circle cx="86" cy="435" r="32"/><circle cx="172" cy="470" r="21"/></g>
+</svg>

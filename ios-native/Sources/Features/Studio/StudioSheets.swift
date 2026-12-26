@@ -34,6 +34,7 @@ struct StudioPanelSheet: View {
             }
         }
         .presentationDetents(detents)
+        .presentationCornerRadius(Radius.sheet)
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.canvas)
     }
@@ -157,9 +158,12 @@ private struct StudioFormatPanel: View {
                 Text(detail).font(.system(size: TextSize.caption).monospacedDigit()).foregroundStyle(Theme.muted)
             }
             .foregroundStyle(Theme.ink)
-            .frame(maxWidth: .infinity, minHeight: 108)
-            .background(active ? Theme.fillActive : Theme.fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(active ? Theme.ink.opacity(0.5) : Color.clear))
+            .frame(maxWidth: .infinity, minHeight: 120)
+            .background(active ? Theme.accent.opacity(0.10) : Theme.card, in: RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous).strokeBorder(active ? Theme.accent : Color.clear, lineWidth: 1.5))
+            .overlay(alignment: .topTrailing) {
+                if active { SelectedMark().padding(12) }
+            }
         }
         .buttonStyle(PressScaleStyle())
         .accessibilityAddTraits(active ? .isSelected : [])

@@ -162,7 +162,7 @@ struct PanelPreferences: Codable, Equatable {
     var layout: ModelPanel {
         get {
             switch template {
-            case .standard: return ModelPanel()
+            case .standard: return ModelPanel(height: .full)
             case .compact:
                 return ModelPanel(blocks: [.init(.search), .init(.favorites, .chips), .init(.recent, .portraits),
                                            .init(.reasoning), .init(.all), .init(.settings)],

@@ -4,7 +4,7 @@ import UIKit
 
 /// Состояние приложения: адрес ПК, вход, список диалогов.
 enum MainScreen: Equatable {
-    case chat, studio, recents, agent
+    case chat, studio, recents, agent, workspace
 }
 
 @MainActor

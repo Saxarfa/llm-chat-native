@@ -20,7 +20,8 @@ final class LiveStatusTests: XCTestCase {
     }
 
     func testFinalPhrasesKeepPreviousLabel() {
-        for phase in ["Поиск завершён", "Источник прочитан", "База знаний проверена", "Источники Google Search получены"] {
+        for phase in ["Поиск завершён", "Источник прочитан", "Страница прочитана", "База знаний проверена",
+                      "Источники Google Search получены", "Источники ChatGPT", "Источники OpenAI", "Источники Claude"] {
             XCTAssertNil(LiveStatus.label(phase), phase)
         }
     }

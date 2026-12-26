@@ -5,7 +5,8 @@ import SwiftUI
 struct ActorsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    /// Сессия с актёром началась: окно выбора модели под этим окном тоже закрывается.
+    /// Из панели разделов здесь открывается та же библиотека, что из выбора модели.
+    var onMenu: DrawerAction? = nil
     let onStart: () -> Void
     @State private var actors: [ActorPreset] = []
     @State private var loading = true
@@ -20,17 +21,33 @@ struct ActorsSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            SheetBar(title: "Актёры и пресеты", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
-                CircleIconButton(symbol: "plus", label: "Новый пресет") {
-                    editing = Draft(actor: ActorPreset(model: model.activeModelID, settings: model.settings))
+            if let onMenu {
+                HStack {
+                    CircleIconButton(symbol: "line.3.horizontal", label: "Меню") { onMenu() }
+                    Spacer()
+                    if !actors.isEmpty { newPreset }
                 }
-                .disabled(model.offline || PhoneModelID.isPhone(model.activeModelID))
+                .frame(height: Theme.headerButton)
+                .padding(.horizontal, Theme.headerInset)
+            } else {
+                SheetBar(title: "Актёры и пресеты", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
+                    newPreset
+                }
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
+                    if onMenu != nil {
+                        Text("Актёры и пресеты")
+                            .font(.system(size: TextSize.screen, weight: .bold))
+                            .foregroundStyle(Theme.ink)
+                            .padding(.leading, 28 - RowMetrics.cardInset)
+                            .accessibilityAddTraits(.isHeader)
+                    }
                     if let problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
                     if loading {
                         ProgressView().tint(Theme.muted).frame(maxWidth: .infinity).padding(.top, 40)
+                    } else if actors.isEmpty, problem == nil, onMenu != nil {
+                        firstPreset
                     } else if actors.isEmpty, problem == nil {
                         Text("Пресетов пока нет")
                             .font(.system(size: TextSize.note))
@@ -44,15 +61,16 @@ struct ActorsSheet: View {
                 .animation(Theme.appear, value: loading)
                 .animation(Theme.appear, value: problem)
                 .padding(.horizontal, RowMetrics.cardInset)
-                .padding(.top, 8)
+                .padding(.top, onMenu == nil ? 8 : 24)
                 .padding(.bottom, 32)
             }
+            if onMenu != nil { SectionBar() }
         }
-        .background(Theme.sheet.ignoresSafeArea())
+        .background((onMenu == nil ? Theme.sheet : Theme.canvas).ignoresSafeArea())
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
-        .presentationCornerRadius(Radius.panel)
+        .presentationCornerRadius(Radius.sheet)
         .task(id: model.presetRevision) { await load() }
         .sheet(item: $editing) { draft in
             ActorEditor(actor: draft.actor) { Task { await load() } }
@@ -69,6 +87,60 @@ struct ActorsSheet: View {
         .accessibilityIdentifier("actors.sheet")
     }
 
+    private var cannotCreate: Bool { model.offline || PhoneModelID.isPhone(model.activeModelID) }
+
+    private func create() {
+        editing = Draft(actor: ActorPreset(model: model.activeModelID, settings: model.settings))
+    }
+
+    private var newPreset: some View {
+        CircleIconButton(symbol: "plus", label: "Новый пресет", action: create)
+            .disabled(cannotCreate)
+    }
+
+    private var firstPreset: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                ForEach(["book", "text.bubble", "rectangle.on.rectangle.angled", "photo.badge.plus", "character.bubble"], id: \.self) { icon in
+                    let center = icon == "rectangle.on.rectangle.angled"
+                    LineIcon(icon, size: IconSize.hero)
+                        .foregroundStyle(center ? Color.white : Theme.muted)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .aspectRatio(1, contentMode: .fit)
+                        .frame(maxWidth: 56, maxHeight: 56)
+                        .background(center ? Theme.accent : Theme.capsuleControl, in: RoundedRectangle(cornerRadius: Radius.control))
+                        .opacity(icon == "book" || icon == "character.bubble" ? 0.4 : 1)
+                }
+            }
+            .frame(height: 56)
+            .padding(.bottom, 22)
+            Text("Создайте первый пресет")
+                .font(.system(size: TextSize.body, weight: .bold))
+                .foregroundStyle(Theme.ink)
+            Text(model.offline ? "Для создания пресета нужно подключение к сайту." : cannotCreate ? "Для создания пресета выберите модель с компьютера или из облака." : "Выберите модель, задайте роль и сохраните её настройки для новых сессий.")
+                .font(.system(size: TextSize.note))
+                .foregroundStyle(Theme.muted)
+                .lineSpacing(4)
+                .frame(maxWidth: 340)
+                .padding(.top, 8)
+            Button(action: create) {
+                Text("Создать пресет")
+                    .font(.system(size: TextSize.note, weight: .semibold))
+                    .foregroundStyle(Theme.buttonPrimaryText)
+                    .padding(.horizontal, 22)
+                    .frame(height: 48)
+                    .background(Theme.buttonPrimary, in: Capsule())
+            }
+            .buttonStyle(PressScaleStyle())
+            .disabled(cannotCreate)
+            .opacity(cannotCreate ? 0.45 : 1)
+            .padding(.top, 24)
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+        .containerRelativeFrame(.vertical) { height, _ in max(280, height - 112) }
+    }
+
     private var asking: Binding<Bool> {
         Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })
     }
@@ -79,7 +151,7 @@ struct ActorsSheet: View {
                 if actor.id != actors.first?.id { CardDivider(inset: 76) }
                 Button {
                     model.start(actor)
-                    dismiss()
+                    if onMenu == nil { dismiss() }
                     onStart()
                 } label: {
                     row(actor)

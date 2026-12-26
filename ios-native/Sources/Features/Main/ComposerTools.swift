@@ -6,7 +6,7 @@ import SwiftUI
 /// Поиск и базы знаний — для сессии, память — для модели. Рассуждения учитывают пресет панели.
 struct ComposerToolsSheet: View {
     enum Source {
-        case camera, photo, file
+        case camera, photo, file, settings
     }
 
     @Environment(AppModel.self) private var model
@@ -35,6 +35,9 @@ struct ComposerToolsSheet: View {
                         }
                         ToolRow(title: "Добавить файлы", symbol: "doc.badge.plus") { pick(.file) }
                             .accessibilityIdentifier("tools.file")
+                        CardDivider(inset: RowMetrics.textInset)
+                        ToolRow(title: "Настройки модели", symbol: "slider.horizontal.3") { pick(.settings) }
+                            .accessibilityIdentifier("chat.parameters")
                     }
                     if onPhone {
                         SettingsCard {

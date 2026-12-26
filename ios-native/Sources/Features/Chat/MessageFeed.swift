@@ -409,12 +409,14 @@ struct MessageFeed: View {
                                             .padding(.top, FeedMetrics.actionsOverlap - 8)
                                             .transition(.opacity)
                                     }
-                                    // Место прежней подписи «…может ошибаться» (убрана 20.11.2026): пустая полоса держит
-                                    // тот же отступ до поля ввода, и касание по ней, как по всей ленте, убирает клавиатуру.
-                                    Color.clear
-                                        .frame(height: 16)
-                                        .padding(.top, (suggestions ? 0 : FeedMetrics.actionsOverlap) - 10)
-                                        .transition(.identity)
+                                    Text("Selene может ошибаться. Проверяйте важную информацию.")
+                                        .font(.system(size: TextSize.caption))
+                                        .foregroundStyle(Theme.muted)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.top, suggestions ? 8 : FeedMetrics.actionsOverlap)
+                                        .padding(.bottom, 12)
+                                        .transition(.opacity)
                                 }
                                 Color.clear
                                     .frame(height: 1)
@@ -1156,7 +1158,7 @@ private struct UserMessageView: View {
                 let long = LongText.isLongQuestion(message.text)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(long && !expanded ? String(message.text.prefix(4000)) : message.text)
-                        .font(.system(size: TextSize.reading))
+                        .font(.system(size: TextSize.body))
                         .foregroundStyle(Theme.ink)
                         .lineSpacing(3)
                         .lineLimit(long && !expanded ? LongText.questionLines : nil)
@@ -1173,10 +1175,10 @@ private struct UserMessageView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
-                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Radius.question, style: .continuous))
+                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Radius.question, style: .continuous))
                     .contextMenu { menu }
             }
         }

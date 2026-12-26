@@ -59,6 +59,9 @@ struct MainView: View {
                     } else if model.screen == .agent {
                         AgentScreen(onMenu: toggle)
                             .transition(.opacity)
+                    } else if model.screen == .workspace {
+                        ActorsSheet(onMenu: toggle, onStart: { model.screen = .chat })
+                            .transition(.opacity)
                     } else if model.screen == .recents {
                         RecentsScreen(onMenu: toggle)
                             .transition(.opacity)
@@ -73,6 +76,7 @@ struct MainView: View {
                     .scrollDisabled(swiping)
                     // Меню, которые проверку в действии сделать не могут («⋯» под ответом), выключаются.
                     .environment(\.drawerSwiping, swiping)
+                    .environment(\.motionPaused, isOpen || swiping)
                     .background(Theme.canvas.ignoresSafeArea())
                     .overlay {
                         Theme.canvas.opacity(0.62 * progress)

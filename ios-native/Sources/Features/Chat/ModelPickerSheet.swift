@@ -59,7 +59,7 @@ struct ModelPickerSheet: View {
         }
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
-        .presentationCornerRadius(Radius.panel)
+        .presentationCornerRadius(Radius.sheet)
         .task { if !model.offline { await model.refreshModels() } }
         .settingsNotice()
         .sheet(isPresented: $showSettings) {
@@ -87,7 +87,7 @@ struct ModelPickerSheet: View {
         let blocks = layout.blocks.filter(\.visible)
         let sections = searching ? [:] : catalog.sections(blocks, current: model.activeModelID, recent: model.recentModels)
         return VStack(spacing: 0) {
-            SheetBar(title: "Выбор модели", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
+            SheetBar(title: "Модель", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
                 CircleIconButton(symbol: "slider.horizontal.3", label: "Панель моделей") { showEditor = true }
                     .accessibilityIdentifier("picker.panel")
                     .overlay(alignment: .leading) {
@@ -97,7 +97,7 @@ struct ModelPickerSheet: View {
                     }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 18) {
                     if model.allModels.isEmpty { emptyState.padding(.vertical, 24) }
                     ForEach(blocks) { block in
                         if block.kind == .search {
@@ -144,7 +144,7 @@ struct ModelPickerSheet: View {
         case .reasoning:
             if let reasoning = model.panelLevels(model.activeModelID).first(where: { $0.value == model.panelLevel }) {
                 SettingsCard {
-                    navRow(title: "Рассуждения", value: reasoning.label, identifier: "picker.reasoning") { path.append(.reasoning) }
+                    navRow(title: "Усилия", value: reasoning.label, identifier: "picker.reasoning") { path.append(.reasoning) }
                 }
             }
         case .other:
@@ -401,7 +401,7 @@ private struct ReasoningPage: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            SheetBar(title: "Рассуждения", symbol: "chevron.left", label: "Назад", action: { back() })
+            SheetBar(title: "Усилия", symbol: "chevron.left", label: "Назад", action: { back() })
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if model.panelChoice != nil {

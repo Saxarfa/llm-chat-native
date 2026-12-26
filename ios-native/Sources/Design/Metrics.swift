@@ -8,6 +8,7 @@ enum TextSize {
     static let title: CGFloat = 28
     /// Заголовок раздела над содержимым («Студия»).
     static let screen: CGFloat = 22
+    static let greeting: CGFloat = 23
     /// Строки, заголовки окон, главные кнопки.
     static let body: CGFloat = 17
     /// Текст для чтения и ввода: вопрос, поле капсулы, заметки, редакторы.
@@ -22,6 +23,7 @@ enum TextSize {
 
 /// Размеры значков SF Symbols.
 enum IconSize {
+    static let tab: CGFloat = 22
     /// Рисунок пустого места.
     static let hero: CGFloat = 28
     /// Кружок выбора, значок на картинке.
@@ -48,4 +50,8 @@ enum Radius {
     static let large: CGFloat = 20
     /// Карточка настроек, капсула, окно.
     static let panel: CGFloat = 26
+    static let question: CGFloat = 22
+    static let composer: CGFloat = 28
+    static let sheet: CGFloat = 34
+    static let poster: CGFloat = 30
 }

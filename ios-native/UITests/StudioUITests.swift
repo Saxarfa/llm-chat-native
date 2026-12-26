@@ -90,6 +90,26 @@ final class StudioUITests: XCTestCase {
         XCTAssertTrue(element(app, "chat.input").waitForExistence(timeout: 5))
     }
 
+    func testIdeaKeepsDraftAndArtwork() {
+        let app = launch("studio")
+        let ideas = element(app, "studio.ideas")
+        XCTAssertTrue(ideas.waitForExistence(timeout: 10))
+        let prompt = element(app, "studio.prompt")
+        let original = prompt.value as? String ?? ""
+        ideas.tap()
+        let use = element(app, "studio.idea.use")
+        XCTAssertTrue(use.waitForExistence(timeout: 5))
+        snap("ui-studio-ideas")
+        element(app, "studio.canvas").swipeLeft()
+        XCTAssertTrue(app.staticTexts["Лето на Ривьере"].waitForExistence(timeout: 5))
+        use.tap()
+        XCTAssertTrue(element(app, "studio.details").waitForExistence(timeout: 5))
+        let value = prompt.value as? String ?? ""
+        XCTAssertTrue(value.hasPrefix(original))
+        XCTAssertTrue(value.contains("Italian Riviera"))
+        XCTAssertFalse(element(app, "studio.stop").exists)
+    }
+
     /// Промпт → «Создать» → ход генерации → готовый арт на сцене.
     func testGenerateArt() {
         let app = launch("studio")

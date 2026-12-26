@@ -52,7 +52,7 @@ struct AgentScreen: View {
             } else {
                 VStack(spacing: 0) {
                     if let problem = agent.problem {
-                AgentProblem(text: problem).padding(.horizontal, 15)
+                        AgentProblem(text: problem).padding(.horizontal, 16)
                     }
                     SectionBar()
                 }
@@ -117,29 +117,38 @@ struct AgentScreen: View {
         let agent = model.agent
         return HStack(spacing: 8) {
             CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
-            if agent.folder != nil {
+            if agent.folder != nil, agent.started {
                 Button { open(.sessions) } label: {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(agent.title)
-                            .font(.system(size: TextSize.body, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                            .id(agent.title)
-                            .transition(.opacity)
-                        Text(AgentText.folderName(agent.folder ?? "") + (agent.status?.branch.map { " · " + $0 } ?? ""))
-                            .font(.system(size: TextSize.caption))
-                            .foregroundStyle(Theme.muted)
-                    }
-                    .lineLimit(1)
-                    .animation(AgentMotion.appear, value: agent.title)
-                    .frame(minHeight: Theme.headerButton)
-                    .padding(.leading, 4)
-                    .contentShape(Rectangle())
+                    Text(agent.title)
+                        .font(.system(size: TextSize.body, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                        .id(agent.title)
+                        .transition(.opacity)
+                        .lineLimit(1)
+                        .animation(AgentMotion.appear, value: agent.title)
+                        .frame(minHeight: Theme.headerButton)
+                        .padding(.leading, 4)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(PressScaleStyle())
                 .accessibilityIdentifier("agent.sessions")
             }
             Spacer(minLength: 0)
-            if agent.folder != nil { capsule }
+            if agent.folder != nil, agent.started {
+                capsule
+            } else if !agent.denied {
+                Menu {
+                    Button("Все сессии", icon: "text.bubble") { open(.sessions) }
+                    Button("Открыть папку", icon: "folder") { open(.folders) }
+                } label: {
+                    LineIcon("ellipsis", size: Theme.headerGlyph)
+                        .foregroundStyle(Theme.ink)
+                        .frame(width: Theme.headerButton, height: Theme.headerButton)
+                        .glassChrome(Circle())
+                }
+                .accessibilityLabel("Действия агента")
+                .disabled(model.offline || agent.opening)
+            }
         }
         .padding(.horizontal, Theme.headerInset)
         .frame(height: Theme.headerButton)
@@ -164,6 +173,9 @@ struct AgentScreen: View {
                 .transition(.opacity)
             }
             Menu {
+                if let folder = agent.folder {
+                    Text(AgentText.folderName(folder) + (agent.status?.branch.map { " · " + $0 } ?? ""))
+                }
                 Button("Новая сессия", icon: "square.and.pencil") {
                     Haptics.tap()
                     Task { await agent.renew() }
@@ -218,23 +230,94 @@ struct AgentScreen: View {
         } else if !agent.known, model.preview == nil {
             if agent.problem == nil { DelayedSpinner() } else { Color.clear }
         } else {
-            VStack(spacing: 18) {
-                Text(agent.folder == nil ? "С какой папкой работаем?" : "Чем займёмся?")
-                    .font(Theme.display(21))
-                    .foregroundStyle(Theme.muted)
-                    .multilineTextAlignment(.center)
-                Button { open(.sessions) } label: {
-                    HStack(spacing: 7) {
-                        LineIcon("folder", size: IconSize.action)
-                        Text(agent.folder.map(AgentText.folderName) ?? "Выбрать папку").lineLimit(1)
-                        LineIcon("chevron.down", size: IconSize.badge, weight: .semibold).foregroundStyle(Theme.muted)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Агент")
+                        .font(.system(size: TextSize.screen, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                        .accessibilityAddTraits(.isHeader)
+                    sectionHeading("Рабочая папка")
+                    Button { open(.sessions) } label: {
+                        HStack(spacing: 14) {
+                            LineIcon("folder", size: IconSize.tab).foregroundStyle(Theme.muted)
+                            Text(agent.folder.map(AgentText.folderName) ?? "Выбрать папку").lineLimit(1)
+                            Spacer(minLength: 0)
+                            LineIcon("chevron.down", size: IconSize.inline)
+                        }
+                        .font(.system(size: TextSize.body))
+                        .foregroundStyle(Theme.ink)
+                        .frame(minHeight: 56)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RowPressStyle())
+                    .accessibilityIdentifier("agent.start.sessions")
+                    let rows = recent
+                    if !rows.isEmpty {
+                        sectionHeading("Недавние сессии")
+                        ForEach(rows) { item in
+                            recentSession(item)
+                        }
                     }
                 }
-                .buttonStyle(PillButtonStyle())
-                .accessibilityIdentifier("agent.start.sessions")
+                .padding(.horizontal, 28)
+                .padding(.top, 24)
+                .padding(.bottom, 32)
             }
-            .padding(.horizontal, 24)
+            .scrollIndicators(.hidden)
+            .task { if agent.folder == nil { await agent.loadProjects() } }
+            .refreshable { await agent.loadProjects() }
         }
+    }
+
+    private struct Recent: Identifiable {
+        let folder: String
+        let session: AgentSession
+        var id: String { folder + "\0" + session.id }
+    }
+
+    private var recent: [Recent] {
+        let agent = model.agent
+        let rows = agent.projects.flatMap { project in
+            project.sessions.compactMap { session -> Recent? in
+                if session.id == agent.session, AgentText.sameFolder(project.folder, agent.folder) { return nil }
+                return Recent(folder: project.folder, session: session)
+            }
+        }
+        return Array(rows.sorted { $0.session.changed > $1.session.changed }.prefix(8))
+    }
+
+    private func sectionHeading(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: TextSize.note))
+            .foregroundStyle(Theme.muted)
+            .padding(.top, 32)
+            .padding(.bottom, 6)
+    }
+
+    private func recentSession(_ item: Recent) -> some View {
+        let agent = model.agent
+        return Button {
+            Haptics.tap()
+            Task { await agent.open(item.folder, session: item.session.id) }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.session.title)
+                        .font(.system(size: TextSize.body))
+                        .foregroundStyle(Theme.ink)
+                    Text(AgentText.folderName(item.folder))
+                        .font(.system(size: TextSize.note))
+                        .foregroundStyle(Theme.muted)
+                }
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if agent.running.contains(item.session.id) { AtomIndicator(size: 16, orbits: true) }
+            }
+            .frame(minHeight: 72)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+        .disabled(agent.opening)
     }
 
     private func notice(_ text: String) -> some View {
@@ -313,7 +396,7 @@ private struct AgentComposer: View {
             }
             card(expanded: expanded)
         }
-        .padding(.horizontal, expanded ? 8 : 15)
+        .padding(.horizontal, expanded ? 7 : 16)
         .padding(.top, 6)
         .padding(.bottom, focused ? 8 : 0)
         .animation(.easeOut(duration: 0.18), value: agent.problem)
@@ -335,7 +418,7 @@ private struct AgentComposer: View {
 
     private func card(expanded: Bool) -> some View {
         let agent = model.agent
-        let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : 25, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : Radius.composer, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             if !agent.pictures.isEmpty { pictures }
             // Одно и то же поле в обоих видах (меняются только отступы) — фокус не теряется.
@@ -354,8 +437,8 @@ private struct AgentComposer: View {
                     .allowsHitTesting(focused)
                     .padding(.leading, expanded ? 13 : 58)
                     .padding(.trailing, expanded ? 13 : 96)
-                    .padding(.top, expanded ? 16 : 15.5)
-                    .padding(.bottom, expanded ? 61 : 15.5)
+                    .padding(.top, expanded ? 16 : 17.5)
+                    .padding(.bottom, expanded ? 61 : 17.5)
                     .accessibilityIdentifier("agent.input")
                 controls(expanded: expanded)
             }
@@ -384,10 +467,9 @@ private struct AgentComposer: View {
                 .transition(AgentMotion.button)
             }
             if !agent.busy || agent.canSend {
-                // Нечего отправлять — светлая с бледной стрелкой, как в чате.
                 round("arrow.up", label: agent.busy ? "Добавить в очередь" : "Отправить",
-                      ink: agent.canSend ? .white : Theme.buttonPrimaryText.opacity(0.4),
-                      face: agent.canSend ? Theme.send : Theme.buttonPrimary) { submit() }
+                      ink: agent.canSend ? Theme.buttonPrimaryText : Theme.muted,
+                      face: agent.canSend ? Theme.buttonPrimary : Theme.capsuleControl) { submit() }
                     .disabled(!agent.canSend)
                     .accessibilityIdentifier("agent.send")
                     .transition(AgentMotion.button)
@@ -395,8 +477,8 @@ private struct AgentComposer: View {
         }
         .animation(.easeOut(duration: 0.18), value: agent.busy)
         .animation(.easeOut(duration: 0.18), value: agent.canSend)
-        .padding(.horizontal, 8)
-        .padding(.bottom, 7)
+        .padding(.horizontal, expanded ? 8 : 10)
+        .padding(.bottom, expanded ? 7 : 10)
     }
 
     private func dictate() {

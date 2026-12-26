@@ -151,14 +151,16 @@ final class ClaudeLookUITests: XCTestCase {
         let chip = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Модель:")).firstMatch
         let send = app.buttons["Отправить"].firstMatch
         XCTAssertFalse(chip.exists, "в строке-капсуле модели нет")
-        XCTAssertTrue(send.exists)
-        XCTAssertFalse(send.isEnabled, "отправлять нечего")
+        XCTAssertTrue(app.buttons["Надиктовать сообщение"].firstMatch.exists)
+        XCTAssertFalse(send.exists, "в пустой капсуле диктовка")
         XCTAssertLessThan(input.frame.maxY, element(app, "tab.chat").frame.minY, "панель разделов под капсулой")
         sleep(1)
         snap("ui-k1-pill")
         input.tap()
         XCTAssertTrue(chip.waitForExistence(timeout: 5), "с клавиатурой — карточка с моделью")
         sleep(1)
+        XCTAssertTrue(send.exists)
+        XCTAssertFalse(send.isEnabled, "отправлять нечего")
         snap("ui-k2-keyboard")
         app.skipKeyboardTip()
         input.typeText("Привет")
@@ -210,7 +212,7 @@ final class ClaudeLookUITests: XCTestCase {
     }
 
     /// Капсула и выбор модели как у Claude (просьба пользователя 22.11.2026): касание капсулы — клавиатура и карточка
-    /// с моделью и уровнем; чип — окно выбора на половину экрана, клавиатура уходит; потянули вверх — во весь экран;
+    /// с моделью и уровнем. Чип раскрывает окно модели, клавиатура уходит.
     /// выбрали модель — окно закрывается, клавиатура и карточка возвращаются; уровень — так же; отправка — капсула вниз.
     func testCapsuleModelFlow() {
         let app = launch("thread")
@@ -226,21 +228,25 @@ final class ClaudeLookUITests: XCTestCase {
         snap("ui-f1-card")
 
         chip.tap()
-        let title = app.staticTexts["Выбор модели"].firstMatch
+        let title = app.staticTexts["Модель"].firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         let hidden = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: keyboard)
         wait(for: [hidden], timeout: 5)
         sleep(1)
-        snap("ui-f2-picker-half")
+        snap("ui-f2-picker-full")
         let height = app.windows.firstMatch.frame.height
-        XCTAssertGreaterThan(title.frame.minY, height * 0.3, "окно открылось на половину экрана")
+        XCTAssertLessThan(title.frame.minY, height * 0.3, "окно сразу во весь экран")
 
-        // Потянули за шапку окна вверх — окно во весь экран.
+        // Нижняя позиция панели остаётся доступной жестом.
         let start = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -height * 0.45)))
+        start.press(forDuration: 0.15, thenDragTo: start.withOffset(CGVector(dx: 0, dy: height * 0.31)))
         sleep(1)
-        snap("ui-f3-picker-full")
-        XCTAssertLessThan(title.frame.minY, height * 0.3, "потянули вверх — окно во весь экран")
+        XCTAssertGreaterThan(title.frame.minY, height * 0.3)
+        snap("ui-f3-picker-half")
+        let low = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        low.press(forDuration: 0.15, thenDragTo: low.withOffset(CGVector(dx: 0, dy: -height * 0.4)))
+        sleep(1)
+        XCTAssertLessThan(title.frame.minY, height * 0.3)
 
         // Модель выбрана — окно закрылось, клавиатура и карточка с новой моделью вернулись.
         let opus = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Claude Opus 5.5'")).firstMatch

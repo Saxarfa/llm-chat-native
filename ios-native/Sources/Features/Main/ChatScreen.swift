@@ -13,6 +13,7 @@ struct ChatScreen: View {
     /// что-то пойдёт не так, экран остаётся видимым.
     @State private var arrived = true
     @State private var capsuleArrived = true
+    @AppStorage("llm_new_year_style") private var snowing = false
     @State private var showParameters = false
     @State private var showBranches = false
     @State private var showContext = false
@@ -34,6 +35,11 @@ struct ChatScreen: View {
                 welcome
                     .padding(.horizontal, 24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background {
+                        if snowing && !model.incognitoMode {
+                            FallingSnow().ignoresSafeArea(.container, edges: .top)
+                        }
+                    }
                     .contentShape(Rectangle())
                     .onTapGesture { Keyboard.hide() }
                     .gesture(DragGesture(minimumDistance: 12).onEnded { value in
@@ -147,10 +153,8 @@ struct ChatScreen: View {
         }
     }
 
-    /// Шапка как у Claude (замер 16.11.2026): стеклянные кнопки 44 pt в 20 pt от краёв, центр — в 22 pt
-    /// ниже безопасной зоны. Слева меню; в открытой сессии — её название, справа кольцо контекста и «⋯» в общей капсуле;
-    /// в новой — «Настройки модели» и призрак «Инкогнито»; в режиме инкогнито — заголовок
-    /// «Инкогнито» и светлый круг с призраком (нажатие выходит из режима).
+    /// Стеклянные кнопки 44 pt в 20 pt от краёв.
+    /// В правой капсуле новой сессии — снег и инкогнито. У открытой — новая сессия и меню.
     private var header: some View {
         let incognito = model.incognitoMode
         return ZStack {
@@ -163,16 +167,6 @@ struct ChatScreen: View {
             }
             HStack(spacing: 8) {
                 CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
-                if let chat = model.activeChat, !chat.temporary {
-                    Text(chat.title)
-                        .font(.system(size: TextSize.body, weight: .semibold))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                        .padding(.leading, 4)
-                        .id(chat.id)
-                        .transition(.opacity)
-                        .accessibilityIdentifier("chat.title")
-                }
                 Spacer(minLength: 0)
                 if let chat = model.activeChat, !chat.temporary {
                     openChatCapsule(chat)
@@ -192,27 +186,25 @@ struct ChatScreen: View {
         .frame(height: Theme.headerButton)
     }
 
-    /// Открытая сессия: кольцо контекста (когда занятость известна) и «⋯» в общей стеклянной капсуле.
+    /// В меню остаются название сессии и данные контекста.
     private func openChatCapsule(_ chat: ChatSummary) -> some View {
         HStack(spacing: 0) {
-            if let share = model.activeContext?.fraction {
-                headerIcon(label: "Контекст: \(ContextSheet.percent(share))", action: {
-                    Keyboard.hide()
-                    showContext = true
-                }) {
-                    HeaderContextRing(share: share, spinning: model.compacting[chat.id] != nil,
-                                      pending: model.contextInfos[chat.id]?.pending.isEmpty == false)
-                }
-                .accessibilityIdentifier("chat.context")
-                .transition(.opacity)
+            headerIcon(label: "Новая сессия", action: { model.activeChatID = nil }) {
+                LineIcon("square.and.pencil", size: Theme.headerGlyph)
             }
+            .accessibilityIdentifier("chat.new")
             Menu {
-                Button {
-                    model.activeChatID = nil
-                } label: {
-                    Label("Новая сессия", icon: "square.and.pencil")
+                Section(chat.title) {
+                    if let share = model.activeContext?.fraction {
+                        Button {
+                            Keyboard.hide()
+                            showContext = true
+                        } label: {
+                            Label("Контекст · \(ContextSheet.percent(share))", icon: "gauge.with.dots.needle.67percent")
+                        }
+                        .accessibilityIdentifier("chat.context")
+                    }
                 }
-                Divider()
                 Button {
                     openParameters()
                 } label: {
@@ -245,19 +237,19 @@ struct ChatScreen: View {
             .accessibilityIdentifier("chat.more")
         }
         .glassChrome(Capsule())
-        .animation(Theme.spring, value: model.activeContext?.fraction == nil)
     }
 
-    /// Новая сессия: «Настройки модели» и призрак «Инкогнито» в общей капсуле.
     private var newChatCapsule: some View {
         HStack(spacing: 0) {
-            headerIcon(label: "Настройки модели", action: { openParameters() }) {
-                LineIcon("slider.horizontal.3", size: Theme.headerGlyph - 1)
+            headerIcon(label: snowing ? "Выключить снег" : "Включить снег", action: {
+                snowing.toggle()
+            }) {
+                LineIcon(snowing ? "snowflake" : "snowflake.slash", size: IconSize.tab)
             }
-            .accessibilityIdentifier("chat.parameters")
+            .accessibilityIdentifier("chat.snow")
             headerIcon(label: "Инкогнито", action: { model.toggleIncognito() }) {
                 GhostGlyph(lineWidth: 1.5)
-                    .frame(width: 17, height: 19)
+                    .frame(width: 18, height: 20)
             }
             .accessibilityIdentifier("chat.incognito")
         }
@@ -270,7 +262,7 @@ struct ChatScreen: View {
             model.toggleIncognito()
         } label: {
             GhostGlyph(lineWidth: 1.6)
-                .frame(width: 17, height: 19)
+                .frame(width: 18, height: 20)
                 .foregroundStyle(Theme.buttonPrimaryText)
                 .frame(width: Theme.headerButton, height: Theme.headerButton)
                 .glassChrome(Circle(), tint: Theme.buttonPrimary)
@@ -325,7 +317,7 @@ struct ChatScreen: View {
                 // остаются: стоят по центру свободного места, поднимаются с ним и чуть уменьшаются. Ничего не гаснет
                 // и не подменяется — прежний переезд приветствия в поле ввода требовал совпадения двух текстов.
                 VStack(spacing: 14) {
-                    SeleneMark(size: 44, shown: arrived)
+                    SeleneMark(size: 36, shown: arrived)
                     GreetingLine(text: Self.greeting(model), shown: arrived)
                 }
                 .scaleEffect(typing ? 0.92 : 1)
@@ -358,8 +350,9 @@ struct ChatScreen: View {
 
     static func greeting(_ model: AppModel) -> String {
         if let actor = model.activeActor { return actor.greeting.isEmpty ? actor.name : actor.greeting }
-        guard let name = model.user?.shownName, !name.isEmpty else { return "Чем займёмся?" }
-        return "Чем займёмся, \(name)?"
+        if Calendar.current.component(.hour, from: Date()) < 6 { return "Привет, сова" }
+        guard let name = model.user?.shownName, !name.isEmpty else { return "Привет" }
+        return "Привет, \(name)"
     }
 }
 
@@ -395,8 +388,8 @@ private struct GreetingLine: View {
                 .opacity(shown ? 1 : 0)
                 .animation(.easeOut(duration: 0.4).delay(0.6), value: shown)
         }
-        .font(Theme.display(26))
-        .foregroundStyle(Theme.caption)
+        .font(Theme.display(TextSize.greeting))
+        .foregroundStyle(Theme.ink.opacity(0.8))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(text)
     }
@@ -431,6 +424,7 @@ struct ComposerBar: View {
     @State private var retryError: String?
     @State private var showContext = false
     @State private var showModelSettings = false
+    @AppStorage("llm_new_year_style") private var snowing = false
 
     /// Смена модели из окна выбора — «счётчик уровня» (выбор пользователя 23.11.2026): название
     /// перетекает через размытие, уровень прокручивается, ширина чипа идёт той же пружиной.
@@ -532,13 +526,18 @@ struct ComposerBar: View {
             }
             VStack(spacing: 0) {
                 card(live: live, expanded: expanded)
+                    .overlay(alignment: .top) {
+                        if snowing && model.activeChatID == nil && !expanded && !model.incognitoMode {
+                            ComposerSnow().allowsHitTesting(false)
+                        }
+                    }
                 if Prices.shown || model.preview == .cost, let chat = model.activeChat, !chat.temporary, !model.offline {
                     SessionCostBadge(chat: chat, open: onCost)
                         .id(chat.id)
                 }
             }
         }
-        .padding(.horizontal, expanded ? 8 : 15)
+        .padding(.horizontal, expanded ? 7 : 16)
         .padding(.top, 6)
         // Без клавиатуры под капсулой — панель разделов, отступ до неё задаёт она.
         .padding(.bottom, focused ? 8 : 0)
@@ -627,7 +626,7 @@ struct ComposerBar: View {
     // строка — высота 50, кнопки 36 с полем 7–8; карточка с клавиатурой — высота 96,
     // текст 16 pt сверху (поле 16), ряд кнопок 36 снизу (поле 7).
     private func card(live: AppModel.LiveState?, expanded: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : 25, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : Radius.composer, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             if model.editing != nil {
                 editBanner
@@ -661,10 +660,10 @@ struct ComposerBar: View {
                     // Пока поле не в фокусе, текст подсказки не ловит касания: иначе палец «таскал»
                     // её вверх-вниз (внутренняя прокрутка поля). Нажатие ловит подложка карточки.
                     .allowsHitTesting(focused)
-                    .padding(.leading, expanded ? 13 : (model.panel.layout.tools.contains(.attach) ? 58 : 18))
+                    .padding(.leading, expanded ? 13 : (model.panel.layout.tools.contains(.attach) ? 64 : 18))
                     .padding(.trailing, expanded ? 13 : (model.panel.layout.tools.contains(.mic) ? 96 : 54))
-                    .padding(.top, expanded ? 16 : 15.5)
-                    .padding(.bottom, expanded ? 61 : 15.5)
+                    .padding(.top, expanded ? 16 : 18)
+                    .padding(.bottom, expanded ? 65 : 18)
                     .accessibilityIdentifier("chat.input")
                 controls(live: live, expanded: expanded)
             }
@@ -675,7 +674,7 @@ struct ComposerBar: View {
                 .onTapGesture { focused = true }
         }
         .overlay(shape.strokeBorder(Theme.capsuleLine).allowsHitTesting(false))
-        .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+        .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
     }
 
     /// На узкой капсуле оставляем место для остановки и отправки даже с шестью инструментами.
@@ -719,14 +718,17 @@ struct ComposerBar: View {
                                 active: canSend, action: submit)
                         .transition(.scale.combined(with: .opacity))
                 }
+            } else if !expanded && tools.contains(.mic) {
+                roundAction(symbol: "waveform", label: "Надиктовать сообщение", style: .send,
+                            active: true, action: toggleDictation)
             } else {
                 roundAction(symbol: model.editing == nil ? "arrow.up" : "checkmark",
                             label: model.editing == nil ? "Отправить" : "Сохранить правку",
                             style: canSend ? .send : .idle, active: canSend, action: submit)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 7)
+        .padding(.horizontal, expanded ? 8 : 10)
+        .padding(.bottom, expanded ? 8 : 10)
     }
 
     private var searchMenu: some View {
@@ -889,6 +891,9 @@ struct ComposerBar: View {
         case .camera: showCamera = true
         case .photo: showPhotos = true
         case .file: showFiles = true
+        case .settings:
+            returnFocus = false
+            showModelSettings = true
         }
     }
 
@@ -950,7 +955,7 @@ struct ComposerBar: View {
     private var placeholder: String {
         if model.editing != nil { return "Исправьте сообщение" }
         guard model.activeChatID == nil else { return "Напишите сообщение" }
-        return "Спросите что-нибудь"
+        return "Спросите Selene"
     }
 
     /// Рассуждения рядом с названием модели: уровень словом («Средний») или «вкл/выкл» — лампочкой.
@@ -1086,15 +1091,7 @@ struct ComposerBar: View {
 
     /// Микрофон: диктовка в поле ввода (речь распознаёт iOS).
     private var micButton: some View {
-        Button {
-            Task {
-                // Продиктованное остаётся в той сессии, где начали говорить.
-                let place = model.draftKey
-                await dictation.toggle(current: text) { value in
-                    if model.draftKey == place { text = value }
-                }
-            }
-        } label: {
+        Button(action: toggleDictation) {
             Group {
                 if dictation.active {
                     // Живые столбики голоса — эффект системного символа, у рисунков набора его нет.
@@ -1115,17 +1112,25 @@ struct ComposerBar: View {
         .accessibilityIdentifier("composer.mic")
     }
 
+    private func toggleDictation() {
+        Task {
+            let place = model.draftKey
+            await dictation.toggle(current: text) { value in
+                if model.draftKey == place { text = value }
+            }
+        }
+    }
+
     private enum ActionStyle {
-        /// Есть что отправить — коралловая; нечего — светлая с бледной стрелкой; «Стоп» — серая.
         case send, idle, stop
     }
 
     private func roundAction(symbol: String, label: String, style: ActionStyle, active: Bool,
                              action: @escaping () -> Void) -> some View {
-        let ink: Color = style == .send ? .white : style == .stop ? Theme.ink : Theme.buttonPrimaryText.opacity(0.4)
-        let face: Color = style == .send ? Theme.send : style == .stop ? Theme.capsuleControl : Theme.buttonPrimary
+        let ink: Color = style == .stop ? Theme.ink : Theme.buttonPrimaryText.opacity(style == .idle ? 0.4 : 1)
+        let face: Color = style == .stop ? Theme.capsuleControl : Theme.buttonPrimary
         return Button(action: action) {
-            LineIcon(symbol, size: style == .stop ? IconSize.badge : IconSize.action, weight: style == .stop ? .bold : .medium)
+            LineIcon(symbol, size: style == .stop ? IconSize.badge : IconSize.large, weight: style == .stop ? .bold : .medium)
                 .foregroundStyle(ink)
                 .frame(width: 36, height: 36)
                 .background(face, in: Circle())

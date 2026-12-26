@@ -4,29 +4,21 @@ import UIKit
 /// Цвета приложения: тёмные — классическая тёмная тема сайта, светлые — светлая (`frontend/src/theme.css`).
 /// Каждый цвет сам меняется вместе с темой (светлая, тёмная или как в системе — см. `Appearance`).
 enum Theme {
-    static let canvas = dynamic(dark: 0x151515, light: 0xF7F5F0)
-    static let surface = dynamic(dark: 0x20201F, light: 0xFFFDF8)
-    static let rail = dynamic(dark: 0x111111, light: 0xEEEBE3)
-    /// Тёмные текстовые цвета — замер снимков Claude 16.11.2026 (PNG с iPhone, без сжатия):
-    /// основной #F9F9F7, вторичный #96958D (подсказка поля, значки под ответом, подписи разделов),
-    /// третичный #888781 (даты, «…может ошибаться»).
-    static let ink = dynamic(dark: 0xF9F9F7, light: 0x302E28)
-    static let muted = dynamic(dark: 0x96958D, light: 0x686256)
-    /// Самый бледный текст (подписи, даты). Контраст не ниже 4,5:1 и на карточках, и на фоне шторок
-    /// (аудит 13.11.2026: было 3,6–3,8).
-    static let subtle = dynamic(dark: 0x888781, light: 0x736C5F)
-    /// Подпись раздела в шторке («Недавние», «Показать все») — у Claude светлее остальных подписей.
-    static let caption = dynamic(dark: 0xC3C2B8, light: 0x5E594E)
-    /// Выбранная строка шторки — плашка #404040 (замер снимка Claude).
-    static let rowSelected = dynamic(UIColor(hex: 0x404040), UIColor(hex: 0x514832, alpha: 0.12))
-    /// Фон страницы «Недавние»: у Claude темнее чата (#0B0B0B).
-    static let page = dynamic(dark: 0x0B0B0B, light: 0xF2F0EA)
+    static let canvas = dynamic(dark: 0x181818, light: 0xF7F5F0)
+    static let surface = dynamic(dark: 0x242424, light: 0xFFFDF8)
+    static let rail = dynamic(dark: 0x181818, light: 0xEEEBE3)
+    static let ink = dynamic(dark: 0xEDEDED, light: 0x302E28)
+    static let muted = dynamic(dark: 0x999999, light: 0x686256)
+    static let subtle = dynamic(dark: 0x909090, light: 0x736C5F)
+    static let caption = dynamic(dark: 0x999999, light: 0x5E594E)
+    static let rowSelected = dynamic(UIColor(hex: 0x262626), UIColor(hex: 0x514832, alpha: 0.12))
+    static let page = dynamic(dark: 0x181818, light: 0xF2F0EA)
     /// Синяя точка у сессии, ответ в которой пришёл, пока её не открывали.
     static let unread = dynamic(dark: 0x4076CF, light: 0x2F6FDB)
     static let line = dynamic(UIColor.white.withAlphaComponent(0.075), UIColor(hex: 0x514832, alpha: 0.11))
     static let fill = dynamic(UIColor.white.withAlphaComponent(0.06), UIColor(hex: 0x514832, alpha: 0.06))
     static let fillActive = dynamic(UIColor.white.withAlphaComponent(0.11), UIColor(hex: 0x514832, alpha: 0.11))
-    static let buttonPrimary = dynamic(dark: 0xF2F0EA, light: 0x34382F)
+    static let buttonPrimary = dynamic(dark: 0xEBEBEB, light: 0x34382F)
     static let buttonPrimaryText = dynamic(dark: 0x151513, light: 0xFFFDF7)
     static let danger = dynamic(dark: 0xD5968A, light: 0xB4513F)
     /// Модель телефона в памяти: точка в чипе и кнопка питания.
@@ -38,20 +30,15 @@ enum Theme {
     static let amber = dynamic(dark: 0xD9A94F, light: 0x8A5A0B)
     /// Синий акцент, как в настройках iOS: переключатели, галочки выбора, выбранная плитка.
     static let accent = dynamic(dark: 0x4A8DF0, light: 0x2F6FDB)
-    /// Поднятая карточка в шторках (группы строк в настройках, меню «+»): у Claude #20201F.
-    static let card = dynamic(dark: 0x20201F, light: 0xFFFFFF)
-    /// Подложка шторок: у Claude как фон чата (#151515), в светлой теме — тёплый серый.
-    static let sheet = dynamic(dark: 0x151515, light: 0xF2F0EA)
+    static let card = dynamic(dark: 0x1D1D1D, light: 0xFFFFFF)
+    static let sheet = dynamic(dark: 0x181818, light: 0xF2F0EA)
     /// Пузырь вопроса в ленте.
-    static let bubble = dynamic(dark: 0x272725, light: 0xEBE8E0)
-    /// Коралловая «Отправить», когда есть что отправлять, — как в приложении Claude.
+    static let bubble = dynamic(dark: 0x162029, light: 0xE8F1FA)
     static let send = Color(hex: 0xC6613F)
-    /// Капсула ввода (замер со снимков Claude на iPhone): строка #2A2A2A с каймой #363636,
-    /// карточка с клавиатурой чуть темнее — #242424; круглые кнопки и чип модели — #363636.
-    static let capsule = dynamic(dark: 0x2A2A2A, light: 0xFFFDF8)
-    static let capsuleOpen = dynamic(dark: 0x242424, light: 0xFFFDF8)
-    static let capsuleLine = dynamic(UIColor(hex: 0x363636), UIColor(hex: 0x514832, alpha: 0.13))
-    static let capsuleControl = dynamic(UIColor(hex: 0x363636), UIColor(hex: 0x514832, alpha: 0.08))
+    static let capsule = dynamic(dark: 0x151515, light: 0xFFFDF8)
+    static let capsuleOpen = capsule
+    static let capsuleLine = dynamic(UIColor(hex: 0x303030), UIColor(hex: 0x514832, alpha: 0.13))
+    static let capsuleControl = dynamic(UIColor(hex: 0x242424), UIColor(hex: 0x514832, alpha: 0.08))
 
     private static func dynamic(dark: UInt32, light: UInt32) -> Color {
         dynamic(UIColor(hex: dark), UIColor(hex: light))
@@ -75,7 +62,7 @@ enum Theme {
     static let headerButton: CGFloat = 44
     static let headerInset: CGFloat = 20
     /// Значки в круглых кнопках шапки: у Claude глиф ~18 pt.
-    static let headerGlyph = IconSize.row
+    static let headerGlyph = IconSize.large
     /// Сколько шапка (ряд 44 pt от безопасной зоны) выступает ниже размытой полосы — на столько
     /// лента опускает своё первое содержимое, чтобы оно не начиналось под кнопками.
     /// С 17.11.2026 шапка стоит в safeAreaBar целиком (как капсула внизу), лента сама начинается под ней.
