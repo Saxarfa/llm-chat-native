@@ -99,9 +99,17 @@ final class StudioUITests: XCTestCase {
         ideas.tap()
         let use = element(app, "studio.idea.use")
         XCTAssertTrue(use.waitForExistence(timeout: 5))
+        let center = app.windows.firstMatch.frame.midX
+        let beacon = element(app, "studio.idea.StudioBeacon")
+        XCTAssertTrue(beacon.waitForExistence(timeout: 5))
+        XCTAssertEqual(beacon.frame.midX, center, accuracy: 3)
+        XCTAssertTrue(app.staticTexts["Маяк на краю света"].exists)
         snap("ui-studio-ideas")
-        element(app, "studio.canvas").swipeLeft()
+        element(app, "studio.idea.track").swipeLeft()
+        snap("ui-studio-ideas-swiped")
         XCTAssertTrue(app.staticTexts["Лето на Ривьере"].waitForExistence(timeout: 5))
+        let riviera = element(app, "studio.idea.StudioRiviera")
+        XCTAssertEqual(riviera.frame.midX, center, accuracy: 3)
         use.tap()
         XCTAssertTrue(element(app, "studio.details").waitForExistence(timeout: 5))
         let value = prompt.value as? String ?? ""

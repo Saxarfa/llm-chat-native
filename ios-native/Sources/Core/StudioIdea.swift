@@ -16,6 +16,15 @@ struct StudioIdea: Decodable, Identifiable {
 
     static var initial: StudioIdea? { all.dropFirst(all.count / 2).first }
 
+    /// Длинная протяжка и короткий взмах перелистывают ровно одну карточку.
+    static func page(after index: Int, translation: CGFloat, projected: CGFloat, step: CGFloat) -> Int {
+        guard step > 0, all.indices.contains(index) else { return index }
+        let distance = abs(translation) >= step * 0.34 ? translation : projected
+        if distance <= -step * 0.34 { return min(index + 1, all.count - 1) }
+        if distance >= step * 0.34 { return max(index - 1, 0) }
+        return index
+    }
+
     /// Если места мало или идея уже вставлена, открываем редактор с исходным текстом.
     func adding(to draft: String) -> String? {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)

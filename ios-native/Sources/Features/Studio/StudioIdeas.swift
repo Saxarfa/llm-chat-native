@@ -15,11 +15,13 @@ struct StudioIdeas: View {
             let width = side ? size.width / 2 : size.width
             let card = min(242, width * (side ? 0.64 : 0.52), size.height * (side ? 0.72 : short ? 0.51 : 0.47))
             let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            let items = StudioIdea.all
+            let index = items.firstIndex { $0.id == selection } ?? items.count / 2
             layout {
-                carousel(card: card, width: width)
-                    .frame(width: width, height: card + min(76, size.height * 0.14))
-                if let item = StudioIdea.all.first(where: { $0.id == selection }) ?? StudioIdea.initial {
-                    detail(item, compact: short)
+                if items.indices.contains(index) {
+                    IdeaCarousel(index: index, card: card, width: width) { selection = items[$0].id }
+                        .frame(width: width, height: card + min(76, size.height * 0.14))
+                    detail(items[index], compact: short)
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -27,35 +29,6 @@ struct StudioIdeas: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("studio.canvas")
-    }
-
-    private func carousel(card: CGFloat, width: CGFloat) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: min(48, max(24, width * 0.09))) {
-                ForEach(StudioIdea.all) { item in
-                    Image(item.id)
-                        .resizable()
-                        .frame(width: card, height: card)
-                        .clipShape(RoundedRectangle(cornerRadius: Radius.poster, style: .continuous))
-                        .shadow(color: .black.opacity(0.14), radius: 10, y: 7)
-                        .scrollTransition(.interactive, axis: .horizontal) { content, phase in
-                            content.rotationEffect(.degrees(13 * phase.value))
-                                .offset(y: abs(phase.value) * card * 0.08)
-                        }
-                        .onTapGesture {
-                            guard !DrawerSwipe.blocksTaps else { return }
-                            withAnimation(Theme.spring) { selection = item.id }
-                        }
-                        .accessibilityLabel(item.title)
-                        .id(item.id)
-                }
-            }
-            .scrollTargetLayout()
-        }
-        .safeAreaPadding(.horizontal, max(0, (width - card) / 2))
-        .scrollTargetBehavior(.viewAligned)
-        .scrollPosition(id: $selection, anchor: .center)
-        .modifier(DrawerFreeZone(leadingGap: 32))
     }
 
     private func detail(_ item: StudioIdea, compact: Bool) -> some View {
@@ -98,5 +71,72 @@ struct StudioIdeas: View {
             .accessibilityIdentifier("studio.idea.use")
         }
         .padding(.horizontal, 16)
+    }
+}
+
+/// При открытии ScrollView иногда оставался на первой картинке при уже выбранной второй.
+/// Положение карточек, подпись и вставляемый текст теперь определяет один индекс.
+private struct IdeaCarousel: View {
+    let index: Int
+    let card: CGFloat
+    let width: CGFloat
+    let onSelect: (Int) -> Void
+    @GestureState(resetTransaction: Transaction(animation: Theme.spring)) private var drag: CGFloat = 0
+
+    private var step: CGFloat { card + min(48, max(24, width * 0.09)) }
+    private let edge: CGFloat = 32
+
+    var body: some View {
+        ZStack {
+            ForEach(StudioIdea.all.indices, id: \.self) { position in
+                poster(position)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .contentShape(Rectangle())
+        .simultaneousGesture(swipe)
+        .modifier(DrawerFreeZone(leadingGap: edge))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("studio.idea.track")
+    }
+
+    private func poster(_ position: Int) -> some View {
+        let item = StudioIdea.all[position]
+        let x = CGFloat(position - index) * step + drag
+        let phase = min(1, max(-1, x / step))
+        return Button { select(position) } label: {
+            Image(item.id)
+                .resizable()
+                .frame(width: card, height: card)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.poster, style: .continuous))
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 7)
+        }
+        .buttonStyle(.plain)
+        .rotationEffect(.degrees(13 * Double(phase)))
+        .offset(x: x, y: abs(phase) * card * 0.08)
+        .accessibilityLabel(item.title)
+        .accessibilityIdentifier("studio.idea." + item.id)
+    }
+
+    private func select(_ position: Int) {
+        guard !DrawerSwipe.blocksTaps, position != index else { return }
+        withAnimation(Theme.spring) { onSelect(position) }
+    }
+
+    private var swipe: some Gesture {
+        DragGesture(minimumDistance: 10)
+            .updating($drag) { value, offset, _ in
+                let x = value.translation.width
+                guard value.startLocation.x >= edge, abs(x) > abs(value.translation.height) else { return }
+                let beyond = (index == 0 && x > 0) || (index == StudioIdea.all.count - 1 && x < 0)
+                offset = max(-step, min(step, x)) * (beyond ? 0.18 : 1)
+            }
+            .onEnded { value in
+                let x = value.translation.width
+                guard value.startLocation.x >= edge, abs(x) > abs(value.translation.height) else { return }
+                select(StudioIdea.page(after: index, translation: x,
+                                       projected: value.predictedEndTranslation.width, step: step))
+            }
     }
 }

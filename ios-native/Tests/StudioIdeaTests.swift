@@ -20,6 +20,23 @@ final class StudioIdeaTests: XCTestCase {
         }
     }
 
+    func testSwipeKeepsArtworkAndDescriptionTogether() {
+        let items = StudioIdea.all
+        guard let start = items.firstIndex(where: { $0.id == StudioIdea.initial?.id }) else {
+            return XCTFail("Нет начальной иллюстрации")
+        }
+        func page(_ index: Int, _ distance: CGFloat, _ projected: CGFloat) -> Int {
+            StudioIdea.page(after: index, translation: distance, projected: projected, step: 244)
+        }
+        XCTAssertEqual(items[start].id, "StudioBeacon")
+        XCTAssertEqual(items[page(start, -40, -180)].id, "StudioRiviera")
+        XCTAssertEqual(items[page(start, 100, 100)].id, "StudioPoppies")
+        XCTAssertEqual(page(start, -18, -34), start)
+        XCTAssertEqual(page(0, -320, -700), start)
+        XCTAssertEqual(page(0, 150, 220), 0)
+        XCTAssertEqual(page(2, -300, -330), 2)
+    }
+
     func testAppendOnlyOnce() throws {
         let idea = try XCTUnwrap(StudioIdea.initial)
         XCTAssertEqual(idea.adding(to: " \n "), idea.prompt)
