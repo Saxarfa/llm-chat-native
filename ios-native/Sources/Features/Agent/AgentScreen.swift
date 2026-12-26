@@ -26,10 +26,10 @@ struct AgentScreen: View {
     /// Поток идёт, только пока экран открыт и приложение впереди; открытая отсюда папка начинает его заново.
     private var streamKey: String { "\(scenePhase == .active)-\(model.agent.epoch)" }
 
-    var body: some View {
+    private var screen: some View {
         let agent = model.agent
         let feed = agent.folder != nil && agent.started
-        Group {
+        return Group {
             if feed {
                 AgentFeedView()
                     .id(agent.session)
@@ -47,20 +47,7 @@ struct AgentScreen: View {
         .animation(.easeOut(duration: 0.18), value: feed)
         .softEdgeBar(edge: .top, tint: Theme.canvas, hasScrollContent: feed) { header }
         .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: feed) {
-            if agent.folder != nil, !agent.denied {
-                VStack(spacing: 0) {
-                    AgentComposer(focused: $focused, onModel: { open(.model) }, onCommand: command)
-                    if !focused { SectionBar().transition(.opacity) }
-                }
-                .animation(Theme.keyboardMorph, value: focused)
-            } else {
-                VStack(spacing: 0) {
-                    if let problem = agent.problem {
-                        AgentProblem(text: problem).padding(.horizontal, 16)
-                    }
-                    SectionBar()
-                }
-            }
+            inputArea
         }
         // Схема из ответа — на весь экран, как в чате.
         .overlay {
@@ -73,20 +60,48 @@ struct AgentScreen: View {
             guard scenePhase == .active else { return }
             await agent.follow()
         }
-        .sheet(item: $panel, onDismiss: { asked = agent.question }) { panel in
-            Group {
-                switch panel {
-                case .sessions: AgentSessionsSheet { self.panel = .folders }
-                case .model: AgentModelSheet()
-                case .context: AgentContextSheet().id(agent.session)
-                case .tree: AgentTreeSheet()
-                case .preferences: AgentPreferencesSheet()
-                case .folders: AgentFoldersSheet()
-                }
+    }
+
+    @ViewBuilder
+    private var inputArea: some View {
+        let agent = model.agent
+        if agent.folder != nil, !agent.denied {
+            VStack(spacing: 0) {
+                AgentComposer(focused: $focused, onModel: { open(.model) }, onCommand: command)
+                if !focused { SectionBar().transition(.opacity) }
             }
-            .presentationDragIndicator(.visible)
-            .presentationBackground(Theme.sheet)
-            .presentationCornerRadius(Radius.panel)
+            .animation(Theme.keyboardMorph, value: focused)
+        } else {
+            VStack(spacing: 0) {
+                if let problem = agent.problem {
+                    AgentProblem(text: problem).padding(.horizontal, 16)
+                }
+                SectionBar()
+            }
+        }
+    }
+
+    private func panelContent(_ panel: Panel) -> some View {
+        Group {
+            switch panel {
+            case .sessions: AgentSessionsSheet(onFolders: { self.panel = .folders })
+            case .model: AgentModelSheet()
+            case .context: AgentContextSheet().id(model.agent.session)
+            case .tree: AgentTreeSheet()
+            case .preferences: AgentPreferencesSheet()
+            case .folders: AgentFoldersSheet()
+            }
+        }
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Theme.sheet)
+        .presentationCornerRadius(Radius.panel)
+    }
+
+    private var panels: some View {
+        let agent = model.agent
+        return screen
+        .sheet(item: $panel, onDismiss: { asked = agent.question }) { panel in
+            panelContent(panel)
         }
         .onChange(of: agent.showFolders) { _, show in
             if show { agent.showFolders = false; panel = .folders }
@@ -98,6 +113,11 @@ struct AgentScreen: View {
             AgentTrustSheet(question: question)
         }
         .task(id: agent.session) { await agent.loadSkills() }
+    }
+
+    private var commandDialogs: some View {
+        let agent = model.agent
+        return panels
         .confirmationDialog("Очистить контекст? Правила проекта сохранятся.",
                             isPresented: Binding(get: { clearSession != nil }, set: { if !$0 { clearSession = nil } }),
                             titleVisibility: .visible, presenting: clearSession) { session in
@@ -111,6 +131,11 @@ struct AgentScreen: View {
             Button("Запустить") { Task { await agent.skill(skill, session: skillSession) } }
             Button("Отмена", role: .cancel) {}
         } message: { skill in Text(skill.id + "\n" + skill.label) }
+    }
+
+    var body: some View {
+        let agent = model.agent
+        commandDialogs
         .alert("Название сессии", isPresented: $renaming) {
             TextField("", text: $name)
             Button("Сохранить") { rename() }
@@ -454,10 +479,10 @@ private struct AgentComposer: View {
         focused || dictation.active || !model.agent.draft.isEmpty || !model.agent.pictures.isEmpty || !model.agent.documents.isEmpty
     }
 
-    var body: some View {
+    private var composer: some View {
         let agent = model.agent
         let expanded = self.expanded
-        VStack(spacing: 8) {
+        return VStack(spacing: 8) {
             if let problem = agent.problem { AgentProblem(text: problem) }
             if let problem = dictation.problem {
                 Button { dictation.problem = nil } label: {
@@ -494,6 +519,11 @@ private struct AgentComposer: View {
         .animation(AgentMotion.appear, value: agent.status?.jobs.count)
         .animation(AgentMotion.appear, value: agent.pictures)
         .animation(Theme.appear, value: agent.draft.first == "/")
+    }
+
+    var body: some View {
+        let agent = model.agent
+        composer
         .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             for url in urls {
@@ -501,7 +531,7 @@ private struct AgentComposer: View {
                 if !url.hasDirectoryPath { agent.documents.append(.init(name: url.lastPathComponent, file: url)) }
             }
         }
-        .animation(Theme.keyboardMorph, value: expanded)
+        .animation(Theme.keyboardMorph, value: self.expanded)
         .animation(Theme.keyboardMorph, value: focused)
         .onChange(of: agent.session) { _, _ in dictation.stop() }
         .onDisappear { dictation.stop() }
