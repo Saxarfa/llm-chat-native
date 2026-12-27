@@ -59,7 +59,7 @@ final class AgentUITests: XCTestCase {
         close()
         element(app, "tab.agent").tap()
         open("ui-drawer-2-agent")
-        XCTAssertTrue(agent.exists, "у «Агента» своя шторка")
+        XCTAssertTrue(agent.exists, "у «Агента» своя шторка\n" + app.debugDescription)
         XCTAssertFalse(chats.exists, "сессий чата в ней нет")
         close()
         // И свайпом от левого края.
@@ -123,8 +123,11 @@ final class AgentUITests: XCTestCase {
         let middle = chat.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         // Нижняя строка меню — «Новая сессия»: 34 pt зазора, 8 pt поля и половина строки.
         middle.press(forDuration: 0.9, thenDragTo: middle.withOffset(CGVector(dx: 10, dy: -66)), withVelocity: .slow, thenHoldForDuration: 0.3)
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Привет'")).firstMatch.waitForExistence(timeout: 8),
-                      "открылась новая сессия")
+        sleep(1)
+        snap("ui-sections-new")
+        // Приветствие собрано из слов, поэтому тип элемента не важен.
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Привет'")).firstMatch.waitForExistence(timeout: 8),
+                      "открылась новая сессия\n" + app.debugDescription)
         // Отпустили на самой панели — меню закрылось, раздел прежний.
         chat.press(forDuration: 0.9)
         sleep(1)

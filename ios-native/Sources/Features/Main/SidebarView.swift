@@ -347,7 +347,9 @@ struct SidebarView: View {
 /// пересчитывает только его, а не всю шторку.
 private struct SidebarScrollsToTop: View {
     @Environment(\.motionLayer) private var layer
-    private var closed: Bool { layer.paused }
+    @Environment(AppModel.self) private var model
+    /// В «Агенте» видна его шторка, эта стоит под ней.
+    private var closed: Bool { layer.paused || model.screen == .agent }
 
     var body: some View {
         ScrollsToTop(enabled: !closed)

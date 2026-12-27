@@ -36,7 +36,7 @@ struct MainView: View {
 
                 // Шторка и экраны получают постоянные `DrawerAction`, а не свежие замыкания: так на каждом кадре
                 // свайпа (новый `dragX`) их тела не считаются заново целиком (аудит 20.11.2026).
-                DrawerContent(agent: model.screen == .agent, folders: folders, close: close, visible: isOpen)
+                DrawerContent(folders: folders, close: close, visible: isOpen)
                     .frame(width: width)
                     // Закрываясь, меню чуть уезжает влево и гаснет (вход в чат «Навстречу», 18.11.2026);
                     // от хода карточки, поэтому так же ведёт себя и под пальцем. Гаснет под слоем цвета
@@ -279,27 +279,36 @@ final class DrawerAction {
     func callAsFunction() { run() }
 }
 
-/// Шторка раздела: у «Агента» своя, у остальных — сессии чата. Сменяются сразу и без перехода: в это время шторки не видно,
-/// и прежняя не должна оставаться поверх новой.
-/// Получает постоянные объекты, а не замыкание: с замыканием список всех проектов и сессий пересчитывался на каждом
-/// кадре свайпа.
+/// Шторка раздела: у «Агента» своя, у остальных — сессии чата. Обе стоят рядом, раздел решает, какая видна. Замена одной
+/// другой (`if … else`) оставляла прежнюю поверх новой: у «Агента» открывались сессии чата (0.27.0–0.27.3).
+/// Раздел читает сама, а замыканий не получает: с ними список проектов и сессий пересчитывался на каждом кадре свайпа.
 private struct DrawerContent: View {
-    let agent: Bool
+    @Environment(AppModel.self) private var model
     let folders: DrawerAction
     let close: DrawerAction
     let visible: Bool
+    /// Шторка «Агента» строится при первом входе в раздел и остаётся.
+    @State private var built = false
 
     var body: some View {
-        Group {
-            if agent {
-                AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible)
+        let agent = model.screen == .agent
+        ZStack {
+            SidebarView(onClose: close)
+                .opacity(agent ? 0 : 1)
+                .allowsHitTesting(!agent)
+                .accessibilityHidden(agent)
+            if agent || built {
+                AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible && agent)
+                    .background(Theme.rail.ignoresSafeArea())
+                    .opacity(agent ? 1 : 0)
+                    .allowsHitTesting(agent)
+                    .accessibilityHidden(!agent)
                     .transition(.identity)
-            } else {
-                SidebarView(onClose: close)
-                    .transition(.identity)
+                    .zIndex(1)
             }
         }
         .transaction(value: agent) { $0.animation = nil }
+        .onChange(of: agent, initial: true) { _, now in if now { built = true } }
     }
 }
 
