@@ -525,7 +525,7 @@ final class AppModel {
             let (result, data) = try await api.chats()
             guard !Task.isCancelled, chatsRead == read else { return }
             chatsCheckedAt = Date()
-            cache.put(data, as: "chats")
+            cache.put(data, as: SiteCache.list)
             serverChats = Set(result.map(\.id))
             for item in result { meetServer(item.id, title: item.title, model: item.modelID) }
             let fresh = mergeLocal(result)

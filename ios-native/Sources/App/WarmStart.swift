@@ -27,7 +27,7 @@ extension AppModel {
         user = session.user
         settings = ServerSettings(json: session.settings)
         settingsTag = ChatConfig.text(session.settings["tag"])
-        if let saved = cache.data("chats").flatMap(APIClient.chats) {
+        if let saved = cache.data(SiteCache.list).flatMap(APIClient.chats) {
             // Не `mergeLocal`: по давнему списку нельзя судить, какие сессии на ПК удалили.
             let known = Set(saved.map(\.id))
             let here = store.summaries.filter { !known.contains($0.id) }

@@ -36,13 +36,7 @@ struct MainView: View {
 
                 // Шторка и экраны получают постоянные `DrawerAction`, а не свежие замыкания: так на каждом кадре
                 // свайпа (новый `dragX`) их тела не считаются заново целиком (аудит 20.11.2026).
-                Group {
-                    if model.screen == .agent {
-                        AgentDrawer(folders: folders, close: close, visible: isOpen)
-                    } else {
-                        SidebarView(onClose: close)
-                    }
-                }
+                DrawerContent(agent: model.screen == .agent, folders: folders, close: close, visible: isOpen)
                     .frame(width: width)
                     // Закрываясь, меню чуть уезжает влево и гаснет (вход в чат «Навстречу», 18.11.2026);
                     // от хода карточки, поэтому так же ведёт себя и под пальцем. Гаснет под слоем цвета
@@ -285,15 +279,27 @@ final class DrawerAction {
     func callAsFunction() { run() }
 }
 
-/// Шторка «Агента» получает постоянные объекты, а не замыкание: с замыканием список всех проектов и сессий
-/// пересчитывался на каждом кадре свайпа.
-private struct AgentDrawer: View {
+/// Шторка раздела: у «Агента» своя, у остальных — сессии чата. Сменяются сразу и без перехода: в это время шторки не видно,
+/// и прежняя не должна оставаться поверх новой.
+/// Получает постоянные объекты, а не замыкание: с замыканием список всех проектов и сессий пересчитывался на каждом
+/// кадре свайпа.
+private struct DrawerContent: View {
+    let agent: Bool
     let folders: DrawerAction
     let close: DrawerAction
     let visible: Bool
 
     var body: some View {
-        AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible)
+        Group {
+            if agent {
+                AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible)
+                    .transition(.identity)
+            } else {
+                SidebarView(onClose: close)
+                    .transition(.identity)
+            }
+        }
+        .transaction(value: agent) { $0.animation = nil }
     }
 }
 

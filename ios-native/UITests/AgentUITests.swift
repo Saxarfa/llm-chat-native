@@ -62,6 +62,15 @@ final class AgentUITests: XCTestCase {
         XCTAssertTrue(agent.exists, "у «Агента» своя шторка")
         XCTAssertFalse(chats.exists, "сессий чата в ней нет")
         close()
+        // И свайпом от левого края.
+        let window = app.windows.firstMatch
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.4))
+            .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.4)))
+        sleep(1)
+        snap("ui-drawer-2b-agent-swipe")
+        XCTAssertTrue(agent.exists)
+        XCTAssertFalse(chats.exists)
+        close()
         element(app, "tab.chat").tap()
         open("ui-drawer-3-back")
         XCTAssertTrue(chats.exists, "у чата снова своя")

@@ -41,6 +41,8 @@ final class SiteCache: @unchecked Sendable {
         String(text.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" ? Character($0) : "_" })
     }
 
+    /// Список сессий. Не `chats`: так называется папка переписок, и одно не дало бы записать другое.
+    static let list = "chat-list"
     static func chat(_ id: String) -> String { "chats/" + safe(id) }
     static func picture(_ key: String) -> String { "pictures/" + safe(key) }
 
