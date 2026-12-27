@@ -41,6 +41,10 @@ final class AgentUITests: XCTestCase {
         let app = launch("chat")
         let menu = app.buttons["Меню"].firstMatch
         let chats = element(app, "sidebar.all"), agent = element(app, "agent.search")
+        // Построены обе шторки, ненужная стоит за краем экрана.
+        func shown(_ item: XCUIElement) -> Bool {
+            item.exists && item.frame.midX > 0 && item.frame.midX < app.windows.firstMatch.frame.width
+        }
         func open(_ name: String) {
             XCTAssertTrue(menu.waitForExistence(timeout: 10))
             sleep(1)
@@ -54,13 +58,13 @@ final class AgentUITests: XCTestCase {
         }
         XCTAssertTrue(element(app, "tab.agent").waitForExistence(timeout: 10))
         open("ui-drawer-1-chat")
-        XCTAssertTrue(chats.exists)
-        XCTAssertFalse(agent.exists)
+        XCTAssertTrue(shown(chats))
+        XCTAssertFalse(shown(agent))
         close()
         element(app, "tab.agent").tap()
         open("ui-drawer-2-agent")
-        XCTAssertTrue(agent.exists, "у «Агента» своя шторка\n" + app.debugDescription)
-        XCTAssertFalse(chats.exists, "сессий чата в ней нет")
+        XCTAssertTrue(shown(agent), "у «Агента» своя шторка\n" + app.debugDescription)
+        XCTAssertFalse(shown(chats), "сессий чата в ней нет")
         close()
         // И свайпом от левого края.
         let window = app.windows.firstMatch
@@ -68,13 +72,13 @@ final class AgentUITests: XCTestCase {
             .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.4)))
         sleep(1)
         snap("ui-drawer-2b-agent-swipe")
-        XCTAssertTrue(agent.exists)
-        XCTAssertFalse(chats.exists)
+        XCTAssertTrue(shown(agent))
+        XCTAssertFalse(shown(chats))
         close()
         element(app, "tab.chat").tap()
         open("ui-drawer-3-back")
-        XCTAssertTrue(chats.exists, "у чата снова своя")
-        XCTAssertFalse(agent.exists)
+        XCTAssertTrue(shown(chats), "у чата снова своя")
+        XCTAssertFalse(shown(agent))
     }
 
     func testSessionShowsStepsAndQuestion() {

@@ -279,8 +279,10 @@ final class DrawerAction {
     func callAsFunction() { run() }
 }
 
-/// Шторка раздела: у «Агента» своя, у остальных — сессии чата. Обе стоят рядом, раздел решает, какая видна. Замена одной
+/// Шторка раздела: у «Агента» своя, у остальных — сессии чата. Построены обе, ненужная стоит за краем экрана. Замена одной
 /// другой (`if … else`) оставляла прежнюю поверх новой: у «Агента» открывались сессии чата (0.27.0–0.27.3).
+/// Слоем, не ZStack: с отдельным контейнером капсула чата оставалась под клавиатурой (0.27.4).
+/// Не `.opacity`: стеклянные кнопки прозрачность родителя переносят плохо.
 /// Раздел читает сама, а замыканий не получает: с ними список проектов и сессий пересчитывался на каждом кадре свайпа.
 private struct DrawerContent: View {
     @Environment(AppModel.self) private var model
@@ -289,26 +291,21 @@ private struct DrawerContent: View {
     let visible: Bool
     /// Шторка «Агента» строится при первом входе в раздел и остаётся.
     @State private var built = false
+    private static let away: CGFloat = -2000
 
     var body: some View {
         let agent = model.screen == .agent
-        ZStack {
-            SidebarView(onClose: close)
-                .opacity(agent ? 0 : 1)
-                .allowsHitTesting(!agent)
-                .accessibilityHidden(agent)
-            if agent || built {
-                AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible && agent)
-                    .background(Theme.rail.ignoresSafeArea())
-                    .opacity(agent ? 1 : 0)
-                    .allowsHitTesting(agent)
-                    .accessibilityHidden(!agent)
-                    .transition(.identity)
-                    .zIndex(1)
+        SidebarView(onClose: close)
+            .offset(x: agent ? Self.away : 0)
+            .overlay {
+                if agent || built {
+                    AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible && agent)
+                        .offset(x: agent ? 0 : Self.away)
+                        .transition(.identity)
+                }
             }
-        }
-        .transaction(value: agent) { $0.animation = nil }
-        .onChange(of: agent, initial: true) { _, now in if now { built = true } }
+            .transaction(value: agent) { $0.animation = nil }
+            .onChange(of: agent, initial: true) { _, now in if now { built = true } }
     }
 }
 

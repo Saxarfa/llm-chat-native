@@ -348,7 +348,7 @@ struct SidebarView: View {
 private struct SidebarScrollsToTop: View {
     @Environment(\.motionLayer) private var layer
     @Environment(AppModel.self) private var model
-    /// В «Агенте» видна его шторка, эта стоит под ней.
+    /// В «Агенте» видна его шторка, эта — за краем экрана.
     private var closed: Bool { layer.paused || model.screen == .agent }
 
     var body: some View {
