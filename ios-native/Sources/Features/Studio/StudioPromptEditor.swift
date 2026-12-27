@@ -1,22 +1,23 @@
 import SwiftUI
 import UIKit
-import UIKit.UIGestureRecognizerSubclass
 
 /// Один редактор в капсуле и над клавиатурой. До раскрытия строки короче,
 /// поэтому превращаем касание в позицию в тексте, пока ещё известна старая ширина.
 struct StudioPromptEditor: UIViewRepresentable {
     @Binding var text: String
     @Binding var typing: Bool
+    let caret: StudioPromptCaret
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView(usingTextLayoutManager: false)
+        caret.input = view
         view.backgroundColor = .clear
         view.font = .systemFont(ofSize: TextSize.reading)
         view.textColor = UIColor(Theme.ink)
         view.tintColor = UIColor(Theme.ink)
-        view.textContainerInset = UIEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+        view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 5
         view.contentInsetAdjustmentBehavior = .never
         view.keyboardDismissMode = .none
@@ -28,20 +29,22 @@ struct StudioPromptEditor: UIViewRepresentable {
         view.delegate = context.coordinator
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        let tap = PromptTouch(target: nil, action: nil)
-        tap.cancelsTouchesInView = false
-        tap.delaysTouchesEnded = false
-        view.addGestureRecognizer(tap)
         return view
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, let height = proposal.height, width.isFinite, height.isFinite else { return nil }
-        return CGSize(width: width, height: height)
+        guard let width = proposal.width, width > 0, width.isFinite else { return nil }
+        if typing, let height = proposal.height, height.isFinite {
+            return CGSize(width: width, height: max(26, height))
+        }
+        let line = uiView.font?.lineHeight ?? 20
+        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: max(26, ceil(min(size.height, 3 * line))))
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.parent = self
+        caret.input = view
         if view.text != text, view.markedTextRange == nil {
             view.text = text
             if !typing { view.setContentOffset(.zero, animated: false) }
@@ -78,7 +81,7 @@ struct StudioPromptEditor: UIViewRepresentable {
         // Автотест читает позицию до ввода, только на вымышленном примере.
         func textViewDidChangeSelection(_ view: UITextView) {
             guard ProcessInfo.processInfo.arguments.contains("--probe-caret") else { return }
-            view.accessibilityLabel = "Промпт · \(view.selectedRange.location)"
+            parent.caret.probe()
         }
         #endif
 
@@ -91,24 +94,29 @@ struct StudioPromptEditor: UIViewRepresentable {
     }
 }
 
-/// Наблюдает только короткое касание. Прокрутку, двойной тап и выделение обрабатывает сам UITextView.
-private final class PromptTouch: UIGestureRecognizer {
-    private var start = CGPoint.zero
-    private var started: TimeInterval = 0
-    private var offset = 0
-    private var serial = 0
+/// Позицию фиксируем по исходной раскладке при нажатии. Выделение и прокрутку оставляем UIKit.
+@MainActor
+final class StudioPromptCaret {
+    weak var input: UITextView?
+    private var start: CGPoint?
+    private var started = Date.distantPast
+    private var offset: Int?
+    private var taps = 0
 
-    override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
-    override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        serial += 1
-        guard let input = view as? UITextView, let touch = touches.first, touch.tapCount <= 1,
-              touches.count == 1, input.markedTextRange == nil else { state = .failed; return }
-        started = touch.timestamp
-        start = touch.location(in: nil)
-        let location = touch.location(in: input)
-        let point = CGPoint(x: location.x - input.textContainerInset.left, y: location.y - input.textContainerInset.top)
+    func begin(_ value: DragGesture.Value) {
+        guard let input else { return }
+        let origin = value.startLocation
+        if start == origin && value.time.timeIntervalSince(started) < 1 {
+            if hypot(value.translation.width, value.translation.height) > 9 { offset = nil }
+            return
+        }
+        start = origin
+        started = value.time
+        offset = nil
+        let point = input.convert(origin, from: nil)
+        guard input.bounds.insetBy(dx: -4, dy: -7).contains(point),
+              input.markedTextRange == nil, input.selectedRange.length == 0 else { return }
+        taps += 1
         let layout = input.layoutManager
         let container = input.textContainer
         layout.ensureLayout(for: container)
@@ -117,7 +125,8 @@ private final class PromptTouch: UIGestureRecognizer {
             offset = length
         } else {
             var fraction: CGFloat = 0
-            let index = layout.characterIndex(for: point, in: container, fractionOfDistanceBetweenInsertionPoints: &fraction)
+            let index = layout.characterIndex(for: CGPoint(x: point.x, y: max(0, point.y)), in: container,
+                                              fractionOfDistanceBetweenInsertionPoints: &fraction)
             if index < length {
                 let range = ((input.text ?? "") as NSString).rangeOfComposedCharacterSequence(at: index)
                 offset = fraction < 0.5 ? range.location : NSMaxRange(range)
@@ -127,29 +136,30 @@ private final class PromptTouch: UIGestureRecognizer {
         }
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let touch = touches.first else { return }
-        let point = touch.location(in: nil)
-        if hypot(point.x - start.x, point.y - start.y) > 9 { state = .failed }
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        defer { state = .failed }
-        guard let input = view as? UITextView, let touch = touches.first, touch.timestamp - started < 0.34,
-              input.markedTextRange == nil, input.selectedRange.length == 0 else { return }
-        let id = serial
-        let target = offset
+    func finish(_ value: DragGesture.Value) {
+        defer { start = nil }
+        guard let input, let target = offset, start == value.startLocation,
+              value.time.timeIntervalSince(started) < 0.45,
+              hypot(value.translation.width, value.translation.height) < 9 else { return }
+        let id = taps
         let text = input.text
         if !input.isFirstResponder { input.becomeFirstResponder() }
-        // Даём закончиться штатной обработке тапа в iOS. Позиция уже рассчитана по старой ширине.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) { [weak self, weak input] in
-            guard let self, self.serial == id, let input, input.isFirstResponder,
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self, weak input] in
+            guard let self, let input, self.taps == id, input.isFirstResponder,
                   input.text == text, input.markedTextRange == nil, input.selectedRange.length == 0,
                   target <= input.textStorage.length else { return }
             input.selectedRange = NSRange(location: target, length: 0)
             input.scrollRangeToVisible(input.selectedRange)
+            #if DEBUG
+            self.probe()
+            #endif
         }
     }
 
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .failed }
+    #if DEBUG
+    func probe() {
+        guard let input, ProcessInfo.processInfo.arguments.contains("--probe-caret") else { return }
+        input.accessibilityLabel = "Промпт · \(input.selectedRange.location) · \(taps) / \(offset ?? -1)"
+    }
+    #endif
 }

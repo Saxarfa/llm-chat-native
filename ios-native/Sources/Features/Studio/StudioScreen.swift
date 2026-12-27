@@ -726,6 +726,7 @@ struct SmallIconButton: View {
 private struct StudioComposer: View {
     @Environment(AppModel.self) private var model
     var typing: Binding<Bool>
+    @State private var caret = StudioPromptCaret()
     let onPanel: (StudioPanel) -> Void
     let onWindow: (StudioWindow) -> Void
     let onOpenArt: () -> Void
@@ -801,6 +802,10 @@ private struct StudioComposer: View {
         }
         .background(Theme.capsule, in: shape)
         .overlay(shape.strokeBorder(Theme.capsuleLine).allowsHitTesting(false))
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .onChanged { caret.begin($0) }
+            .onEnded { caret.finish($0) })
     }
 
     private func quickAction(_ symbol: String, title: String, active: Bool = false, action: @escaping () -> Void) -> some View {
@@ -986,36 +991,20 @@ private struct StudioComposer: View {
                 studio.edit { $0.prompt = next }
             }
         )
-        // Один нативный редактор для обеих высот. Перекомпоновка не меняет выделение.
-        // Измеритель задаёт высоту закрытой капсулы, но не ограничивает текст при наборе.
-        return Text(editing || value.wrappedValue.isEmpty ? " " : value.wrappedValue)
-            .font(.system(size: TextSize.reading))
-            .lineLimit(3)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 9)
-            .hidden()
-            .accessibilityHidden(true)
-            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: editing ? .infinity : nil)
+        return StudioPromptEditor(text: value, typing: typing, caret: caret)
+            .frame(maxWidth: .infinity, maxHeight: editing ? .infinity : nil, alignment: .topLeading)
             .overlay(alignment: .topLeading) {
                 if value.wrappedValue.isEmpty {
                     Text("Опишите арт…")
                         .font(.system(size: TextSize.reading))
                         .foregroundStyle(Theme.subtle)
-                        .padding(.leading, 5).padding(.top, 8)
+                        .padding(.leading, 5)
                         .allowsHitTesting(false)
                 }
-                StudioPromptEditor(text: value, typing: typing)
-                    // Внутренние поля UITextView при прокрутке пропускают часть соседней строки.
-                    // Убираем её только в капсуле, сохраняя прежние границы для касания.
-                    .mask {
-                        Rectangle()
-                            .padding(.top, editing ? 0 : 8)
-                            .padding(.bottom, editing ? 0 : 9)
-                    }
             }
             .padding(.horizontal, 11)
-            .padding(.vertical, 6)
+            .padding(.vertical, 14)
+            .modifier(DrawerFreeZone())
     }
 
     private var showsClear: Bool { typing.wrappedValue && !studio.draft.prompt.isEmpty }

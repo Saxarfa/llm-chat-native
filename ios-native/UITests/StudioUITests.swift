@@ -134,11 +134,12 @@ final class StudioUITests: XCTestCase {
         // Второе касание должно попасть между уже набранными цифрами «1» и «2».
         prompt.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 14, dy: 17)).tap()
         snap("ui-studio-middle")
-        XCTAssertEqual(prompt.label, "Промпт · 1")
+        let position = prompt.label
         prompt.typeText("5")
+        snap("ui-studio-caret")
+        XCTAssertTrue(position.hasPrefix("Промпт · 1 ·"), "\(position), \(prompt.frame)")
         let middle = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "1523 "), evaluatedWith: prompt)
         wait(for: [middle], timeout: 10)
-        snap("ui-studio-caret")
     }
 
     /// Промпт → «Создать» → ход генерации → готовый арт на сцене.
@@ -158,9 +159,10 @@ final class StudioUITests: XCTestCase {
         let count = (prompt.value as? String ?? "").utf16.count
         prompt.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.9)).tap()
         snap("ui-studio-end")
-        XCTAssertEqual(prompt.label, "Промпт · \(count)")
+        let position = prompt.label
         prompt.typeText(", дракон в облаках")
         snap("ui-studio-insertion")
+        XCTAssertTrue(position.hasPrefix("Промпт · \(count) ·"), "\(position), \(prompt.frame)")
         // Медленная машина CI дописывает буквы уже после набора.
         let typed = expectation(for: NSPredicate(format: "value ENDSWITH %@", ", дракон в облаках"), evaluatedWith: prompt)
         wait(for: [typed], timeout: 15)
