@@ -36,6 +36,38 @@ final class AgentUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Меню"].firstMatch.waitForExistence(timeout: 5))
     }
 
+    /// Шторка — своя у чата и у «Агента», и меняется вместе с разделом в обе стороны.
+    func testDrawerFollowsTheSection() {
+        let app = launch("chat")
+        let menu = app.buttons["Меню"].firstMatch
+        let chats = element(app, "sidebar.all"), agent = element(app, "agent.search")
+        func open(_ name: String) {
+            XCTAssertTrue(menu.waitForExistence(timeout: 10))
+            sleep(1)
+            menu.tap()
+            sleep(1)
+            snap(name)
+        }
+        func close() {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+            sleep(1)
+        }
+        XCTAssertTrue(element(app, "tab.agent").waitForExistence(timeout: 10))
+        open("ui-drawer-1-chat")
+        XCTAssertTrue(chats.exists)
+        XCTAssertFalse(agent.exists)
+        close()
+        element(app, "tab.agent").tap()
+        open("ui-drawer-2-agent")
+        XCTAssertTrue(agent.exists, "у «Агента» своя шторка")
+        XCTAssertFalse(chats.exists, "сессий чата в ней нет")
+        close()
+        element(app, "tab.chat").tap()
+        open("ui-drawer-3-back")
+        XCTAssertTrue(chats.exists, "у чата снова своя")
+        XCTAssertFalse(agent.exists)
+    }
+
     func testSessionShowsStepsAndQuestion() {
         let app = launch("agent")
         XCTAssertTrue(element(app, "agent.sessions").waitForExistence(timeout: 10))
