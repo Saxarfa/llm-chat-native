@@ -29,58 +29,157 @@ struct MoonIndicator: View {
     var active = true
     static let collapse: Double = 0.32
     @Environment(\.motionLayer) private var layer
-    private var paused: Bool { layer.paused }
-    @State private var stop: Date?
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: paused || (!active && stop == nil))) { clock in
-            let now = clock.date
-            let phase = (stop ?? now).timeIntervalSinceReferenceDate * 2 * Double.pi / 3.6
-            let progress = stop.map { min(1, max(0, now.timeIntervalSince($0) / Self.collapse)) } ?? 1
-            let light = active ? 0.5 - 0.5 * cos(phase) : 1 - (0.5 + 0.5 * cos(phase)) * pow(1 - progress, 2)
-            LunarDisc(light: light, waxing: sin(phase) >= 0)
-                .frame(width: size, height: size)
-        }
-        .accessibilityHidden(true)
-        .onChange(of: active) { _, running in stop = running ? nil : Date() }
-        .task(id: active) {
-            guard !active, stop != nil else { return }
-            try? await Task.sleep(for: .seconds(Self.collapse))
-            if !Task.isCancelled { stop = nil }
-        }
+        MoonDisc(active: active, paused: layer.paused, moon: Theme.moon, sea: Theme.canvas)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
-/// Та же сетка морей, что у TodayMoon на сайте. Край тени — полуэллипс.
-struct LunarDisc: View {
-    let light: Double
-    var waxing = true
-    var body: some View {
-        Canvas { ctx, size in
-            let d = min(size.width, size.height)
-            let r = d / 2
-            let disk = Path(ellipseIn: CGRect(x: 0, y: 0, width: d, height: d))
-            ctx.fill(disk, with: .color(Theme.moon.opacity(0.24)))
-            let k = CGFloat(1 - 2 * min(1, max(0, light)))
-            let side: CGFloat = waxing ? 1 : -1
-            var lit = Path()
-            lit.move(to: CGPoint(x: r, y: 0))
-            func half(_ width: CGFloat, from y: CGFloat, to end: CGFloat) {
-                let x = r + side * width * r * 4 / 3
-                lit.addCurve(to: CGPoint(x: r, y: end), control1: CGPoint(x: x, y: y), control2: CGPoint(x: x, y: end))
-            }
-            half(1, from: 0, to: d)
-            half(k, from: d, to: 0)
-            lit.closeSubpath()
-            ctx.clip(to: disk)
-            ctx.fill(lit, with: .color(Theme.moon))
-            let seas: [(CGFloat, CGFloat, CGFloat)] = [(36,33,14), (62,60,10), (34,68,7), (68,28,6)]
-            for (x,y,a) in seas {
-                let area = CGRect(x: (x-a)*d/100, y: (y-a)*d/100, width: a*d/50, height: a*d/50)
-                ctx.fill(Path(ellipseIn: area), with: .color(Theme.canvas.opacity(0.18)))
+/// Фазы ведёт Core Animation, а не перерисовка вида: та 60 раз в секунду занимала главный поток вместе со всем, что стоит
+/// под луной, и открытая шторка «Агента» теряла кадры, пока сессия работает (0.27.4, 0.27.5).
+private struct MoonDisc: UIViewRepresentable {
+    let active: Bool
+    let paused: Bool
+    let moon: Color
+    let sea: Color
+    @Environment(\.colorScheme) private var colors
+
+    func makeUIView(context: Context) -> MoonView {
+        let view = MoonView(frame: .zero)
+        updateUIView(view, context: context)
+        return view
+    }
+
+    func updateUIView(_ view: MoonView, context: Context) {
+        let traits = UITraitCollection(userInterfaceStyle: colors == .dark ? .dark : .light)
+        view.paint(moon: UIColor(moon).resolvedColor(with: traits), sea: UIColor(sea).resolvedColor(with: traits))
+        view.show(active: active, paused: paused)
+    }
+}
+
+final class MoonView: UIView {
+    private static let period = 3.6
+    /// Та же сетка морей, что у TodayMoon на сайте: центр и радиус в поле 100×100.
+    private static let map: [(x: CGFloat, y: CGFloat, r: CGFloat)] = [(36, 33, 14), (62, 60, 10), (34, 68, 7), (68, 28, 6)]
+
+    private let disc = CALayer()
+    private let lit = CAShapeLayer()
+    private let seas = MoonView.map.map { _ in CALayer() }
+    private var active = true
+    private var paused = true
+    private var side: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        disc.masksToBounds = true
+        disc.addSublayer(lit)
+        for sea in seas { disc.addSublayer(sea) }
+        layer.addSublayer(disc)
+        // Анимации слоёв iOS может снять, пока приложение свёрнуто.
+        NotificationCenter.default.addObserver(self, selector: #selector(wake), name: UIApplication.willEnterForegroundNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func paint(moon: UIColor, sea: UIColor) {
+        still {
+            disc.backgroundColor = moon.withAlphaComponent(0.24).cgColor
+            lit.fillColor = moon.cgColor
+            for spot in seas { spot.backgroundColor = sea.withAlphaComponent(0.18).cgColor }
+        }
+    }
+
+    func show(active: Bool, paused: Bool) {
+        guard active != self.active || paused != self.paused else { return }
+        let finished = self.active && !active && !paused
+        self.active = active
+        self.paused = paused
+        turn(finishing: finished)
+    }
+
+    @objc private func wake() { turn() }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { turn() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let next = min(bounds.width, bounds.height)
+        guard next > 0, next != side else { return }
+        side = next
+        still {
+            disc.frame = CGRect(x: 0, y: 0, width: next, height: next)
+            disc.cornerRadius = next / 2
+            lit.frame = disc.bounds
+            for (spot, at) in zip(seas, Self.map) {
+                let radius = at.r * next / 100
+                spot.frame = CGRect(x: at.x * next / 100 - radius, y: at.y * next / 100 - radius, width: radius * 2, height: radius * 2)
+                spot.cornerRadius = radius
             }
         }
-        .aspectRatio(1, contentMode: .fit)
+        turn()
+    }
+
+    /// Фаза считается от часов: все луны на экране идут вместе, а созданная заново продолжает с того же места.
+    private func turn(finishing: Bool = false) {
+        guard side > 0, window != nil else { return }
+        let clock = Date().timeIntervalSinceReferenceDate / Self.period
+        let passed = clock - clock.rounded(.down)
+        still {
+            lit.removeAnimation(forKey: "phase")
+            guard active else {
+                lit.path = shape(at: 0.5, waxing: passed < 0.5)
+                guard finishing else { return }
+                let grow = CABasicAnimation(keyPath: "path")
+                grow.fromValue = shape(at: passed, waxing: passed < 0.5)
+                grow.toValue = lit.path
+                grow.duration = MoonIndicator.collapse
+                grow.timingFunction = CAMediaTimingFunction(controlPoints: 0.33, 0.67, 0.67, 1)
+                lit.add(grow, forKey: "phase")
+                return
+            }
+            lit.path = shape(at: passed, waxing: passed < 0.5)
+            guard !paused else { return }
+            // Полнолуние стоит в списке дважды: там светлая часть меняет сторону.
+            let steps = 24
+            let waxing = (0...steps).map { Double($0) / Double(steps * 2) }
+            let waning = waxing.map { $0 + 0.5 }
+            let cycle = CAKeyframeAnimation(keyPath: "path")
+            cycle.values = waxing.map { shape(at: $0, waxing: true) } + waning.map { shape(at: $0, waxing: false) }
+            cycle.keyTimes = (waxing + waning).map { NSNumber(value: $0) }
+            cycle.duration = Self.period
+            cycle.beginTime = CACurrentMediaTime() - passed * Self.period
+            cycle.repeatCount = .infinity
+            cycle.isRemovedOnCompletion = false
+            cycle.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            lit.add(cycle, forKey: "phase")
+        }
+    }
+
+    /// Светлая часть в доле круга `part` (0 — новолуние, 0,5 — полная). Край тени — полуэллипс.
+    private func shape(at part: Double, waxing: Bool) -> CGPath {
+        let middle = side / 2, way: CGFloat = waxing ? 1 : -1
+        let shade = CGFloat(cos(part * 2 * Double.pi))
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: middle, y: 0))
+        let edge = middle + way * middle * 4 / 3, inner = middle + way * shade * middle * 4 / 3
+        path.addCurve(to: CGPoint(x: middle, y: side), control1: CGPoint(x: edge, y: 0), control2: CGPoint(x: edge, y: side))
+        path.addCurve(to: CGPoint(x: middle, y: 0), control1: CGPoint(x: inner, y: side), control2: CGPoint(x: inner, y: 0))
+        path.closeSubpath()
+        return path
+    }
+
+    private func still(_ change: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        change()
+        CATransaction.commit()
     }
 }
 
