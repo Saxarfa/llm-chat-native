@@ -329,11 +329,12 @@ final class ClaudeLookUITests: XCTestCase {
         let sonnet = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Claude Sonnet 5.5'")).firstMatch
         XCTAssertTrue(sonnet.waitForExistence(timeout: 5))
         edit.tap()
-        let row = element(app, "shelf.claude/claude-sonnet-5-5")
-        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(element(app, "shelf.done").waitForExistence(timeout: 5))
         sleep(1)
         snap("ui-m3-shelf")
-        for _ in 0..<4 where !row.isHittable { app.swipeUp() }
+        // Строки ниже экрана список ещё не создал.
+        let row = element(app, "shelf.claude/claude-sonnet-5-5")
+        for _ in 0..<6 where !(row.exists && row.isHittable) { app.swipeUp() }
         row.tap()
         element(app, "shelf.done").tap()
         XCTAssertTrue(sonnet.waitForNonExistence(timeout: 6), "убранной модели в списке нет")

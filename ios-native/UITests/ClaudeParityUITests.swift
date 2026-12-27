@@ -80,10 +80,13 @@ final class ClaudeParityUITests: XCTestCase {
         XCTAssertTrue(other.waitForExistence(timeout: 10))
         other.tap()
         XCTAssertTrue(app.staticTexts["NVIDIA API"].waitForExistence(timeout: 5))
-        XCTAssertTrue(button(app, containing: "Qwen3.5 122B A10B").exists, "имя как на сайте")
-        app.swipeUp()
-        XCTAssertTrue(app.staticTexts["Groq API"].waitForExistence(timeout: 5))
-        XCTAssertTrue(button(app, containing: "GPT OSS 120B").exists)
+        // Модели ниже экрана ещё не созданы: раздел за разделом, до последнего.
+        let nvidia = button(app, containing: "Qwen3.5 122B A10B"), groq = button(app, containing: "GPT OSS 120B")
+        for _ in 0..<6 where !nvidia.exists { app.swipeUp() }
+        XCTAssertTrue(nvidia.exists, "имя как на сайте")
+        for _ in 0..<4 where !groq.exists { app.swipeUp() }
+        XCTAssertTrue(groq.exists)
+        XCTAssertTrue(app.staticTexts["Groq API"].exists)
         sleep(1)
         snap("ui-i4-hosted")
     }

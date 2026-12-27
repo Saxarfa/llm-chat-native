@@ -294,7 +294,7 @@ struct AgentModelSheet: View {
                             }
                         }
                     }
-                    HStack {
+                    HStack(alignment: .firstTextBaseline) {
                         SectionCaption(text: short ? "Мои модели" : "Все модели")
                         Spacer()
                         Button("Изменить") {

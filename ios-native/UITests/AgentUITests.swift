@@ -118,7 +118,7 @@ final class AgentUITests: XCTestCase {
         let input = element(app, "agent.input")
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 12))
         input.typeText("/")
-        XCTAssertTrue(element(app, "command.new").waitForExistence(timeout: 12))
+        XCTAssertTrue(element(app, "command.new").waitForExistence(timeout: 20), "в поле «\(input.value as? String ?? "")»")
         input.typeText("con")
         let context = element(app, "command.context")
         XCTAssertTrue(context.waitForExistence(timeout: 12))

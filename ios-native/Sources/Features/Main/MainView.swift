@@ -274,9 +274,11 @@ private struct CardEdge: View {
         // Нулевой масштаб Core Animation не принимает.
         let scale = max(progress, 0.001)
         ZStack(alignment: .leading) {
+            // Только между уголками: свою часть линии рисуют они сами.
             Theme.line
                 .frame(width: 1)
                 .frame(maxHeight: .infinity)
+                .padding(.vertical, CardCorner.side * scale)
                 .opacity(Double(progress))
             VStack(spacing: 0) {
                 CardCorner()
@@ -294,7 +296,7 @@ private struct CardEdge: View {
 private struct CardCorner: View {
     private static let radius: CGFloat = 42
     /// Непрерывное скругление длиннее своего радиуса.
-    private static let side: CGFloat = 68
+    static let side: CGFloat = 68
 
     var body: some View {
         let card = Path(roundedRect: CGRect(x: 0, y: 0, width: 600, height: 600), cornerRadius: Self.radius, style: .continuous)
