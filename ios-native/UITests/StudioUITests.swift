@@ -11,7 +11,7 @@ final class StudioUITests: XCTestCase {
 
     private func launch(_ scene: String) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["--preview=\(scene)"]
+        app.launchArguments = ["--preview=\(scene)", "--probe-caret"]
         app.launch()
         return app
     }
@@ -133,6 +133,8 @@ final class StudioUITests: XCTestCase {
         wait(for: [typed], timeout: 10)
         // Второе касание должно попасть между уже набранными цифрами «1» и «2».
         prompt.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 14, dy: 17)).tap()
+        snap("ui-studio-middle")
+        XCTAssertEqual(prompt.label, "Промпт · 1")
         prompt.typeText("5")
         let middle = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "1523 "), evaluatedWith: prompt)
         wait(for: [middle], timeout: 10)
@@ -153,7 +155,10 @@ final class StudioUITests: XCTestCase {
         if keyboard.exists {
             XCTAssertLessThanOrEqual(prompt.frame.maxY, keyboard.frame.minY + 1)
         }
+        let count = (prompt.value as? String ?? "").utf16.count
         prompt.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.9)).tap()
+        snap("ui-studio-end")
+        XCTAssertEqual(prompt.label, "Промпт · \(count)")
         prompt.typeText(", дракон в облаках")
         snap("ui-studio-insertion")
         // Медленная машина CI дописывает буквы уже после набора.
