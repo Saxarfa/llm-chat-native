@@ -1423,7 +1423,8 @@ private struct VariantStepper: View {
 /// «…» под ответом: ветка от этого места и удаление.
 private struct AnswerMoreMenu: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.drawerSwiping) private var drawerSwiping
+    /// Свайп шторки начат на этой кнопке (`TouchMark`).
+    @State private var held = false
     let message: FeedMessage
     @State private var showStats = false
 
@@ -1457,8 +1458,9 @@ private struct AnswerMoreMenu: View {
             AnswerIcon(symbol: "ellipsis")
         }
         // Меню открывается системой на отрыве пальца, без действия, где проверить свайп, — поэтому
-        // пока шторку ведут или она доезжает, «⋯» выключено.
-        .disabled(model.branchBusy || drawerSwiping)
+        // «⋯» под пальцем выключено, пока шторку ведут или она доезжает.
+        .disabled(model.branchBusy || held)
+        .background(TouchMarker(lock: { held = $0 }))
         .accessibilityLabel("Ещё действия с ответом")
         .sheet(isPresented: $showStats) { AnswerStatsSheet(rows: model.answerStats(message)) }
     }

@@ -12,6 +12,29 @@ extension AppModel {
         let defaults = UserDefaults.standard
         panel = PanelPreferences.load(panelKey.flatMap { defaults.data(forKey: $0) })
         recentModels = panelKey.flatMap { defaults.stringArray(forKey: $0 + ".recent") } ?? []
+        chatShelf = ModelShelf(picked: panelKey.flatMap { defaults.stringArray(forKey: $0 + ".mine") })
+        agentShelf = ModelShelf(picked: panelKey.flatMap { defaults.stringArray(forKey: $0 + ".agent") })
+        agentRecent = panelKey.flatMap { defaults.stringArray(forKey: $0 + ".agentRecent") } ?? []
+    }
+
+    /// «Мои модели» чата или «Агента»; `nil` — вернуть подобранный список.
+    func saveShelf(_ picked: [String]?, agent: Bool) {
+        if agent { agentShelf.picked = picked } else { chatShelf.picked = picked }
+        guard let panelKey else { return }
+        let key = panelKey + (agent ? ".agent" : ".mine")
+        if let picked { UserDefaults.standard.set(picked, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    /// Что стоит в «Моих моделях» сейчас.
+    func shelfModels(_ catalog: PanelCatalog) -> [String] {
+        let all = catalog.items.map(\.id)
+        return chatShelf.list(available: all, favorites: all.filter(catalog.preferences.favorite), recent: recentModels, current: activeModelID)
+    }
+
+    func rememberAgentModel(_ id: String) {
+        guard !id.isEmpty, agentRecent.first != id else { return }
+        agentRecent = PanelPreferences.recent(id, before: agentRecent)
+        if let panelKey { UserDefaults.standard.set(agentRecent, forKey: panelKey + ".agentRecent") }
     }
 
     func savePanel(_ value: PanelPreferences) {

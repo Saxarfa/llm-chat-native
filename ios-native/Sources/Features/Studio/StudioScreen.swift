@@ -142,6 +142,15 @@ struct StudioScreen: View {
             if !available { showingIdeas = false }
         }
         .onAppear(perform: openPreviewPanel)
+        .onChange(of: studio.wish, initial: true) { _, wish in
+            guard let wish else { return }
+            studio.wish = nil
+            showingIdeas = false
+            switch wish {
+            case .history: open(.history)
+            case .prompt: typing = true
+            }
+        }
     }
 
     private var header: some View {

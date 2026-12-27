@@ -43,12 +43,12 @@ struct PanelBlock: Codable, Equatable, Identifiable {
             case .favorites: return "Избранное"
             case .recent: return "Недавние"
             case .reasoning: return "Рассуждения"
-            case .main: return "Основной список"
+            case .main: return "Мои модели"
             case .all: return "Все модели"
             case .local: return "На компьютере"
             case .cloud: return "Облако"
             case .phone: return "На телефоне"
-            case .other: return "Другие модели"
+            case .other: return "Переход ко всем моделям"
             case .settings: return "Настройки модели"
             case .custom: return "Своя группа"
             }
@@ -231,7 +231,8 @@ struct PanelCatalog {
         item.group == .phone || item.group == .hosted
     }
 
-    func sections(_ blocks: [PanelBlock], current: String, recent: [String]) -> [String: [PanelEntry]] {
+    /// `mine` — «Мои модели» (`ModelShelf`) для основного списка.
+    func sections(_ blocks: [PanelBlock], current: String, recent: [String], mine: [String]? = nil) -> [String: [PanelEntry]] {
         var result: [String: [PanelEntry]] = [:]
         var shown = Set<String>()
         let groups = blocks.filter { $0.visible && $0.kind.containsModels }
@@ -244,6 +245,7 @@ struct PanelCatalog {
             switch block.kind {
             case .recent: ids = recent
             case .current: ids = [current]
+            case .main where mine != nil: ids = mine ?? []
             default:
                 ids = items.compactMap { item in
                     let include: Bool

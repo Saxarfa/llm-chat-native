@@ -65,7 +65,7 @@ extension AppModel {
         guard !offline, let api, let meta = chatMeta[id] else { return }
         // Заодно — заметки и закрепления: по ним меню сообщения знает, закреплено ли оно.
         if canPin, contextInfos[id]?.branch != meta.branch { _ = await compactInfo() }
-        let body = ChatConfig.payload(chatID: id, model: model, settings: panelSettings, overrides: meta.overrides,
+        let body = ChatConfig.payload(chatID: id, model: model, settings: panelSettings, overrides: meta.sendable,
                                       branch: meta.branch, serverURL: serverURL, message: "", messageID: "")
         guard let json = try? await api.json("/api/chats/\(APIClient.pathSafe(id))/context/usage", method: "POST",
                                              body: body, timeout: 20),

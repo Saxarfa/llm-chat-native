@@ -34,6 +34,12 @@ struct ServerSettings {
         modelConfigs = ChatConfig.dict(json["model_configs"])
         modelProfiles = PhoneProfiles.merged(ChatConfig.dict(json["model_profiles"]))
     }
+
+    /// То же самое, что пришло в прошлый раз (без метаданных каталога).
+    func same(as other: ServerSettings) -> Bool {
+        NSDictionary(dictionary: shared).isEqual(to: other.shared) && NSDictionary(dictionary: modelConfigs).isEqual(to: other.modelConfigs)
+            && NSDictionary(dictionary: modelProfiles).isEqual(to: other.modelProfiles)
+    }
 }
 
 /// Имя и фото моделей телефона хранятся и на самом телефоне: так они видны без связи с ПК
@@ -71,6 +77,11 @@ struct ChatMeta {
     var branch: String
     /// Ветки сессии; у чата без веток — пусто или одна «Основная».
     var branches: [ChatBranch] = []
+    /// ПК подтвердил эти параметры. С диска они могли устареть: до сверки они не уходят с вопросом,
+    /// иначе затёрли бы сохранённые на ПК.
+    var checked = true
+
+    var sendable: [String: Any]? { checked ? overrides : nil }
 }
 
 /// Ветка диалога (`branches` в ответе `/api/chats/{id}`), без сообщений.

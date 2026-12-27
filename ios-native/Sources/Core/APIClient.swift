@@ -140,8 +140,11 @@ final class APIClient: @unchecked Sendable {
         try await send("/api/auth/login", method: "POST", json: ["username": username, "password": password])
     }
 
-    func me() async throws -> AuthResponse {
-        try await send("/api/auth/me")
+    /// `known` — пользователь с прошлого раза: его фото второй раз не едет.
+    func me(known: User? = nil) async throws -> AuthResponse {
+        var auth: AuthResponse = try await send("/api/auth/me?avatar=" + Self.pathSafe(known?.avatarTag ?? ""))
+        auth.keepAvatar(of: known)
+        return auth
     }
 
     func logout() async {
@@ -150,9 +153,18 @@ final class APIClient: @unchecked Sendable {
 
     /// Список без переписки (`summary=1`): строке нужны только название, дата, модель и закрепление.
     /// Полный список весил десятки мегабайт; сервер без этого параметра отвечает полностью, и это тоже читается.
-    func chats() async throws -> [ChatSummary] {
-        let response: ChatListResponse = try await send("/api/chats?summary=1")
-        return response.chats
+    /// Вместе с разобранным — ответ как есть: он ложится в `SiteCache` для следующего запуска.
+    func chats() async throws -> (list: [ChatSummary], data: Data) {
+        let (data, status) = try await raw("/api/chats?summary=1", method: "GET", json: nil)
+        guard (200..<300).contains(status) else {
+            throw APIError(status: status, message: Self.detail(from: data) ?? "Сервер ответил ошибкой \(status).")
+        }
+        guard let list = Self.chats(data) else { throw APIError(status: status, message: "Сервер прислал неожиданный ответ.") }
+        return (list, data)
+    }
+
+    static func chats(_ data: Data) -> [ChatSummary]? {
+        (try? JSONDecoder().decode(ChatListResponse.self, from: data))?.chats
     }
 
     /// Запрос с ответом-словарём: для разделов, где сервер отдаёт произвольный JSON
@@ -260,7 +272,15 @@ final class APIClient: @unchecked Sendable {
     func events() -> AsyncThrowingStream<[String: Any], Error> { stream("/api/sync/events?delta=1", deltas: true) }
 
     /// Открытая сессия «Агента»: снимок, затем каждое изменение.
-    func agentEvents() -> AsyncThrowingStream<[String: Any], Error> { stream("/api/agent/events", deltas: false) }
+    /// `pack=1` — снимок приходит сжатым: у длинной сессии это мегабайты, а поток событий сервер целиком не сжимает.
+    func agentEvents() -> AsyncThrowingStream<[String: Any], Error> { stream("/api/agent/events?pack=1", deltas: false) }
+
+    /// Событие с полем `packed` (base64 от Deflate) — внутри него само событие. Остальные проходят как есть.
+    static func unpacked(_ event: [String: Any]) -> [String: Any]? {
+        guard let packed = event["packed"] as? String else { return event }
+        guard let bytes = Data(base64Encoded: packed), let plain = try? (bytes as NSData).decompressed(using: .zlib) as Data else { return nil }
+        return try? JSONSerialization.jsonObject(with: plain) as? [String: Any]
+    }
 
     private func stream(_ path: String, deltas expands: Bool) -> AsyncThrowingStream<[String: Any], Error> {
         AsyncThrowingStream { continuation in
@@ -276,18 +296,20 @@ final class APIClient: @unchecked Sendable {
                     }
                     // Разбор по байту перевода строки: готовый `lines` режет ещё и по
                     // редким символам-разделителям внутри текста ответа.
-                    var buffer = Data()
+                    var buffer: [UInt8] = []
+                    buffer.reserveCapacity(1 << 16)
                     var deltas = StreamDeltas()
-                    let prefix = Data("data:".utf8)
+                    let prefix = Array("data:".utf8)
                     for try await byte in bytes {
                         if byte != 0x0A {
                             buffer.append(byte)
                             continue
                         }
                         if buffer.starts(with: prefix),
-                           var object = try? JSONSerialization.jsonObject(with: Data(buffer.dropFirst(prefix.count))) as? [String: Any] {
+                           var object = try? JSONSerialization.jsonObject(with: Data(buffer[prefix.count...])) as? [String: Any] {
                             if expands { try deltas.expand(&object) }
-                            continuation.yield(object)
+                            guard let event = Self.unpacked(object) else { throw APIError.unreachable }
+                            continuation.yield(event)
                         }
                         buffer.removeAll(keepingCapacity: true)
                     }

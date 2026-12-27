@@ -24,6 +24,10 @@ extension AppModel {
     /// ПК не ответил при запуске. `false` — входа на этом телефоне ещё не было.
     func enterOffline() -> Bool {
         guard let session = store.loadSession() else { return false }
+        eventsTask?.cancel()
+        eventsTask = nil
+        eventsConnectedOnce = false
+        sessionStarted = false
         user = session.user
         settings = ServerSettings(json: session.settings)
         chats = unsentSessions(besides: Set(store.chats.keys)) + store.summaries
@@ -55,7 +59,7 @@ extension AppModel {
         guard offline else { return true }
         guard preview == nil, let api else { return false }
         do {
-            let auth = try await api.me()
+            let auth = try await api.me(known: user)
             // Ответа ждали и цикл, и возвращение в приложение: связь восстанавливает первый.
             guard offline, self.api === api else { return true }
             reconnectTask?.cancel()
@@ -169,6 +173,7 @@ extension AppModel {
         forgetChatState(id)
         if uploads[id] != nil { dropped.insert(id) }
         store.remove(id)
+        cache.remove(SiteCache.chat(id))
         phone.forget(id)
         rawChats[id] = nil
         summaryDrafts[id] = nil

@@ -199,6 +199,7 @@ extension AppModel {
         guard preview == nil, !offline, let api, let json = try? await api.json("/api/folders"), self.api === api else { return }
         let fresh = ((json["folders"] as? [[String: Any]]) ?? []).compactMap(ChatFolder.init(json:))
         if fresh != folders { folders = fresh }
+        cache.put(json, as: "folders")
     }
 
     /// Сохраняет то, что ввели в окне «Название папки».

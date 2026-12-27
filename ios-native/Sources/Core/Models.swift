@@ -3,12 +3,15 @@ import Foundation
 struct User: Codable, Equatable {
     let id: Int
     let username: String
-    let avatar: String?
+    var avatar: String?
     let displayName: String?
+    /// Метка фото: с ней сервер не пересылает то, что на телефоне уже есть (сотни КБ при каждом запуске).
+    var avatarTag: String?
 
     enum CodingKeys: String, CodingKey {
         case id, username, avatar
         case displayName = "display_name"
+        case avatarTag = "avatar_tag"
     }
 
     /// Имя для приветствия: отображаемое, иначе логин.
@@ -20,7 +23,13 @@ struct User: Codable, Equatable {
 
 struct AuthResponse: Decodable {
     let token: String
-    let user: User
+    var user: User
+
+    /// Сервер не прислал фото, потому что оно то же самое.
+    mutating func keepAvatar(of known: User?) {
+        guard user.avatar == nil, let known, let tag = user.avatarTag, tag == known.avatarTag else { return }
+        user.avatar = known.avatar
+    }
 }
 
 /// Строка списка диалогов. Сервер отдаёт больше полей — здесь только нужные списку.

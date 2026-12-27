@@ -359,7 +359,7 @@ extension AppModel {
             return phoneCompactInfo(id)
         }
         guard let api, compacting[id] == nil else { throw APIError.unreachable }
-        let request = ChatConfig.payload(chatID: id, model: model, settings: panelSettings, overrides: chatMeta[id]?.overrides,
+        let request = ChatConfig.payload(chatID: id, model: model, settings: panelSettings, overrides: chatMeta[id]?.sendable,
                                          branch: chatMeta[id]?.branch ?? "main", serverURL: serverURL, message: "", messageID: "")
         var body: [String: Any] = ["expected_branch_id": chatMeta[id]?.branch ?? "main", "model": request["model"] ?? model,
                                    "settings": request["settings"] ?? [String: Any]()]

@@ -40,6 +40,10 @@ final class ComposerUITests: XCTestCase {
         let panel = element(app, "picker.panel")
         XCTAssertTrue(panel.waitForExistence(timeout: 10))
         panel.tap()
+        // Настройка вида лежит под списком «Мои модели».
+        let layout = element(app, "shelf.layout")
+        for _ in 0..<8 where !(layout.exists && layout.isHittable) { app.swipeUp() }
+        layout.tap()
         let templates = element(app, "panel.template")
         XCTAssertTrue(templates.waitForExistence(timeout: 5))
         templates.tap()

@@ -308,7 +308,7 @@ final class ClaudeLookUITests: XCTestCase {
         snap("ui-f7-sent")
     }
 
-    /// Выбор модели как у Claude: аватарки и главная карточка, «Другие модели» отдельной страницей.
+    /// Выбор модели: свой короткий список и весь каталог отдельной страницей.
     func testModelPickerPages() {
         let app = launch("models")
         let other = element(app, "picker.other")
@@ -316,8 +316,28 @@ final class ClaudeLookUITests: XCTestCase {
         sleep(1)
         snap("ui-m1-picker")
         other.tap()
-        XCTAssertTrue(element(app, "phone.manage").waitForExistence(timeout: 5), "модели телефона — во «Других моделях»")
+        XCTAssertTrue(element(app, "phone.manage").waitForExistence(timeout: 5), "модели телефона — на странице «Все модели»")
         sleep(1)
         snap("ui-m2-other")
+    }
+
+    /// «Мои модели»: лишняя убирается нажатием, список в окне выбора сразу такой же.
+    func testModelShelf() {
+        let app = launch("models")
+        let edit = element(app, "picker.edit")
+        XCTAssertTrue(edit.waitForExistence(timeout: 10))
+        let sonnet = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Claude Sonnet 5.5'")).firstMatch
+        XCTAssertTrue(sonnet.waitForExistence(timeout: 5))
+        edit.tap()
+        let row = element(app, "shelf.claude/claude-sonnet-5-5")
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        sleep(1)
+        snap("ui-m3-shelf")
+        for _ in 0..<4 where !row.isHittable { app.swipeUp() }
+        row.tap()
+        element(app, "shelf.done").tap()
+        XCTAssertTrue(sonnet.waitForNonExistence(timeout: 6), "убранной модели в списке нет")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Claude Opus 5.5'")).firstMatch.exists)
+        snap("ui-m4-mine")
     }
 }

@@ -125,6 +125,8 @@ struct AgentSessionsSheet: View {
         .onChange(of: visible) { _, active in if !active { query = "" } }
         .task(id: visible && phase == .active) {
             guard visible, phase == .active, model.preview == nil else { return }
+            // Список уже на экране: он сверяется, когда шторка доедет.
+            if !agent.projects.isEmpty { try? await Task.sleep(for: .milliseconds(450)) }
             while !Task.isCancelled {
                 await agent.loadProjects()
                 try? await Task.sleep(for: .seconds(6))
@@ -267,10 +269,19 @@ struct AgentSessionsSheet: View {
 /// Модель и усилие открытой сессии.
 struct AgentModelSheet: View {
     @Environment(AppModel.self) private var model
+    @State private var showAll = false
+    @State private var showShelf = false
+
+    private var groups: [(title: String, models: [String])] { model.agent.status?.groups(model.pickerPreferences.agentModels) ?? [] }
 
     var body: some View {
         let agent = model.agent
         let status = agent.status
+        let groups = self.groups
+        let all = groups.flatMap(\.models)
+        let mine = model.agentShelf.list(available: all, recent: model.agentRecent, current: status?.model ?? "")
+        // Когда моделей немного и список не собирали, он и есть весь каталог.
+        let short = !showAll && (mine.count < all.count || model.agentShelf.picked != nil)
         VStack(spacing: 0) {
             SheetHeader(title: "Модель", busy: agent.tuning)
             ScrollView {
@@ -283,35 +294,85 @@ struct AgentModelSheet: View {
                             }
                         }
                     }
-                    ForEach(Array((status?.groups(model.pickerPreferences.agentModels) ?? []).enumerated()), id: \.offset) { _, group in
-                        if !group.title.isEmpty { SectionCaption(text: group.title) }
+                    HStack {
+                        SectionCaption(text: short ? "Мои модели" : "Все модели")
+                        Spacer()
+                        Button("Изменить") {
+                            Haptics.tap()
+                            showShelf = true
+                        }
+                        .buttonStyle(PressScaleStyle())
+                        .font(.system(size: TextSize.note, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.trailing, 20)
+                        .accessibilityIdentifier("agent.models.edit")
+                    }
+                    if short {
                         SettingsCard {
-                            ForEach(Array(group.models.enumerated()), id: \.element) { index, id in
+                            ForEach(Array(mine.enumerated()), id: \.element) { index, id in
                                 if index > 0 { CardDivider() }
-                                row(id, chosen: id == status?.model)
+                                row(id, chosen: id == status?.model, source: groups.first { $0.models.contains(id) }?.title)
+                            }
+                        }
+                        SettingsCard {
+                            Button { showAll = true } label: {
+                                HStack {
+                                    Text("Все модели").foregroundStyle(Theme.ink)
+                                    Spacer()
+                                    Text(String(all.count)).foregroundStyle(Theme.muted)
+                                    LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold).foregroundStyle(Theme.subtle)
+                                }
+                                .font(.system(size: RowMetrics.text))
+                                .padding(.horizontal, RowMetrics.plainLeading)
+                                .frame(minHeight: RowMetrics.height)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(RowPressStyle())
+                            .accessibilityIdentifier("agent.models.all")
+                        }
+                    } else {
+                        ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                            if !group.title.isEmpty { SectionCaption(text: group.title) }
+                            SettingsCard {
+                                ForEach(Array(group.models.enumerated()), id: \.element) { index, id in
+                                    if index > 0 { CardDivider() }
+                                    row(id, chosen: id == status?.model)
+                                }
                             }
                         }
                     }
                 }
+                .animation(Theme.appear, value: showAll)
                 .disabled(agent.tuning || agent.busy || !agent.ready)
                 .padding(.horizontal, RowMetrics.cardInset)
                 .padding(.bottom, 24)
             }
         }
         .presentationDetents([.medium, .large])
+        .sheet(isPresented: $showShelf) {
+            ModelShelfEditor(groups: groups.map { group in
+                ModelGroup(title: group.title.isEmpty ? "Модели" : group.title,
+                           items: group.models.map { ModelGroup.Item(id: $0, name: model.agentModelName($0)) })
+            }, shown: mine, own: model.agentShelf.picked != nil, portraits: false) { model.saveShelf($0, agent: true) }
+        }
     }
 
-    private func row(_ id: String, chosen: Bool) -> some View {
+    private func row(_ id: String, chosen: Bool, source: String? = nil) -> some View {
         Button {
             guard !chosen else { return }
             Haptics.selection()
             Task { await model.agent.choose(model: id) }
         } label: {
             HStack {
-                Text(model.agentModelName(id))
-                    .font(.system(size: RowMetrics.text))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.agentModelName(id))
+                        .font(.system(size: RowMetrics.text))
+                        .foregroundStyle(Theme.ink)
+                    if let source, !source.isEmpty {
+                        Text(source).font(.system(size: TextSize.caption)).foregroundStyle(Theme.muted)
+                    }
+                }
+                .lineLimit(1)
                 Spacer(minLength: 8)
                 if chosen { SelectedMark() }
             }

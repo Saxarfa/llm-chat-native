@@ -135,6 +135,16 @@ extension AppModel {
 
     // MARK: - Картинки модели
 
+    /// Картинка, которая не меняется: с диска (`SiteCache`), а если её там нет — с ПК.
+    func storedPicture(_ key: String, _ load: (APIClient) async throws -> Data) async throws -> Data {
+        let cache = cache, name = SiteCache.picture(key)
+        if let saved = await Task.detached(priority: .userInitiated, operation: { cache.data(name) }).value { return saved }
+        guard let api else { throw APIError.unreachable }
+        let data = try await load(api)
+        if ImageStore.fileExtension(data) != nil { cache.put(data, as: name) }
+        return data
+    }
+
     /// Картинка, созданная моделью: `preview` — уменьшенная для ленты, иначе оригинал.
     /// Одновременные запросы одного арта (лента, сцена студии, просмотр) ждут одну загрузку.
     func artImage(_ id: String, preview small: Bool) async -> UIImage? { try? await loadArt(id, preview: small) }
@@ -144,10 +154,16 @@ extension AppModel {
         let key = "art:\(id):" + (small ? "p" : "o")
         if let ready = ImageStore.image(key) { return ready }
         if let running = artLoads[key] { return try await running.value }
-        guard let api else { throw APIError.unreachable }
         let path = "/api/images/\(APIClient.pathSafe(id))/image/0" + (small ? "?preview=true&preview_size=960" : "")
         let load = Task { () throws -> UIImage in
-            let data = try await api.data(path)
+            let data: Data
+            if small {
+                data = try await storedPicture("art-\(id)-p") { try await $0.data(path) }
+            } else if let api {
+                data = try await api.data(path)
+            } else {
+                throw APIError.unreachable
+            }
             let image = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                 guard let decoded = UIImage(data: data) else { return nil }
                 return decoded.preparingForDisplay() ?? decoded

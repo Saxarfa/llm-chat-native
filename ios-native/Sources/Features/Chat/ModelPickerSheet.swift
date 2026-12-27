@@ -12,11 +12,14 @@ struct ModelPickerSheet: View {
     @State private var showSettings = false
 
     @State private var showEditor = false
+    @State private var showShelf = false
+    /// «Вид панели» открывается, когда ушло окно «Мои модели»: два окна разом iOS не показывает.
+    @State private var layoutNext = false
     @State private var showActors = false
     @State private var toggled = Set<String>()
     @State private var detent: PresentationDetent
 
-    enum Page: Hashable { case reasoning, other, catalog }
+    enum Page: Hashable { case reasoning, catalog }
 
     init(height: ModelPanel.Height) {
         _detent = State(initialValue: Self.detent(height))
@@ -38,7 +41,6 @@ struct ModelPickerSheet: View {
                 .navigationDestination(for: Page.self) { page in
                     switch page {
                     case .reasoning: ReasoningPage(modelID: model.activeModelID)
-                    case .other: otherPage
                     case .catalog: catalogPage
                     }
                 }
@@ -51,6 +53,10 @@ struct ModelPickerSheet: View {
             if old.layout.height != new.layout.height { detent = Self.detent(new.layout.height) }
         }
         .sheet(isPresented: $showEditor) { ModelPanelEditor(initial: model.panel) }
+        .sheet(isPresented: $showShelf, onDismiss: {
+            if layoutNext { showEditor = true }
+            layoutNext = false
+        }) { shelfEditor }
         .sheet(isPresented: $showActors) { ActorsSheet(onStart: { dismiss() }) }
         .task {
             guard model.preview == .actors else { return }
@@ -85,10 +91,14 @@ struct ModelPickerSheet: View {
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let catalog = model.panelCatalog(query: query)
         let blocks = layout.blocks.filter(\.visible)
-        let sections = searching ? [:] : catalog.sections(blocks, current: model.activeModelID, recent: model.recentModels)
+        let sections = searching ? [:] : catalog.sections(blocks, current: model.activeModelID, recent: model.recentModels,
+                                                         mine: model.shelfModels(catalog))
         return VStack(spacing: 0) {
             SheetBar(title: "Модель", symbol: "xmark", label: "Закрыть", action: { dismiss() }) {
-                CircleIconButton(symbol: "slider.horizontal.3", label: "Панель моделей") { showEditor = true }
+                // Без «Моих моделей» на панели список собирать негде — сразу её раскладка.
+                CircleIconButton(symbol: "slider.horizontal.3", label: "Настроить список") {
+                    if layout.visibleKinds.contains(.main) { showShelf = true } else { showEditor = true }
+                }
                     .accessibilityIdentifier("picker.panel")
                     .overlay(alignment: .leading) {
                         if model.modelsLoading {
@@ -109,7 +119,7 @@ struct ModelPickerSheet: View {
                     }
                     // Даже при пустой раскладке модели и загрузки телефона остаются доступны.
                     if !searching {
-                        if layout.needsCatalog {
+                        if layout.needsCatalog, !layout.visibleKinds.contains(.other) {
                             SettingsCard {
                                 navRow(title: "Все модели", value: nil, identifier: "picker.catalog") {
                                     path.append(.catalog)
@@ -149,12 +159,25 @@ struct ModelPickerSheet: View {
             }
         case .other:
             SettingsCard {
-                if catalog.preferences.unified {
-                    managePhone
-                } else {
-                    let current = catalog.byID[model.activeModelID].flatMap { PanelCatalog.other($0) ? $0.name : nil }
-                    navRow(title: "Другие модели", value: current, identifier: "picker.other") { path.append(.other) }
+                navRow(title: "Все модели", value: String(catalog.items.count), identifier: "picker.other") { path.append(.catalog) }
+            }
+        case .main:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Мои модели").foregroundStyle(Theme.muted)
+                    Spacer()
+                    Button("Изменить") {
+                        Haptics.tap()
+                        showShelf = true
+                    }
+                    .buttonStyle(PressScaleStyle())
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityIdentifier("picker.edit")
                 }
+                .font(.system(size: TextSize.note, weight: .medium))
+                .padding(.horizontal, 14)
+                .frame(minHeight: 32)
+                cards(entries, catalog, style: block.style)
             }
         case .settings:
             SettingsCard {
@@ -165,21 +188,19 @@ struct ModelPickerSheet: View {
             let collapsed = block.collapsed != toggled.contains(block.id)
             if !usable.isEmpty || block.kind == .phone {
                 VStack(alignment: .leading, spacing: 6) {
-                    if block.kind != .main || block.collapsed || model.panel.template != .standard {
-                        Button {
-                            if !toggled.insert(block.id).inserted { toggled.remove(block.id) }
-                        } label: {
-                            HStack {
-                                Text(block.title).lineLimit(1)
-                                Spacer()
-                                LineIcon(collapsed ? "chevron.right" : "chevron.down", size: IconSize.badge, weight: .semibold)
-                            }
-                            .font(.system(size: TextSize.note, weight: .medium)).foregroundStyle(Theme.muted)
-                            .padding(.horizontal, 14).frame(minHeight: 32).contentShape(Rectangle())
+                    Button {
+                        if !toggled.insert(block.id).inserted { toggled.remove(block.id) }
+                    } label: {
+                        HStack {
+                            Text(block.title).lineLimit(1)
+                            Spacer()
+                            LineIcon(collapsed ? "chevron.right" : "chevron.down", size: IconSize.badge, weight: .semibold)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("picker.block.\(block.id)")
+                        .font(.system(size: TextSize.note, weight: .medium)).foregroundStyle(Theme.muted)
+                        .padding(.horizontal, 14).frame(minHeight: 32).contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("picker.block.\(block.id)")
                     if !collapsed {
                         if !usable.isEmpty { cards(usable, catalog, style: block.style) }
                         if block.kind == .phone { SettingsCard { managePhone } }
@@ -189,14 +210,30 @@ struct ModelPickerSheet: View {
         }
     }
 
+    private var shelfEditor: some View {
+        let catalog = model.panelCatalog()
+        return ModelShelfEditor(groups: ModelGroup.chat(catalog.items), shown: model.shelfModels(catalog), own: model.chatShelf.picked != nil,
+                                onLayout: {
+                                    layoutNext = true
+                                    showShelf = false
+                                }) { model.saveShelf($0, agent: false) }
+    }
+
+    /// Весь каталог по источникам: телефон, ПК, облачные сервисы.
     private var catalogPage: some View {
-        VStack(spacing: 0) {
+        let catalog = model.panelCatalog(query: catalogQuery)
+        let groups = ModelGroup.chat(catalog.items)
+        return VStack(spacing: 0) {
             SheetBar(title: "Все модели", symbol: "chevron.left", label: "Назад", action: { path.removeLast() })
             ScrollView {
-                VStack(spacing: 12) {
-                    searchField($catalogQuery)
+                VStack(alignment: .leading, spacing: 6) {
+                    searchField($catalogQuery).padding(.bottom, 6)
                     SettingsCard { managePhone }
-                    results(model.panelCatalog(query: catalogQuery))
+                    if groups.isEmpty { Text("Модели не найдены").foregroundStyle(Theme.muted).padding(12) }
+                    ForEach(groups) { group in
+                        SectionLabel(group.title).padding(.top, 10)
+                        cards(group.items.map { PanelEntry(modelID: $0.id) }, catalog)
+                    }
                 }
                 .padding(.horizontal, RowMetrics.cardInset).padding(.bottom, 24)
             }
@@ -230,37 +267,6 @@ struct ModelPickerSheet: View {
         .padding(.leading, 14)
         .frame(minHeight: 44)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-    }
-
-    private var otherPage: some View {
-        let catalog = model.panelCatalog()
-        let otherModels = catalog.items.filter(PanelCatalog.other)
-        return VStack(spacing: 0) {
-            SheetBar(title: "Другие модели", symbol: "chevron.left", label: "Назад", action: { path.removeLast() })
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    SectionLabel("На телефоне")
-                    let phone = otherModels.filter { $0.group == .phone }
-                    if !phone.isEmpty { cards(phone.map { PanelEntry(modelID: $0.id) }, catalog) }
-                    SettingsCard { managePhone }
-                    // Облачные сервисы — по разделу на каждый: подписка, затем ключи, как вкладки сайта.
-                    ForEach(HostedService.allCases, id: \.self) { service in
-                        let list = otherModels.filter { HostedService.of($0.id) == service }
-                        if !list.isEmpty {
-                            SectionLabel(service.heading)
-                                .padding(.top, 10)
-                            cards(list.map { PanelEntry(modelID: $0.id) }, catalog)
-                        }
-                    }
-                }
-                .padding(.horizontal, RowMetrics.cardInset)
-                .padding(.top, 6)
-                .padding(.bottom, 24)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Theme.sheet.ignoresSafeArea())
-        .toolbar(.hidden, for: .navigationBar)
     }
 
     private func navRow(title: String, value: String?, identifier: String,

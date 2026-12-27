@@ -16,6 +16,8 @@ struct MainView: View {
     /// Открыть-закрыть шторку и закрыть её — для экранов под ней (`DrawerAction`).
     @State private var toggle = DrawerAction()
     @State private var close = DrawerAction()
+    /// «Открыть папку» из шторки «Агента».
+    @State private var folders = DrawerAction()
 
     init(startOpen: Bool = false) {
         _isOpen = State(initialValue: startOpen)
@@ -34,10 +36,7 @@ struct MainView: View {
                 // свайпа (новый `dragX`) их тела не считаются заново целиком (аудит 20.11.2026).
                 Group {
                     if model.screen == .agent {
-                        AgentSessionsSheet(onFolders: {
-                            close()
-                            model.agent.showFolders = true
-                        }, onClose: close, visible: isOpen)
+                        AgentDrawer(folders: folders, close: close, visible: isOpen)
                     } else {
                         SidebarView(onClose: close)
                     }
@@ -54,7 +53,6 @@ struct MainView: View {
                     }
                     .offset(x: -28 * (1 - progress))
                     .allowsHitTesting(isOpen && !swiping)
-                    .scrollDisabled(swiping)
                     .accessibilityHidden(!isOpen)
                     // Закрытая шторка целиком под чатом — её анимации стоят.
                     .environment(\.motionPaused, offset == 0)
@@ -81,11 +79,8 @@ struct MainView: View {
                 }
                     .animation(.easeOut(duration: 0.24), value: model.screen)
                     .frame(width: geo.size.width)
-                    // Пока меню тянут вбок, лента не листается вверх-вниз.
-                    .scrollDisabled(swiping)
-                    // Меню, которые проверку в действии сделать не могут («⋯» под ответом), выключаются.
-                    .environment(\.drawerSwiping, swiping)
-                    .environment(\.motionPaused, isOpen || swiping)
+                    // Под открытой шторкой анимации стоят; пока её ведут — идут, иначе они дёргались бы в начале и в конце.
+                    .environment(\.motionPaused, isOpen)
                     .background(Theme.canvas.ignoresSafeArea())
                     .overlay {
                         Theme.canvas.opacity(0.62 * progress)
@@ -93,14 +88,8 @@ struct MainView: View {
                             .allowsHitTesting(isOpen)
                             .onTapGesture { setOpen(false) }
                     }
-                    // Углы карточки: поверх чата рисуется фон меню, вырезанный скруглённым прямоугольником.
                     .overlay {
-                        CardCorners(radius: 42 * progress)
-                            .fill(Theme.rail, style: FillStyle(eoFill: true))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 42 * progress, style: .continuous)
-                                    .strokeBorder(Theme.line.opacity(Double(progress)))
-                            }
+                        CardEdge(progress: progress)
                             .ignoresSafeArea()
                             .allowsHitTesting(false)
                     }
@@ -108,6 +97,8 @@ struct MainView: View {
                     .accessibilityHidden(isOpen)
             }
             .simultaneousGesture(drag(width: width))
+            .overlay { SectionStage() }
+            .background { AgentLink() }
             #if DEBUG
             // Итог замера рывков для UI-теста (`--measure-hitches`).
             .overlay(alignment: .topLeading) {
@@ -117,6 +108,10 @@ struct MainView: View {
             .onAppear {
                 toggle.run = { setOpen(!isOpen) }
                 close.run = { setOpen(false) }
+                folders.run = {
+                    setOpen(false)
+                    model.agent.showFolders = true
+                }
             }
             .overlay(alignment: .bottom) { SessionOverlays() }
             .onChange(of: dragging) { _, active in
@@ -126,6 +121,7 @@ struct MainView: View {
                     if axis != nil {
                         axis = nil
                         DrawerSwipe.swiping = false
+                        TouchMark.release()
                         let target: CGFloat = isOpen ? width : 0
                         let current = min(max(target + dragX, 0), width)
                         setOpen(isOpen, remaining: width > 0 ? abs(target - current) / width : 1)
@@ -140,7 +136,11 @@ struct MainView: View {
     private func settle() {
         settling = true
         DrawerSwipe.lastMove = Date()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { settling = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            settling = false
+            // Уже начали новый свайп — его кнопка остаётся выключенной.
+            if axis == nil { TouchMark.release() }
+        }
     }
 
     /// Открыть или закрыть меню. `remaining` — какая доля пути (0…1) осталась до места: после свайпа она меньше,
@@ -154,9 +154,7 @@ struct MainView: View {
             isOpen = open
             dragX = 0
         }
-        if open && model.screen != .agent {
-            Task { await model.refreshChats() }
-        }
+        if open && model.screen != .agent { model.refreshChatsSoon() }
     }
 
     /// Жест принимается только если начался горизонтально — вертикальный скролл не перехватывается.
@@ -174,7 +172,10 @@ struct MainView: View {
                     axis = horizontal ? .horizontal : .vertical
                     if horizontal {
                         DrawerSwipe.swiping = true
-                        Keyboard.hide()
+                        // Лента под пальцем больше не листается вверх-вниз, а «⋯» под ним не откроется.
+                        HorizontalScrollGuard.stopScrolling(at: value.startLocation)
+                        TouchMark.hold(at: value.startLocation)
+                        if Keyboard.isEditing { Keyboard.hide() }
                     }
                 }
                 guard axis == .horizontal else { return }
@@ -216,9 +217,6 @@ enum DrawerSwipe {
 }
 
 extension EnvironmentValues {
-    /// Шторку ведут пальцем или она ещё доезжает. Для `Menu`: его открытие не перехватить проверкой
-    /// `DrawerSwipe.blocksTaps` в действии, поэтому на это время меню выключается (`.disabled`).
-    @Entry var drawerSwiping = false
     /// Вид сейчас не видно (закрытая шторка лежит под чатом): Луна, волна и живой фон не перерисовываются
     /// впустую — раньше Луна у «Студии картинок» двигалась под чатом всю генерацию (аудит 20.11.2026).
     @Entry var motionPaused = false
@@ -236,18 +234,76 @@ final class DrawerAction {
     func callAsFunction() { run() }
 }
 
-/// Прямоугольник без скруглённой середины — то, что остаётся в углах карточки чата.
-private struct CardCorners: Shape {
-    var radius: CGFloat
+/// Шторка «Агента» получает постоянные объекты, а не замыкание: с замыканием список всех проектов и сессий
+/// пересчитывался на каждом кадре свайпа.
+private struct AgentDrawer: View {
+    let folders: DrawerAction
+    let close: DrawerAction
+    let visible: Bool
 
-    var animatableData: CGFloat {
-        get { radius }
-        set { radius = newValue }
+    var body: some View {
+        AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible)
     }
+}
 
-    func path(in rect: CGRect) -> Path {
-        var path = Path(rect)
-        path.addRoundedRect(in: rect, cornerSize: CGSize(width: radius, height: radius), style: .continuous)
-        return path
+/// Держит связь с сессией «Агента», пока приложение впереди и раздел открыт или был открыт недавно (`AgentModel.wanted`).
+/// Открытая отсюда папка (`epoch`) начинает поток заново.
+private struct AgentLink: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        let agent = model.agent
+        let live = phase == .active && agent.wanted
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .task(id: "\(live)-\(agent.epoch)") {
+                if live { await agent.follow() }
+            }
+    }
+}
+
+/// Левый край карточки: линия и два скруглённых угла цвета меню. Правый край в это время за экраном.
+/// Уголок рисуется один раз в полный размер, а по ходу шторки только растёт из угла экрана: прежняя маска во весь экран
+/// перерисовывалась на каждом кадре.
+private struct CardEdge: View {
+    let progress: CGFloat
+
+    var body: some View {
+        // Нулевой масштаб Core Animation не принимает.
+        let scale = max(progress, 0.001)
+        ZStack(alignment: .leading) {
+            Theme.line
+                .frame(width: 1)
+                .frame(maxHeight: .infinity)
+                .opacity(Double(progress))
+            VStack(spacing: 0) {
+                CardCorner()
+                    .scaleEffect(scale, anchor: .topLeading)
+                Spacer(minLength: 0)
+                CardCorner()
+                    .scaleEffect(x: 1, y: -1)
+                    .scaleEffect(scale, anchor: .bottomLeading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+}
+
+private struct CardCorner: View {
+    private static let radius: CGFloat = 42
+    /// Непрерывное скругление длиннее своего радиуса.
+    private static let side: CGFloat = 68
+
+    var body: some View {
+        let card = Path(roundedRect: CGRect(x: 0, y: 0, width: 600, height: 600), cornerRadius: Self.radius, style: .continuous)
+        let line = Path(roundedRect: CGRect(x: 0.5, y: 0.5, width: 599, height: 599), cornerRadius: Self.radius - 0.5, style: .continuous)
+        ZStack(alignment: .topLeading) {
+            Path(CGRect(x: 0, y: 0, width: Self.side, height: Self.side)).subtracting(card).fill(Theme.rail)
+            line.stroke(Theme.line, lineWidth: 1)
+        }
+        .frame(width: Self.side, height: Self.side, alignment: .topLeading)
+        .clipped()
     }
 }

@@ -47,18 +47,26 @@ extension AppModel {
         settling[id] = nil
     }
 
-    /// После входа: настройки аккаунта, список моделей и поток событий.
-    func startSession() {
+    /// После входа: настройки аккаунта, списки и поток событий. Запросы, которым чужой ответ не нужен, идут разом.
+    /// `listed` — список сессий уже получен.
+    func startSession(listed: Bool = true) {
         guard preview == nil else { return }
+        sessionStarted = true
         phone.start()
         Task {
             await loadSettings()
-            await loadFolders()
             await refreshModels()
+        }
+        Task { await loadFolders() }
+        Task {
+            if !listed { await refreshChats() }
             await syncPhoneChats()
             await refreshPhoneMemory()
+            cache.trim()
+            await warmThreads()
         }
         restartEvents()
+        agent.warm()
     }
 
     /// Приложение вернулось на экран: соединение могло умереть, пока оно спало.
@@ -68,15 +76,22 @@ extension AppModel {
             Task { await tryReconnect() }
             return
         }
+        // Во время запуска поток откроет `startSession`.
+        guard sessionStarted else { return }
         restartEvents()
     }
 
     func loadSettings() async {
         let read = UUID()
         settingsRead = read
-        guard !offline, let api, let json = try? await api.json("/api/settings"), !Task.isCancelled,
-              settingsRead == read else { return }
-        settings = ServerSettings(json: json, chatGPT: settings.chatGPT)
+        // Метка годится один раз: дальше настройки меняются и здесь, а чтение после неудачной правки должно вернуть всё.
+        let known = settingsTag
+        settingsTag = nil
+        guard !offline, let api, let json = try? await api.json("/api/settings?known=" + APIClient.pathSafe(known ?? "")), !Task.isCancelled,
+              settingsRead == read, json["unchanged"] as? Bool != true else { return }
+        let fresh = ServerSettings(json: json, chatGPT: settings.chatGPT)
+        // Те же настройки не присваиваются заново: их читает каждый экран.
+        if !fresh.same(as: settings) { settings = fresh }
         if let user { store.saveSession(user: user, settings: json) }
     }
 
@@ -87,43 +102,18 @@ extension AppModel {
         modelsLoading = true
         defer { if modelRead == read { modelsLoading = false } }
         let request = ChatConfig.connection(settings.shared, serverURL: serverURL).merging(["kind": "models"]) { _, new in new }
-        async let local = try? await api.json("/api/inference/probe", method: "POST", body: request)
-        // Включённые на сайте облачные сервисы, включая каталог подписки ChatGPT.
-        async let hosted = try? await api.json("/api/providers/hosted")
-        let (pc, cloud) = await (local, hosted)
-        guard !Task.isCancelled, modelRead == read else { return }
-
-        var entries: [[String: Any]] = []
-        if let raw = pc?["raw"] as? [String: Any], let data = raw["data"] as? [[String: Any]] {
-            entries += data
-        }
-        if let hostedModels = cloud?["models"] as? [[String: Any]] {
-            entries += hostedModels
-            var metadata: [String: ChatGPTModel] = [:]
-            for item in hostedModels {
-                if let id = item["id"] as? String, ChatGPTModel.has(id) { metadata[id] = ChatGPTModel(item) }
+        // Каждый каталог встаёт, как только ответил: сервер моделей на ПК может молчать до таймаута.
+        // Молчание одного не значит, что сервис отключили, — его прежние модели остаются (`take`).
+        await withTaskGroup(of: (Bool, [String: Any]?).self) { group in
+            group.addTask { (true, try? await api.json("/api/inference/probe", method: "POST", body: request)) }
+            // Включённые на сайте облачные сервисы, включая каталог подписки ChatGPT.
+            group.addTask { (false, try? await api.json("/api/providers/hosted")) }
+            for await (local, answer) in group {
+                guard !Task.isCancelled, modelRead == read else { return }
+                take(models: answer, local: local)
+                if let answer { cache.put(answer, as: local ? "models-local" : "models-hosted") }
             }
-            settings.chatGPT = metadata
         }
-        var specs = catalogSpecs
-        var seen = Set<String>()
-        var result: [ModelOption] = []
-        for entry in entries {
-            guard let id = entry["id"] as? String, !id.isEmpty, ChatConfig.selectable(id),
-                  seen.insert(id).inserted else { continue }
-            specs[id] = PanelSpecs(entry)
-            var state = entry["status"] as? String
-            if let status = entry["status"] as? [String: Any] { state = status["value"] as? String }
-            result.append(ModelOption(id: id, name: settings.modelName(id),
-                                      group: ChatConfig.group(of: id), loaded: state == "loaded"))
-        }
-        // Таймаут одного из двух запросов не означает, что сервис отключили. А успешный
-        // пустой каталог намеренно убирает старые модели именно этого сервиса.
-        models = ModelOption.refreshed(result, previous: models,
-                                       local: ChatConfig.dict(pc?["raw"])["data"] is [Any],
-                                       hosted: cloud?["models"] is [Any])
-        let ids = Set(models.map(\.id))
-        catalogSpecs = specs.filter { ids.contains($0.key) }
     }
 
     func selectModel(_ id: String, level: String? = nil) async {
@@ -223,6 +213,9 @@ extension AppModel {
             threadState = .loading
         }
         threadChatID = id
+        // Копия с диска встаёт за сотые доли секунды; ПК ответит на неё «без изменений» или пришлёт новое.
+        await showSaved(id)
+        guard !Task.isCancelled, activeChatID == id else { return }
         // Метку можно предъявить только вместе с тем кэшем, из которого показана лента.
         // У копий с телефона свой источник правды и своя синхронизация.
         let cached = threadCache[id] != nil && rawChats[id] != nil && chatMeta[id] != nil && store.chats[id] == nil
@@ -253,6 +246,7 @@ extension AppModel {
                             metadata: read.metadata)
             }
             guard !Task.isCancelled, activeChatID == id, chatSync.current(read) else { return }
+            if snapshot.chat == nil, chatMeta[id]?.checked == false { chatMeta[id]?.checked = true }
             threadState = .loaded
         } catch {
             guard !Task.isCancelled, chatSync.current(read), activeChatID == id else { return }
@@ -275,7 +269,7 @@ extension AppModel {
     }
 
     /// Сколько последних открытых сессий держат в памяти ленту и сырые сообщения.
-    static let cachedChats = 12
+    static let cachedChats = 20
 
     /// Сессию открыли: она — самая свежая в кэше, самые давние уходят (`trimCaches`).
     func rememberOpened(_ id: String) {
@@ -366,7 +360,10 @@ extension AppModel {
             Task.detached(priority: .utility) { InlineMarkdown.warm(older) }
         }
         threadCache[id] = items
-        if metadata == chatSync.metadata(id) { chatSync.remember(id, history: history, tag: tag) }
+        if metadata == chatSync.metadata(id) {
+            chatSync.remember(id, history: history, tag: tag)
+            keepThread(id, chat: chat, tag: tag)
+        }
         guard activeChatID == id else {
             dropSettled(id)
             return
@@ -483,7 +480,7 @@ extension AppModel {
                 return true
             }
             var body = ChatConfig.payload(chatID: id, model: model, settings: choice?.applying(to: settings) ?? settings,
-                                          overrides: meta?.overrides, branch: item.branch,
+                                          overrides: meta?.sendable, branch: item.branch,
                                           serverURL: serverURL, message: text, messageID: messageID,
                                           attachments: attachments.map { ["name": $0.name, "dataUrl": $0.dataURL] })
             let attempt = UUID().uuidString.lowercased()
@@ -739,7 +736,7 @@ extension AppModel {
     /// Параметры генерации открытого чата — те же, что уходят с новым сообщением.
     private func requestBody(for id: String) -> [String: Any] {
         let meta = chatMeta[id]
-        var body = ChatConfig.payload(chatID: id, model: activeModelID, settings: panelSettings, overrides: meta?.overrides,
+        var body = ChatConfig.payload(chatID: id, model: activeModelID, settings: panelSettings, overrides: meta?.sendable,
                                       branch: meta?.branch ?? "main", serverURL: serverURL, message: "", messageID: "")
         for key in ["message", "message_id", "attachments"] { body.removeValue(forKey: key) }
         return body

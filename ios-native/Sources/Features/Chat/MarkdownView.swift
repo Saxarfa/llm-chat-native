@@ -74,23 +74,25 @@ enum InlineMarkdown {
     /// Строчная разметка последних ответов — заранее, в фоне (вызывается из разбора ленты, `apply`).
     /// Размеры те же, что у видов ленты (`AnswerStyle`, ячейки таблиц — 15 pt).
     static func warm(_ messages: ArraySlice<FeedMessage>) {
+        for message in messages where !message.isUser { warm(message.blocks) }
+    }
+
+    static func warm(_ blocks: [MarkdownBlock]) {
         let style = AnswerStyle.current
-        for message in messages where !message.isUser {
-            for block in message.blocks {
-                switch block.kind {
-                case .heading(let level, let text):
-                    _ = render(text, size: style.heading(level), design: style.design, weight: .semibold)
-                case .paragraph(let text), .quote(let text):
-                    _ = render(text, size: style.textSize, design: style.design)
-                case .list(let items):
-                    for item in items { _ = render(item.text, size: style.textSize, design: style.design) }
-                case .table(let header, let rows):
-                    for cell in header + rows.flatMap({ $0 }) { _ = render(TableCell.clean(cell), size: TextSize.note) }
-                case .math(let tex):
-                    _ = MathCache.nodes(tex)
-                case .code, .image, .rule:
-                    break
-                }
+        for block in blocks {
+            switch block.kind {
+            case .heading(let level, let text):
+                _ = render(text, size: style.heading(level), design: style.design, weight: .semibold)
+            case .paragraph(let text), .quote(let text):
+                _ = render(text, size: style.textSize, design: style.design)
+            case .list(let items):
+                for item in items { _ = render(item.text, size: style.textSize, design: style.design) }
+            case .table(let header, let rows):
+                for cell in header + rows.flatMap({ $0 }) { _ = render(TableCell.clean(cell), size: TextSize.note) }
+            case .math(let tex):
+                _ = MathCache.nodes(tex)
+            case .code, .image, .rule:
+                break
             }
         }
     }
@@ -186,64 +188,106 @@ enum MathCache {
     }
 }
 
-/// Горизонтальные ленты, на которых свайп вправо листает ленту, а не открывает боковое меню.
-enum HorizontalScrollGuard {
-    /// Экранные рамки горизонтальных лент (чипы и лента артов в студии):
-    /// жест, начатый внутри, листает ленту, а не открывает меню.
-    static var zones: [UUID: CGRect] = [:]
+/// Место на экране, о котором спрашивают только в начале свайпа. Прозрачный вид UIKit: своё положение он сообщает по
+/// запросу. Раньше рамку вёл `GeometryReader` в координатах экрана, и каждая лента, таблица и правка «Агента»
+/// пересчитывала её на каждом кадре движения шторки.
+@MainActor
+final class TouchMark: UIView {
+    private static let marks = NSHashTable<TouchMark>.weakObjects()
+    /// Полоса слева, где свайп вправо всё же открывает меню.
+    var gap: CGFloat = 0
+    /// Не зона, а кнопка: на время свайпа, начатого на ней, она выключается.
+    var lock: ((Bool) -> Void)?
+    private var locked = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { Self.marks.remove(self) } else { Self.marks.add(self) }
+    }
+
+    private var zone: CGRect {
+        let frame = convert(bounds, to: nil)
+        let cut = gap > 0 ? max(0, gap - frame.minX) : 0
+        return CGRect(x: frame.minX + cut, y: frame.minY, width: max(0, frame.width - cut), height: frame.height)
+    }
 
     static func covers(_ point: CGPoint) -> Bool {
-        zones.values.contains { $0.contains(point) }
+        marks.allObjects.contains { $0.lock == nil && $0.zone.contains(point) }
+    }
+
+    static func hold(at point: CGPoint) {
+        for mark in marks.allObjects where mark.lock != nil && mark.zone.contains(point) {
+            mark.locked = true
+            mark.lock?(true)
+        }
+    }
+
+    static func release() {
+        for mark in marks.allObjects where mark.locked {
+            mark.locked = false
+            mark.lock?(false)
+        }
+    }
+}
+
+struct TouchMarker: UIViewRepresentable {
+    var gap: CGFloat = 0
+    var lock: ((Bool) -> Void)?
+
+    func makeUIView(context: Context) -> TouchMark {
+        let view = TouchMark()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ view: TouchMark, context: Context) {
+        view.gap = gap
+        view.lock = lock
+    }
+}
+
+/// Горизонтальные ленты, на которых свайп вправо листает ленту, а не открывает боковое меню.
+@MainActor
+enum HorizontalScrollGuard {
+    static func covers(_ point: CGPoint) -> Bool { TouchMark.covers(point) }
+
+    /// Виды под пальцем, от верхнего к корню.
+    private static func views(at point: CGPoint) -> [UIView] {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let window = (scene as? UIWindowScene)?.keyWindow, let top = window.hitTest(point, with: nil) else { continue }
+            return Array(sequence(first: top) { $0.superview })
+        }
+        return []
+    }
+
+    /// Палец повёл шторку: лента под ним больше не листается. Отменяется сам жест прокрутки — `scrollDisabled` на всём
+    /// экране пересчитывал каждую прокрутку в ленте, в начале и в конце свайпа.
+    static func stopScrolling(at point: CGPoint) {
+        for case let scroll as UIScrollView in views(at: point) where scroll.panGestureRecognizer.isEnabled {
+            scroll.panGestureRecognizer.isEnabled = false
+            scroll.panGestureRecognizer.isEnabled = true
+        }
     }
 
     /// Палец лёг на горизонтальную прокрутку, которой есть куда листать (блок кода, таблица,
     /// вложения). Проверяется по самим видам под пальцем, без жестов на блоках: прежний
     /// «сторож» (DragGesture с нулевым порогом на блоке кода) перехватывал касание, и ленту
     /// нельзя было листать вверх-вниз, если палец начинал на коде (замечание 13.11.2026).
-    @MainActor
     static func scrollsSideways(at point: CGPoint) -> Bool {
-        for scene in UIApplication.shared.connectedScenes {
-            guard let window = (scene as? UIWindowScene)?.keyWindow,
-                  var view = window.hitTest(point, with: nil) else { continue }
-            while true {
-                if let scroll = view as? UIScrollView, scroll.contentSize.width > scroll.bounds.width + 1 {
-                    return true
-                }
-                guard let parent = view.superview else { return false }
-                view = parent
-            }
+        views(at: point).contains { view in
+            (view as? UIScrollView).map { $0.contentSize.width > $0.bounds.width + 1 } ?? false
         }
-        return false
     }
 }
 
 /// Отмечает горизонтальную ленту как зону, где свайп вправо не открывает боковое меню.
 struct DrawerFreeZone: ViewModifier {
-    @State private var id = UUID()
     /// Полоса слева, где свайп вправо всё же открывает меню (у сцены студии, которая листается свайпом).
-    var leadingGap: CGFloat
-
-    init(leadingGap: CGFloat = 0) {
-        self.leadingGap = leadingGap
-    }
+    var leadingGap: CGFloat = 0
 
     func body(content: Content) -> some View {
-        content
-            .background(
-                GeometryReader { geo in
-                    let frame = zone(geo.frame(in: .global))
-                    Color.clear
-                        .onAppear { HorizontalScrollGuard.zones[id] = frame }
-                        .onChange(of: frame) { _, value in HorizontalScrollGuard.zones[id] = value }
-                }
-            )
-            .onDisappear { HorizontalScrollGuard.zones[id] = nil }
-    }
-
-    private func zone(_ frame: CGRect) -> CGRect {
-        guard leadingGap > 0 else { return frame }
-        let gap = max(0, leadingGap - frame.minX)
-        return CGRect(x: frame.minX + gap, y: frame.minY, width: max(0, frame.width - gap), height: frame.height)
+        content.background(TouchMarker(gap: leadingGap))
     }
 }
 

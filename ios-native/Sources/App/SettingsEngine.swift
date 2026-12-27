@@ -35,12 +35,25 @@ extension AppModel {
         ChatConfig.dict(settings.modelConfigs[id]).filter { !($0.value is NSNull) }
     }
 
+    /// Параметры с диска ещё не сверены с ПК: правка ложится на свежие, а не затирает их давней копией целиком.
+    private func rebased(_ value: [String: Any], from stale: [String: Any], in id: String) async -> [String: Any] {
+        for _ in 0..<80 where chatMeta[id]?.checked == false { try? await Task.sleep(for: .milliseconds(50)) }
+        guard var fresh = chatMeta[id]?.overrides else { return value }
+        for key in Set(value.keys).union(stale.keys) {
+            let same = (value[key] as? NSObject).map { $0.isEqual(stale[key]) } ?? (stale[key] == nil)
+            if !same { fresh[key] = value[key] }
+        }
+        return fresh
+    }
+
     /// Сохраняет параметры чата целиком. Экран меняется сразу; при ошибке — откат.
     func saveOverrides(_ value: [String: Any]) async {
         guard let id = activeChatID else {
             draftOverrides = value
             return
         }
+        var value = value
+        if let stale = chatMeta[id], !stale.checked { value = await rebased(value, from: stale.overrides, in: id) }
         chatSync.metadataChanged(id)
         let previous = chatMeta[id], copy = store.chats[id]
         chatMeta[id] = ChatMeta(overrides: value, branch: previous?.branch ?? "main",

@@ -73,7 +73,7 @@ final class ClaudeParityUITests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
     }
 
-    /// Модели NVIDIA, OpenRouter и Groq — во «Других моделях», разделом на сервис.
+    /// Модели NVIDIA, OpenRouter и Groq — на странице «Все модели», разделом на сервис.
     func testHostedModels() {
         let app = launch("models")
         let other = element(app, "picker.other")

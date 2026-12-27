@@ -10,7 +10,6 @@ struct AgentScreen: View {
     }
 
     @Environment(AppModel.self) private var model
-    @Environment(\.scenePhase) private var scenePhase
     let onMenu: DrawerAction
     @State private var focused = false
     @State private var panel: Panel?
@@ -22,9 +21,6 @@ struct AgentScreen: View {
     @State private var clearSession: String?
     @State private var requestedSkill: SlashCommand?
     @State private var skillSession = ""
-
-    /// Поток идёт, только пока экран открыт и приложение впереди; открытая отсюда папка начинает его заново.
-    private var streamKey: String { "\(scenePhase == .active)-\(model.agent.epoch)" }
 
     private var screen: some View {
         let agent = model.agent
@@ -57,10 +53,9 @@ struct AgentScreen: View {
                     .id(item.id)
             }
         }
-        .task(id: streamKey) {
-            guard scenePhase == .active else { return }
-            await agent.follow()
-        }
+        // Сам поток держит `AgentLink`: он живёт и после ухода с раздела.
+        .onAppear { agent.show() }
+        .onDisappear { agent.hide() }
     }
 
     @ViewBuilder
@@ -104,7 +99,7 @@ struct AgentScreen: View {
         .sheet(item: $panel, onDismiss: { asked = agent.question }) { panel in
             panelContent(panel)
         }
-        .onChange(of: agent.showFolders) { _, show in
+        .onChange(of: agent.showFolders, initial: true) { _, show in
             if show { agent.showFolders = false; panel = .folders }
         }
         .onChange(of: agent.question) { _, question in
@@ -209,19 +204,9 @@ struct AgentScreen: View {
         let agent = model.agent
         let locked = !agent.ready || agent.busy
         return HStack(spacing: 0) {
-            if let status = agent.status {
-                Button { open(.context) } label: {
-                    HeaderContextRing(share: status.share ?? 0, spinning: status.compacting)
-                }
-                .buttonStyle(PressScaleStyle())
-                .accessibilityLabel("Контекст")
-                .accessibilityIdentifier("agent.context")
-                .transition(.opacity)
-            }
+            AgentContextButton { open(.context) }
             Menu {
-                if let folder = agent.folder {
-                    Text(AgentText.folderName(folder) + (agent.status?.branch.map { " · " + $0 } ?? ""))
-                }
+                AgentPlace()
                 Button("Указания и память", icon: "doc.text") { open(.preferences) }
                 Button("Дерево сессии", icon: "arrow.triangle.branch") { open(.tree) }
                 Button("Новая сессия", icon: "square.and.pencil") {
@@ -256,7 +241,6 @@ struct AgentScreen: View {
             .accessibilityIdentifier("agent.more")
         }
         .glassChrome(Capsule())
-        .animation(Theme.spring, value: agent.status?.share == nil)
     }
 
     private func command(_ action: SlashCommand) {
@@ -435,6 +419,122 @@ struct AgentScreen: View {
     }
 }
 
+/// Кружок контекста в шапке. Отдельный вид: `status` меняется с каждым шагом, и читай его сам экран — он
+/// пересчитывался бы целиком.
+private struct AgentContextButton: View {
+    @Environment(AppModel.self) private var model
+    let action: () -> Void
+
+    var body: some View {
+        let status = model.agent.status
+        ZStack {
+            if let status {
+                Button(action: action) {
+                    HeaderContextRing(share: status.share ?? 0, spinning: status.compacting)
+                }
+                .buttonStyle(PressScaleStyle())
+                .accessibilityLabel("Контекст")
+                .accessibilityIdentifier("agent.context")
+                .transition(.opacity)
+            }
+        }
+        .animation(Theme.spring, value: status?.share == nil)
+    }
+}
+
+/// Папка и ветка git первой строкой меню.
+private struct AgentPlace: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let folder = model.agent.folder {
+            Text(AgentText.folderName(folder) + (model.agent.status?.branch.map { " · " + $0 } ?? ""))
+        }
+    }
+}
+
+/// Фоновые команды и очередь над полем: читают `status`, поэтому живут отдельно от самого поля.
+private struct AgentWaiting: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let agent = model.agent
+        let jobs = agent.status?.jobs ?? [], queued = agent.status?.queued ?? []
+        if !jobs.isEmpty || !queued.isEmpty {
+            VStack(spacing: 8) {
+                ForEach(jobs) { job in
+                    line(AgentText.shortCommand(job.command), symbol: "terminal", mono: true, action: "Остановить", icon: "stop.fill") {
+                        Task { await agent.stopJob(job) }
+                    }
+                }
+                ForEach(queued) { item in
+                    line("В очереди: «\(AgentText.userWords(item.text))»", symbol: "clock", mono: false, action: "Вернуть в поле", icon: "pencil") {
+                        Task { await agent.withdraw(item) }
+                    }
+                }
+            }
+            .animation(AgentMotion.appear, value: queued.count)
+            .animation(AgentMotion.appear, value: jobs.count)
+            .transition(.opacity)
+        }
+    }
+
+    private func line(_ text: String, symbol: String, mono: Bool, action: String, icon: String, run: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            LineIcon(symbol, size: IconSize.inline)
+            Text(text)
+                .font(.system(size: TextSize.caption, design: mono ? .monospaced : .default))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: run) {
+                LineIcon(icon, size: IconSize.inline, weight: .semibold)
+                    .frame(width: 44, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(action)
+        }
+        .foregroundStyle(Theme.muted)
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .frame(minHeight: 40)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Theme.line))
+        .transition(.opacity)
+    }
+}
+
+/// Модель и усилие в карточке ввода.
+private struct AgentModelChip: View {
+    @Environment(AppModel.self) private var model
+    let action: () -> Void
+
+    var body: some View {
+        let agent = model.agent
+        let status = agent.status
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(model.agentModelName(status?.model ?? "")).foregroundStyle(Theme.ink)
+                if status?.byKey == true { ApiTag() }
+                if let effort = status?.effort, !effort.isEmpty {
+                    Text(AgentText.efforts[effort] ?? effort).foregroundStyle(Theme.muted)
+                }
+            }
+            .font(.system(size: TextSize.note))
+            .lineLimit(1)
+            .contentTransition(.interpolate)
+            .animation(Theme.spring, value: status?.model)
+            .animation(Theme.spring, value: status?.effort)
+            .padding(.horizontal, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .padding(.vertical, -4)
+        }
+        .buttonStyle(PressScaleStyle())
+        .disabled(!agent.ready || agent.busy || agent.tuning)
+        .accessibilityIdentifier("agent.model")
+    }
+}
+
 /// Ошибка действия: нажатие скрывает её.
 struct AgentProblem: View {
     @Environment(AppModel.self) private var model
@@ -496,16 +596,7 @@ private struct AgentComposer: View {
                 .buttonStyle(PressScaleStyle())
             }
             if !agent.connected, agent.known, model.preview == nil { AgentLost() }
-            ForEach(agent.status?.jobs ?? []) { job in
-                line(AgentText.shortCommand(job.command), symbol: "terminal", mono: true, action: "Остановить", icon: "stop.fill") {
-                    Task { await agent.stopJob(job) }
-                }
-            }
-            ForEach(agent.status?.queued ?? []) { item in
-                line("В очереди: «\(AgentText.userWords(item.text))»", symbol: "clock", mono: false, action: "Вернуть в поле", icon: "pencil") {
-                    Task { await agent.withdraw(item) }
-                }
-            }
+            AgentWaiting()
             if agent.draft.first == "/", focused {
                 let choices = SlashCommand.suggestions(agent.draft, from: commands)
                 if !choices.isEmpty { CommandMenu(commands: choices, choose: onCommand) }
@@ -516,8 +607,6 @@ private struct AgentComposer: View {
         .padding(.top, 6)
         .padding(.bottom, focused ? 8 : 0)
         .animation(.easeOut(duration: 0.18), value: agent.problem)
-        .animation(AgentMotion.appear, value: agent.status?.queued.count)
-        .animation(AgentMotion.appear, value: agent.status?.jobs.count)
         .animation(AgentMotion.appear, value: agent.pictures)
         .animation(Theme.appear, value: agent.draft.first == "/")
     }
@@ -611,7 +700,7 @@ private struct AgentComposer: View {
                     .frame(width: 36, height: 36).background(Theme.capsuleControl, in: Circle())
             }
             .accessibilityLabel("Добавить")
-            if expanded { modelButton.transition(.opacity) }
+            if expanded { AgentModelChip(action: onModel).transition(.opacity) }
             Spacer(minLength: 0)
             round(dictation.active ? "waveform" : "mic", label: dictation.active ? "Остановить диктовку" : "Диктовка",
                   ink: dictation.active ? Theme.accent : Theme.ink.opacity(0.75),
@@ -650,32 +739,6 @@ private struct AgentComposer: View {
         }
     }
 
-    private var modelButton: some View {
-        let agent = model.agent
-        let status = agent.status
-        return Button(action: onModel) {
-            HStack(spacing: 5) {
-                Text(model.agentModelName(status?.model ?? "")).foregroundStyle(Theme.ink)
-                if status?.byKey == true { ApiTag() }
-                if let effort = status?.effort, !effort.isEmpty {
-                    Text(AgentText.efforts[effort] ?? effort).foregroundStyle(Theme.muted)
-                }
-            }
-            .font(.system(size: TextSize.note))
-            .lineLimit(1)
-            .contentTransition(.interpolate)
-            .animation(Theme.spring, value: status?.model)
-            .animation(Theme.spring, value: status?.effort)
-            .padding(.horizontal, 6)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .padding(.vertical, -4)
-        }
-        .buttonStyle(PressScaleStyle())
-        .disabled(!agent.ready || agent.busy || agent.tuning)
-        .accessibilityIdentifier("agent.model")
-    }
-
     private var pictures: some View {
         let agent = model.agent
         return ScrollView(.horizontal, showsIndicators: false) {
@@ -688,29 +751,6 @@ private struct AgentComposer: View {
             .noScrollToTop()
         }
         .padding(.top, 12)
-    }
-
-    private func line(_ text: String, symbol: String, mono: Bool, action: String, icon: String, run: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            LineIcon(symbol, size: IconSize.inline)
-            Text(text)
-                .font(.system(size: TextSize.caption, design: mono ? .monospaced : .default))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: run) {
-                LineIcon(icon, size: IconSize.inline, weight: .semibold)
-                    .frame(width: 44, height: 40)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel(action)
-        }
-        .foregroundStyle(Theme.muted)
-        .padding(.leading, 14)
-        .padding(.trailing, 4)
-        .frame(minHeight: 40)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Theme.line))
-        .transition(.opacity)
     }
 
     private func round(_ symbol: String, label: String, ink: Color, face: Color, size: CGFloat = IconSize.action, action: @escaping () -> Void) -> some View {

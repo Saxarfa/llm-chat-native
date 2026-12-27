@@ -16,13 +16,18 @@ final class AppModel {
 
     var phase: Phase = .launching
     var serverURL: URL? {
-        didSet { if serverURL != oldValue, user != nil { restorePanel() } }
+        didSet {
+            guard serverURL != oldValue, user != nil else { return }
+            restorePanel()
+            openCache()
+        }
     }
     var user: User? {
         didSet {
             guard user?.id != oldValue?.id else { return }
             restorePanel()
             openDrafts()
+            openCache()
         }
     }
     var chats: [ChatSummary] = []
@@ -125,6 +130,10 @@ final class AppModel {
     var modelsLoading = false
     var panel = PanelPreferences()
     var recentModels: [String] = []
+    /// «Мои модели» — короткие списки чата и «Агента».
+    var chatShelf = ModelShelf()
+    var agentShelf = ModelShelf()
+    var agentRecent: [String] = []
     /// Быстрые режимы живут только в памяти; пустой ключ — до первого вопроса.
     var panelChoices: [String: PanelEntry] = [:]
     var catalogSpecs: [String: PanelSpecs] = [:]
@@ -239,6 +248,15 @@ final class AppModel {
     var offline = false
     /// Чаты телефона и снимок входа на самом телефоне.
     @ObservationIgnored let store: PhoneStore
+    /// Последние ответы ПК на диске — для запуска и первого открытия без ожидания (`WarmStart.swift`).
+    @ObservationIgnored let cache: SiteCache
+    /// Поток событий и загрузка списков уже запущены (`startSession`).
+    @ObservationIgnored var sessionStarted = false
+    @ObservationIgnored var chatsCheckedAt = Date.distantPast
+    /// Метка настроек прошлого раза — для первой сверки после запуска.
+    @ObservationIgnored var settingsTag: String?
+    /// Палец на нижней панели разделов.
+    @ObservationIgnored let sections = SectionTouch()
     @ObservationIgnored var reconnectTask: Task<Void, Never>?
     @ObservationIgnored var syncing = false
 
@@ -286,13 +304,15 @@ final class AppModel {
     private static let serverKey = "server_url"
     private static let tokenKey = "token"
 
-    /// `store` — своё хранилище в тестах, вместо папки приложения.
-    init(preview: PreviewScene? = PreviewScene.current, store: PhoneStore? = nil) {
+    /// `store` и `cache` — свои хранилища в тестах, вместо папок приложения.
+    init(preview: PreviewScene? = PreviewScene.current, store: PhoneStore? = nil, cache: SiteCache? = nil) {
         self.preview = preview
+        self.cache = cache ?? SiteCache(root: preview == nil && store == nil ? SiteCache.defaultRoot : nil)
         self.store = store ?? PhoneStore(folder: preview == nil ? PhoneStore.defaultFolder : nil)
         studio.app = self
         agent.app = self
         phone.app = self
+        sections.app = self
         appearance = preview?.appearance ?? Appearance.saved
         haptics = preview == nil ? Haptics.enabled : true
         streamHaptics = preview == nil ? Haptics.streamSetting : true
@@ -348,16 +368,26 @@ final class AppModel {
             phase = .needsServer
             return
         }
+        // Вход уже был: экраны открываются по сохранённому, а запросы уходят разом, не дожидаясь проверки входа.
+        let shown = showRemembered()
+        if shown { startSession(listed: false) }
         do {
-            let auth = try await api.me()
+            let auth = try await api.me(known: user)
+            guard self.api === api, !shown || phase == .ready else { return }
             accept(auth)
+            guard !shown else { return }
             await refreshChats()
             startSession()
         } catch let error as APIError where error.status == 401 {
+            guard !shown else {
+                if self.api === api, phase == .ready { await logout(forget: false) }
+                return
+            }
             Keychain.set(nil, for: Self.tokenKey)
             api.token = nil
             phase = .needsLogin
         } catch {
+            guard self.api === api, !shown || phase == .ready else { return }
             // Вход на этом телефоне уже был — работаем с моделями телефона, пока ПК не ответит.
             if !enterOffline() { phase = .offline }
         }
@@ -397,6 +427,8 @@ final class AppModel {
         eventsTask?.cancel()
         eventsTask = nil
         eventsConnectedOnce = false
+        sessionStarted = false
+        if forget { cache.clear() }
         chatSync = ChatSync()
         checkingThread = [:]
         modelRead = UUID()
@@ -481,8 +513,10 @@ final class AppModel {
         chatsLoading = true
         defer { if chatsRead == read { chatsLoading = false } }
         do {
-            let result = try await api.chats()
+            let (result, data) = try await api.chats()
             guard !Task.isCancelled, chatsRead == read else { return }
+            chatsCheckedAt = Date()
+            cache.put(data, as: "chats")
             serverChats = Set(result.map(\.id))
             for item in result { meetServer(item.id, title: item.title, model: item.modelID) }
             let fresh = mergeLocal(result)
@@ -497,8 +531,10 @@ final class AppModel {
                     && (chat.temporary || lives[chat.id] != nil || queued[chat.id]?.isEmpty == false
                         || (chat.id == activeChatID && now - chat.updatedAt < 120_000))
             }
-            chats = unsentSessions(besides: known.union(creating.map(\.id))) + creating + fresh
-            chatsError = nil
+            // Тот же список не присваивается заново: иначе перерисовались бы и лента, и шторка.
+            let next = unsentSessions(besides: known.union(creating.map(\.id))) + creating + fresh
+            if next != chats { chats = next }
+            if chatsError != nil { chatsError = nil }
             // Точки у сессий, которых больше нет (удалены на сайте), не копятся.
             let alive = Set(chats.map(\.id))
             if !unread.isSubset(of: alive) { unread = unread.intersection(alive) }
@@ -518,7 +554,8 @@ final class AppModel {
         Keychain.set(auth.token, for: Self.tokenKey)
         user = auth.user
         // На этом телефоне вошёл другой человек: сессии прежнего ему не показываются.
-        if preview == nil, let before = store.loadSession()?.user, before.id != auth.user.id {
+        let before = preview == nil ? store.loadSession()?.user : nil
+        if let before, before.id != auth.user.id {
             for id in phoneRuns {
                 stopRun(id)
                 forgetChatState(id)
@@ -528,7 +565,8 @@ final class AppModel {
             store.clear()
             LlamaRunner.removeStates()
         }
-        if preview == nil { store.saveSession(user: auth.user, settings: nil) }
+        // Запись идёт через связку ключей: тот же пользователь второй раз не пишется.
+        if preview == nil, before != auth.user { store.saveSession(user: auth.user, settings: nil) }
         phase = .ready
     }
 

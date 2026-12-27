@@ -73,6 +73,36 @@ final class AgentUITests: XCTestCase {
         XCTAssertTrue(studio.isSelected)
     }
 
+    /// Удержание открытой вкладки показывает меню: палец поднимается на строку и отпускает её.
+    func testHoldOpensQuickActions() {
+        let app = launch("thread")
+        let chat = element(app, "tab.chat")
+        XCTAssertTrue(chat.waitForExistence(timeout: 10))
+        sleep(1)
+        let middle = chat.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        // Нижняя строка меню — «Новая сессия»: 34 pt зазора, 8 pt поля и половина строки.
+        middle.press(forDuration: 0.9, thenDragTo: middle.withOffset(CGVector(dx: 10, dy: -66)), withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Привет'")).firstMatch.waitForExistence(timeout: 8),
+                      "открылась новая сессия")
+        // Отпустили на самой панели — меню закрылось, раздел прежний.
+        chat.press(forDuration: 0.9)
+        sleep(1)
+        XCTAssertTrue(chat.isSelected)
+        XCTAssertTrue(element(app, "chat.input").exists)
+    }
+
+    /// Снимки протяжки и меню: палец в этот момент держит само приложение (`--section=`).
+    func testSectionPoses() {
+        for pose in ["slide", "menu"] {
+            let app = XCUIApplication()
+            app.launchArguments = ["--preview=chat", "--section=" + pose]
+            app.launch()
+            sleep(3)
+            snap("ui-sections-" + pose)
+            app.terminate()
+        }
+    }
+
     func testAgentDrawerAndCommands() {
         let app = launch("agent")
         let title = element(app, "agent.sessions")

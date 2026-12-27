@@ -495,7 +495,7 @@ final class PhonePushTests: XCTestCase {
     /// ПК появился сам: проверка связи заканчивает себя, а открытая сессия всё равно перечитывается.
     func testReturnedComputerOpensTheSession() async throws {
         let server = StubServer { _, path, _ in
-            if path == "/api/auth/me" { return ["token": "t2", "user": ["id": 1, "username": "qa", "display_name": "QA"] as JSON] }
+            if path.hasPrefix("/api/auth/me") { return ["token": "t2", "user": ["id": 1, "username": "qa", "display_name": "QA"] as JSON] }
             if path.hasPrefix("/api/chats?") { return ["chats": [["id": "c", "title": "Т", "model_id": "phone/m.gguf"] as JSON]] }
             guard path.hasPrefix("/api/chat/status/") else { return [:] }
             return ["chat_id": "c", "is_generating": false, "chat": self.chat(self.dialog, time: 100)["chat"] ?? [:]]

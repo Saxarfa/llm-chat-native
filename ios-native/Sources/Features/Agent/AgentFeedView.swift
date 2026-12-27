@@ -582,7 +582,6 @@ private struct AgentCode: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
-        .modifier(DrawerFreeZone())
     }
 }
 
@@ -617,7 +616,6 @@ private struct AgentDiff: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
-                .modifier(DrawerFreeZone())
             }
         }
     }
@@ -670,7 +668,7 @@ private struct AgentTurnEnd: View {
 
     private var changes: some View {
         let agent = model.agent
-        let undoable = !item.undone && item.turn != nil && item.turn == agent.status?.undoTurn
+        let undoable = !item.undone && item.turn != nil && item.turn == agent.undoTurn
         let foreign = undoable ? agent.foreignFiles(after: item.id) : nil
         return SettingsCard {
             ForEach(Array(item.files.enumerated()), id: \.offset) { index, file in
@@ -846,7 +844,6 @@ private struct AgentPictures: View {
             .noScrollToTop()
         }
         .fixedSize(horizontal: blobs.count == 1, vertical: false)
-        .modifier(DrawerFreeZone(leadingGap: 30))
     }
 }
 

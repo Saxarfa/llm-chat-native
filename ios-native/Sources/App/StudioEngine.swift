@@ -92,6 +92,9 @@ final class StudioModel {
     var recentPrompts: [String] = StudioPromptHistory.load()
     /// Короткое подтверждение под «Создать» («Сохранено в «Фото»», «Seed закреплён»); гаснет само.
     var flash: String?
+    /// Что открыть в студии: просьба из меню нижней панели. Экран выполняет её и сбрасывает.
+    enum Wish { case history, prompt }
+    var wish: Wish?
     @ObservationIgnored private var flashTask: Task<Void, Never>?
     /// Сколько артов можно поставить в очередь за раз (сервер принимает задания и во время генерации).
     static let queueLimit = 4
@@ -233,15 +236,34 @@ final class StudioModel {
             if jobs.isEmpty { loadPreview() }
             return
         }
-        historyReady = false
-        await loadSettings()
-        Task { await loadLoras() }
+        remember()
+        // Задания, состояние ComfyUI и настройки идут разом: раньше лента ждала, пока загрузятся настройки.
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.pollJobs() }
             group.addTask { await self.pollConfig() }
-            group.addTask { await self.pollSettings() }
+            group.addTask {
+                await self.loadSettings()
+                guard !Task.isCancelled else { return }
+                Task { await self.loadLoras() }
+                await self.pollSettings()
+            }
         }
         await flush()
+    }
+
+    /// Арты и черновик прошлого раза: сцена видна сразу. Править черновик можно только после ответа ПК (`ready`).
+    private func remember() {
+        guard let cache = app?.cache else { return }
+        if !historyReady, jobs.isEmpty, let saved = cache.json("studio-jobs")?["jobs"] as? [[String: Any]] {
+            // Что тогда рисовалось, давно закончилось.
+            let done = saved.compactMap(StudioJob.init(json:)).filter(\.isDone)
+            if !done.isEmpty {
+                jobs = done
+                newestCreated = done[0].created
+                historyReady = true
+            }
+        }
+        if !ready, version < 0, let values = cache.json("studio-settings")?["values"] as? [String: Any] { draft = StudioDraft(json: values) }
     }
 
     private func pollJobs() async {
@@ -271,7 +293,8 @@ final class StudioModel {
     func refreshConfig() async {
         guard let api else { return }
         do {
-            config = StudioConfig(json: try await api.json("/api/images/config?source=local", timeout: 15))
+            let fresh = StudioConfig(json: try await api.json("/api/images/config?source=local", timeout: 15))
+            if fresh != config { config = fresh }
             configCheckFailed = false
         } catch is CancellationError {
         } catch {
@@ -306,7 +329,10 @@ final class StudioModel {
             for job in list {
                 if job.isActive { activeIDs.insert(job.id) } else if activeIDs.remove(job.id) != nil, job.isDone { finished = true }
             }
-            if list != jobs { jobs = list }
+            if list != jobs {
+                jobs = list
+                app?.cache.put(history, as: "studio-jobs")
+            }
             if finished { Haptics.success() }
             if !loopPending, revision == loopRevision {
                 let control = history["loop"] as? [String: Any]
@@ -368,6 +394,7 @@ final class StudioModel {
     private func accept(_ result: [String: Any]) {
         let incoming = StudioValue.int(result["version"]) ?? 0
         guard incoming >= version, let values = result["values"] as? [String: Any] else { return }
+        if incoming > version { app?.cache.put(["values": values], as: "studio-settings") }
         version = incoming
         var next = StudioDraft(json: values)
         next.apply(inflight)
@@ -963,8 +990,9 @@ final class StudioModel {
     func thumbnail(_ id: String) async -> UIImage? {
         let key = "art:\(id):t"
         if let ready = ImageStore.image(key) { return ready }
-        guard let api else { return nil }
-        guard let data = try? await api.data("/api/images/\(APIClient.pathSafe(id))/image/0?preview=true&preview_size=320") else { return nil }
+        guard let data = try? await app?.storedPicture("art-\(id)-t", {
+            try await $0.data("/api/images/\(APIClient.pathSafe(id))/image/0?preview=true&preview_size=320")
+        }) else { return nil }
         let image = await Task.detached(priority: .utility) { () -> UIImage? in
             guard let decoded = UIImage(data: data) else { return nil }
             return decoded.preparingForDisplay() ?? decoded

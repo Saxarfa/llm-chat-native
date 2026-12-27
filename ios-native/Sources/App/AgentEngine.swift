@@ -33,7 +33,7 @@ final class AgentModel {
     var showFolders = false
     @ObservationIgnored private var catalogRequest = 0
     var blocks: [AgentBlock] = []
-    var status: AgentStatus?
+    var status: AgentStatus? { didSet { mark() } }
     var card: AgentCard?
     var running: [String] = []
     var started = false
@@ -41,7 +41,7 @@ final class AgentModel {
     var failure: String?
     let live = AgentLive()
 
-    var connected = false
+    var connected = false { didSet { mark() } }
     /// Состояние получено: до этого неизвестно, открыта ли папка.
     var known = false
     /// Аккаунт не первый: агент ему недоступен.
@@ -49,7 +49,7 @@ final class AgentModel {
     /// Ошибка действия человека.
     var problem: String?
     var question: AgentQuestion?
-    var opening = false
+    var opening = false { didSet { mark() } }
     var sending = false
     /// Меняется модель или усилие.
     var tuning = false
@@ -101,15 +101,116 @@ final class AgentModel {
     /// Сбой сессии сервер повторяет при каждом запросе, а показать его надо один раз.
     @ObservationIgnored private var failedText: String?
 
-    var busy: Bool { connected && status?.busy == true }
-    var session: String? { status?.session }
+    /// Отдельно от `status`: он меняется с каждым шагом (токены, время), а читают эти признаки все части ленты.
+    /// Меняются только сами, поэтому лента не перерисовывается целиком на каждое событие.
+    private(set) var busy = false
+    /// Пока связи нет или что-то меняется, действия закрыты.
+    private(set) var ready = false
+    private(set) var session: String?
+    /// Ход, правки которого можно откатить.
+    private(set) var undoTurn: Int?
+
+    private func mark() {
+        let busy = connected && status?.busy == true, ready = connected && !opening && status != nil
+        if self.busy != busy { self.busy = busy }
+        if self.ready != ready { self.ready = ready }
+        if session != status?.session { session = status?.session }
+        if undoTurn != status?.undoTurn { undoTurn = status?.undoTurn }
+    }
+
     var lastAnswer: String { feed.lastAnswer }
     /// Сколько в ленте вопросов человека: по этому числу движется появление нового.
     var questions: Int { blocks.reduce(0) { if case .item(let item) = $1, item.kind == "user" { return $0 + 1 }; return $0 } }
-    /// Пока связи нет или что-то меняется, действия закрыты.
-    var ready: Bool { connected && !opening && status != nil }
     var title: String {
-        projects.first { AgentText.sameFolder($0.folder, status?.folder) }?.sessions.first { $0.id == session }?.title ?? "Новая сессия"
+        projects.first { AgentText.sameFolder($0.folder, folder) }?.sessions.first { $0.id == session }?.title ?? "Новая сессия"
+    }
+
+    // MARK: - На экране и за ним
+
+    /// Раздел закрыт: слова не выводятся по шагам и не отдают в руку.
+    @ObservationIgnored private var hidden = false
+    /// Держать ли связь. Она живёт и после ухода с раздела: вернувшись, человек видит готовую ленту, а не ждёт её.
+    private(set) var wanted = false
+    @ObservationIgnored private var leaving: Task<Void, Never>?
+    @ObservationIgnored private let archive = AgentArchive()
+    /// Сколько связь живёт без раздела на экране.
+    private static let linger: Duration = .seconds(180)
+
+    func show() {
+        leaving?.cancel()
+        leaving = nil
+        hidden = false
+        if !wanted { wanted = true }
+    }
+
+    func hide() {
+        hidden = true
+        if pacing != nil || closing {
+            settle()
+            showBlocks()
+            refreshPhase()
+        }
+        expire()
+    }
+
+    /// Запуск приложения: связь с сессией поднимается заранее, если «Агентом» здесь уже пользовались.
+    func warm() {
+        guard !wanted, folder != nil else { return }
+        hidden = true
+        wanted = true
+        expire()
+    }
+
+    private func expire() {
+        leaving?.cancel()
+        leaving = Task { [weak self] in
+            repeat { try? await Task.sleep(for: Self.linger) } while !Task.isCancelled && self?.busy == true
+            if !Task.isCancelled { self?.wanted = false }
+        }
+    }
+
+    /// Сессия и проекты прошлого раза: лента видна при запуске, действия откроет живая связь.
+    func remember(_ cache: SiteCache) {
+        guard !known, feed.status == nil else { return }
+        if let list = cache.json("agent-projects")?["projects"] as? [Any] { projects = list.compactMap(AgentProject.init) }
+        guard let saved = cache.json(AgentArchive.name), let place = ChatConfig.text(ChatConfig.dict(saved["status"])["folder"]) else { return }
+        folder = place
+        known = true
+        let owner = owner
+        Task {
+            let ready = await Self.prepare(saved, from: feed, words: markdown)
+            // Пока копия разбиралась, могла прийти сама сессия.
+            guard owner == self.owner, feed.status == nil, !connected else { return }
+            feed = ready.feed
+            markdown = ready.words
+            settle()
+            publish("snapshot")
+            switchDraft()
+            flush()
+        }
+    }
+
+    private struct Ready {
+        let feed: AgentFeed
+        let words: [String: (text: String, blocks: [MarkdownBlock])]
+    }
+
+    /// Снимок длинной сессии разбирается вне главного потока вместе с разметкой видимого конца: раньше на это время
+    /// замирал весь экран.
+    nonisolated private static func prepare(_ update: [String: Any], from feed: AgentFeed,
+                                            words: [String: (text: String, blocks: [MarkdownBlock])]) async -> Ready {
+        await Task.detached(priority: .userInitiated) {
+            var next = feed
+            next.apply(update)
+            var parsed: [String: (text: String, blocks: [MarkdownBlock])] = [:]
+            for item in next.items.suffix(240) where item.kind == "text" && !item.text.isEmpty {
+                if let old = words[item.id], old.text == item.text { parsed[item.id] = old; continue }
+                let blocks = MarkdownParser.parse(item.text)
+                InlineMarkdown.warm(blocks)
+                parsed[item.id] = (item.text, blocks)
+            }
+            return Ready(feed: next, words: parsed)
+        }.value
     }
 
     func reset() {
@@ -117,6 +218,11 @@ final class AgentModel {
         flushing?.cancel()
         flushing = nil
         phaseTask?.cancel()
+        leaving?.cancel()
+        leaving = nil
+        wanted = false
+        hidden = false
+        archive.reset()
         clear()
         folder = nil
         folders = []
@@ -161,6 +267,8 @@ final class AgentModel {
         stream += 1
         let mine = stream
         var delay = 0.5
+        // Папка уже известна: снимок просим сразу, а состояние — следом, не по очереди.
+        var direct = folder != nil && known
         // Поток, который уже сменился новым, его связь не трогает.
         defer { if mine == stream { connected = false } }
         while !Task.isCancelled, owner == self.owner, mine == stream {
@@ -169,7 +277,12 @@ final class AgentModel {
                 continue
             }
             do {
-                try await loadState()
+                if direct {
+                    direct = false
+                    Task { try? await loadState() }
+                } else {
+                    try await loadState()
+                }
                 guard !Task.isCancelled, owner == self.owner, mine == stream else { return }
                 guard folder != nil else {
                     // Папку могут открыть на ПК.
@@ -179,8 +292,16 @@ final class AgentModel {
                 }
                 for try await update in api.agentEvents() {
                     guard owner == self.owner, mine == stream else { return }
-                    if update["type"] as? String == "closed" { break }
-                    receive(update)
+                    let kind = update["type"] as? String
+                    if kind == "closed" { break }
+                    if kind == "snapshot" {
+                        let ready = await Self.prepare(update, from: feed, words: markdown)
+                        guard owner == self.owner, mine == stream else { return }
+                        receive(update, ready: ready)
+                    } else {
+                        receive(update)
+                    }
+                    if let cache = app?.cache { archive.take(update, into: cache) }
                     delay = 0.5
                 }
             } catch let error as APIError where error.status == 403 {
@@ -207,9 +328,10 @@ final class AgentModel {
         let owner = owner, initialEpoch = epoch
         let json = try await api.json("/api/agent/state", timeout: 15)
         guard owner == self.owner, initialEpoch == epoch, !Task.isCancelled else { return }
-        folder = ChatConfig.text(json["open"])
-        folders = json["folders"] as? [String] ?? []
-        known = true
+        let place = ChatConfig.text(json["open"]), list = json["folders"] as? [String] ?? []
+        if place != folder { folder = place }
+        if list != folders { folders = list }
+        if !known { known = true }
         if let text = lost {
             lost = nil
             if problem == text { problem = nil }
@@ -221,15 +343,18 @@ final class AgentModel {
         }
     }
 
-    func receive(_ update: [String: Any]) {
+    func receive(_ update: [String: Any]) { receive(update, ready: nil) }
+
+    /// `ready` — снимок, уже разобранный в стороне (`prepare`).
+    private func receive(_ update: [String: Any], ready: Ready?) {
         let kind = update["type"] as? String ?? ""
         let before = feed.status?.session
         let wasBusy = feed.status?.busy
-        feed.apply(update)
+        if let ready { feed = ready.feed } else { feed.apply(update) }
         if kind == "snapshot" {
             settle()
-            connected = true
-            folder = feed.status?.folder ?? folder
+            if !connected { connected = true }
+            if let place = feed.status?.folder, place != folder { folder = place }
         } else if feed.restarted {
             settle()
         }
@@ -238,6 +363,7 @@ final class AgentModel {
             markdown = [:]
             switchDraft()
         }
+        if let ready { markdown = ready.words }
         // Название сессии и список меняются с концом хода.
         if kind == "snapshot" || kind == "runningSessions" || feed.status?.session != before || (wasBusy == true && feed.status?.busy == false) { Task { await loadProjects() } }
         schedule()
@@ -267,6 +393,10 @@ final class AgentModel {
     /// Новые слова получены или ответ пришёл целиком.
     private func speak() {
         let content = live.content
+        guard !hidden else {
+            if content.source != feed.live { settle() }
+            return
+        }
         guard !closing else { return }
         if feed.live.isEmpty {
             guard !content.source.isEmpty else { return }
@@ -392,7 +522,9 @@ final class AgentModel {
         guard let json = try? await api.json("/api/agent/projects", timeout: 30), owner == self.owner,
               request == catalogRequest, !Task.isCancelled else { return }
         let next = ((json["projects"] as? [Any]) ?? []).compactMap(AgentProject.init)
-        if next != projects { projects = next }
+        guard next != projects else { return }
+        projects = next
+        app?.cache.put(json, as: "agent-projects")
     }
 
     func find(_ word: String) async throws -> [String: String] {
@@ -684,6 +816,7 @@ final class AgentModel {
             if let effort { _ = try await api.json("/api/agent/effort", method: "POST", body: ["effort": effort]) }
         }
         guard done, let model = model ?? status?.model else { return }
+        app?.rememberAgentModel(model)
         UserDefaults.standard.set(["model": model, "effort": effort ?? ""], forKey: Self.choiceKey)
     }
 
@@ -724,7 +857,9 @@ final class AgentModel {
 
     func picture(_ blob: String) async -> Data? {
         if app?.preview != nil, blob == "preview.beacon" { return UIImage(named: "StudioBeacon")?.pngData() }
-        return try? await app?.api?.data("/api/agent/picture/" + APIClient.pathSafe(blob))
+        guard let app else { return nil }
+        // Картинка названа по содержимому и не меняется: второй раз она не скачивается.
+        return try? await app.storedPicture("agent-" + blob) { try await $0.data("/api/agent/picture/" + APIClient.pathSafe(blob)) }
     }
 
     @discardableResult

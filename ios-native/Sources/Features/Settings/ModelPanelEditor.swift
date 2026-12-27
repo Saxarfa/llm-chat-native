@@ -267,7 +267,8 @@ private struct PanelToolsEditor: View {
     }
 }
 
-private extension View {
+extension View {
+    /// Список, где строки всегда можно двигать.
     func panelList() -> some View {
         self.listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
