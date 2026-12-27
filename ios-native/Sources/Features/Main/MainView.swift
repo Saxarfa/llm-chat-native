@@ -9,6 +9,8 @@ struct MainView: View {
     @State private var isOpen: Bool
     @State private var dragX: CGFloat = 0
     @State private var axis: DragAxis?
+    /// Сколько палец прошёл, пока движение признавали боковым: карточка трогается с места, а не прыгает на этот путь.
+    @State private var grip: CGFloat = 0
     /// Сразу после свайпа нажатия в меню не принимаются — палец ещё «едет».
     @State private var settling = false
     /// Сбрасывается сам, даже если жест отменила система (например, перехватила прокрутка).
@@ -55,7 +57,7 @@ struct MainView: View {
                     .allowsHitTesting(isOpen && !swiping)
                     .accessibilityHidden(!isOpen)
                     // Закрытая шторка целиком под чатом — её анимации стоят.
-                    .environment(\.motionPaused, offset == 0)
+                    .environment(\.motionLayer, .menu)
 
                 // Group, не ZStack: с отдельным контейнером капсула и поиск не поднимались над клавиатурой (0.14).
                 Group {
@@ -79,8 +81,8 @@ struct MainView: View {
                 }
                     .animation(.easeOut(duration: 0.24), value: model.screen)
                     .frame(width: geo.size.width)
-                    // Под открытой шторкой анимации стоят; пока её ведут — идут, иначе они дёргались бы в начале и в конце.
-                    .environment(\.motionPaused, isOpen)
+                    // Под открытой шторкой анимации стоят (`MotionLayer`).
+                    .environment(\.motionLayer, .card)
                     .background(Theme.canvas.ignoresSafeArea())
                     .overlay {
                         Theme.canvas.opacity(0.62 * progress)
@@ -106,6 +108,7 @@ struct MainView: View {
             }
             #endif
             .onAppear {
+                DrawerMotion.shared.set(covered: isOpen, shown: isOpen)
                 toggle.run = { setOpen(!isOpen) }
                 close.run = { setOpen(false) }
                 folders.run = {
@@ -122,9 +125,7 @@ struct MainView: View {
                         axis = nil
                         DrawerSwipe.swiping = false
                         TouchMark.release()
-                        let target: CGFloat = isOpen ? width : 0
-                        let current = min(max(target + dragX, 0), width)
-                        setOpen(isOpen, remaining: width > 0 ? abs(target - current) / width : 1)
+                        setOpen(isOpen)
                     }
                 }
             }
@@ -143,18 +144,32 @@ struct MainView: View {
         }
     }
 
-    /// Открыть или закрыть меню. `remaining` — какая доля пути (0…1) осталась до места: после свайпа она меньше,
-    /// и карточка доезжает быстрее. Без пружины (просьба пользователя 22.11.2026: «убери пружинность»):
-    /// плавное замедление без перелёта, 0,12–0,28 с.
-    private func setOpen(_ open: Bool, remaining: CGFloat = 1) {
+    /// Открыть или закрыть меню. `way` — сколько карточке осталось пройти, `speed` — скорость пальца на отрыве (pt/с).
+    private func setOpen(_ open: Bool, way: CGFloat = 0, speed: CGFloat = 0) {
         if open { Keyboard.hide() }
         if open != isOpen { Haptics.tap() }
-        let duration = 0.12 + 0.16 * Double(min(max(remaining, 0), 1))
-        withAnimation(.easeOut(duration: duration)) {
+        #if DEBUG
+        HitchMeter.shared.mark(open ? "drawer:open" : "drawer:close")
+        #endif
+        DrawerMotion.shared.set(covered: open, shown: true)
+        withAnimation(Self.glide(way: way, speed: speed)) {
             isOpen = open
             dragX = 0
+        } completion: {
+            if !isOpen, axis == nil { DrawerMotion.shared.set(covered: false, shown: false) }
         }
         if open && model.screen != .agent { model.refreshChatsSoon() }
+    }
+
+    /// Без перелёта (просьба пользователя 22.11.2026: «убери пружинность»): затухание на грани отскока. Карточка подхватывает
+    /// скорость пальца, а с места трогается плавно. Прежняя кривая `easeOut` с места шла на полной скорости: опоздавший первый
+    /// кадр был виден прыжком, а после свайпа скорость менялась скачком.
+    private static func glide(way: CGFloat, speed: CGFloat) -> Animation {
+        let time = 0.3
+        // Быстрее этого карточка проскочила бы своё место.
+        let limit = 2 * Double.pi / time * 0.9
+        let start = abs(way) > 1 ? min(max(Double(speed / way), 0), limit) : 0
+        return .interpolatingSpring(duration: time, bounce: 0, initialVelocity: start)
     }
 
     /// Жест принимается только если начался горизонтально — вертикальный скролл не перехватывается.
@@ -171,6 +186,8 @@ struct MainView: View {
                         && abs(value.translation.width) > abs(value.translation.height) * 1.3
                     axis = horizontal ? .horizontal : .vertical
                     if horizontal {
+                        grip = value.translation.width
+                        DrawerMotion.shared.set(covered: false, shown: true)
                         DrawerSwipe.swiping = true
                         // Лента под пальцем больше не листается вверх-вниз, а «⋯» под ним не откроется.
                         HorizontalScrollGuard.stopScrolling(at: value.startLocation)
@@ -180,7 +197,7 @@ struct MainView: View {
                 }
                 guard axis == .horizontal else { return }
                 DrawerSwipe.lastMove = Date()
-                dragX = value.translation.width
+                dragX = value.translation.width - grip
             }
             .onEnded { value in
                 let wasHorizontal = axis == .horizontal
@@ -190,10 +207,10 @@ struct MainView: View {
                 // Кнопка под пальцем может сработать на отрыве чуть позже этого кадра: окно в 0,4 с
                 // (`lastMove`) её уже закрывает, а флаг снимаем только после него.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { DrawerSwipe.swiping = false }
-                let projected = (isOpen ? width : 0) + value.predictedEndTranslation.width
+                let projected = (isOpen ? width : 0) + value.predictedEndTranslation.width - grip
                 let open = projected > width / 2
-                let current = min(max((isOpen ? width : 0) + value.translation.width, 0), width)
-                setOpen(open, remaining: width > 0 ? abs((open ? width : 0) - current) / width : 1)
+                let current = min(max((isOpen ? width : 0) + value.translation.width - grip, 0), width)
+                setOpen(open, way: (open ? width : 0) - current, speed: value.velocity.width)
             }
     }
 }
@@ -217,9 +234,43 @@ enum DrawerSwipe {
 }
 
 extension EnvironmentValues {
-    /// Вид сейчас не видно (закрытая шторка лежит под чатом): Луна, волна и живой фон не перерисовываются
-    /// впустую — раньше Луна у «Студии картинок» двигалась под чатом всю генерацию (аудит 20.11.2026).
-    @Entry var motionPaused = false
+    /// На каком слое стоит вид; сам слой не меняется, поэтому и окружение экрана — тоже.
+    var motionLayer: MotionLayer {
+        get { self[MotionLayerKey.self] }
+        set { self[MotionLayerKey.self] = newValue }
+    }
+}
+
+private struct MotionLayerKey: EnvironmentKey {
+    static let defaultValue = MotionLayer.none
+}
+
+/// Луна, волна и живой фон не перерисовываются, пока их слоя не видно: чат — под открытой шторкой, шторка — под чатом.
+/// Спрашивают это только они сами. Флаг в окружении всего экрана заставлял на каждое открытие шторки сверяться всю ленту.
+enum MotionLayer {
+    case none, card, menu
+
+    @MainActor
+    var paused: Bool {
+        switch self {
+        case .none: return false
+        case .card: return DrawerMotion.shared.cardCovered
+        case .menu: return !DrawerMotion.shared.menuShown
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class DrawerMotion {
+    static let shared = DrawerMotion()
+    fileprivate(set) var cardCovered = false
+    fileprivate(set) var menuShown = false
+
+    fileprivate func set(covered: Bool, shown: Bool) {
+        if cardCovered != covered { cardCovered = covered }
+        if menuShown != shown { menuShown = shown }
+    }
 }
 
 /// Действие шторки (открыть, закрыть) для экранов под ней — один объект на всё время жизни `MainView`.

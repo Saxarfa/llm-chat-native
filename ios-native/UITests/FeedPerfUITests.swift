@@ -81,6 +81,43 @@ final class FeedPerfUITests: XCTestCase {
         save(element(app, "perf.report").label, as: "perf-switch")
     }
 
+    /// Шторка чата и «Агента»: кадры за секунду после каждого открытия и закрытия.
+    func testDrawerFrames() {
+        for scene in ["longThread", "agent"] {
+            let app = XCUIApplication()
+            app.launchArguments = ["--preview=\(scene)", "--measure-hitches"]
+            app.launch()
+            let menu = app.buttons["Меню"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 10))
+            sleep(2)
+            for _ in 0..<4 {
+                menu.tap()
+                sleep(2)
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+                sleep(2)
+            }
+            save(element(app, "perf.report").label, as: "perf-drawer-" + scene)
+            app.terminate()
+        }
+    }
+
+    /// Листание артов на сцене студии.
+    func testArtFrames() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview=studio", "--measure-hitches"]
+        app.launch()
+        let canvas = element(app, "studio.canvas")
+        XCTAssertTrue(canvas.waitForExistence(timeout: 10))
+        sleep(2)
+        for step in 0..<6 {
+            if step < 3 { canvas.swipeLeft() } else { canvas.swipeRight() }
+            sleep(2)
+        }
+        let thumbs = app.buttons.matching(identifier: "studio.thumb.strip")
+        XCTAssertTrue(thumbs.element(boundBy: 0).isSelected, "три арта вперёд и три назад")
+        save(element(app, "perf.report").label, as: "perf-art")
+    }
+
     /// Самый ранний построенный вопрос (они в дереве доступности, даже если за краем экрана).
     private func earliestBuilt(_ app: XCUIApplication) -> Int? {
         let texts = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Вопрос '"))

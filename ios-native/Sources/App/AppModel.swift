@@ -49,6 +49,7 @@ final class AppModel {
     var activeChatID: String? {
         didSet {
             guard oldValue != activeChatID else { return }
+            noteAnswering()
             // Правка относится к сообщению прежней сессии.
             if editing != nil { editing = nil }
             // Новая сессия начинается с модели по умолчанию, как на сайте (`newChat`).
@@ -119,7 +120,15 @@ final class AppModel {
     }
 
     /// Ответы, которые сейчас пишутся, по id чата.
-    var lives: [String: LiveState] = [:]
+    var lives: [String: LiveState] = [:] { didSet { noteAnswering() } }
+    /// В открытой сессии модель отвечает. Отдельно от `lives`: тот меняется с каждым этапом ответа, а этот признак читают
+    /// действия под каждым сообщением.
+    private(set) var answering = false
+
+    private func noteAnswering() {
+        let now = activeChatID.map { lives[$0] != nil } ?? false
+        if now != answering { answering = now }
+    }
     /// Ответ дописан, но сохранённое сообщение ещё не пришло в ленту: до тех пор лента показывает его
     /// на месте живого. Иначе на этот промежуток ответ пропадал, лента укорачивалась на всю его высоту,
     /// и читающего начало выбрасывало в другую часть чата (замечание 18.11.2026).

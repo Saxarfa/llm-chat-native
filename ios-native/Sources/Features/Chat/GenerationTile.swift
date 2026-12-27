@@ -11,7 +11,8 @@ struct GenerationAura: View {
         Color(hex: 0x8C7BD9, alpha: 0.26),  // лаванда
     ]
 
-    @Environment(\.motionPaused) private var motionPaused
+    @Environment(\.motionLayer) private var layer
+    private var motionPaused: Bool { layer.paused }
     @State private var offscreen = false
 
     var body: some View {

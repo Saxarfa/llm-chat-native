@@ -184,6 +184,22 @@ final class WarmStartTests: XCTestCase {
         XCTAssertEqual(app.models.map(\.id), ["qwen"], "пустой каталог убирает только свои")
     }
 
+    /// Действия под сообщениями спрашивают один признак, а не весь ход ответа.
+    @MainActor
+    func testAnsweringFollowsTheOpenSession() {
+        let app = AppModel(preview: .chat)
+        app.chats = [ChatSummary(id: "a", title: "A"), ChatSummary(id: "b", title: "B")]
+        app.activeChatID = "a"
+        app.lives["b"] = AppModel.LiveState()
+        XCTAssertFalse(app.answering, "отвечает другая сессия")
+        app.activeChatID = "b"
+        XCTAssertTrue(app.answering)
+        app.lives["b"]?.phase = "Думает"
+        XCTAssertTrue(app.answering)
+        app.lives["b"] = nil
+        XCTAssertFalse(app.answering)
+    }
+
     // MARK: - «Агент»
 
     func testArchiveFollowsTheSessionAndStoresItAtRest() {

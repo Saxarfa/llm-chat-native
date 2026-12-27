@@ -28,7 +28,8 @@ struct MoonIndicator: View {
     var size: CGFloat = 24
     var active = true
     static let collapse: Double = 0.32
-    @Environment(\.motionPaused) private var paused
+    @Environment(\.motionLayer) private var layer
+    private var paused: Bool { layer.paused }
     @State private var stop: Date?
 
     var body: some View {

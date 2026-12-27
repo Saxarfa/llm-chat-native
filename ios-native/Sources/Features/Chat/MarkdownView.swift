@@ -458,7 +458,8 @@ private struct StreamTail: ViewModifier {
     /// Абзац только что перестал выводиться: проявление ещё гаснет (`RevealMark.settle`).
     @State private var lingering = false
     /// Шторка открыта — кадры не идут.
-    @Environment(\.motionPaused) private var motionPaused
+    @Environment(\.motionLayer) private var layer
+    private var motionPaused: Bool { layer.paused }
 
     func body(content: Content) -> some View {
         // Свой рисовальщик и таймлайн — только у выводимого абзаца и пока гаснет его проявление.

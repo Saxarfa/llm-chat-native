@@ -6,7 +6,6 @@ import UIKit
 struct AnswerMenu: ViewModifier {
     @Environment(AppModel.self) private var model
     let message: FeedMessage
-    let canRegenerate: Bool
     @State private var selecting = false
 
     /// Поле вокруг текста в поднятой карточке меню. В ленте его не видно: фон — цвет ленты, а отступ
@@ -42,13 +41,7 @@ struct AnswerMenu: ViewModifier {
         Button(action: share) {
             Label("Поделиться", icon: "square.and.arrow.up")
         }
-        if canRegenerate {
-            Divider()
-            Button(action: regenerate) {
-                Label("Ответить заново", icon: "arrow.counterclockwise")
-            }
-            .disabled(model.branchBusy)
-        }
+        AnswerAgainItem(message: message)
     }
 
     private func copy() {
@@ -60,8 +53,21 @@ struct AnswerMenu: ViewModifier {
         ChatShare.present(message.copyText)
     }
 
-    private func regenerate() {
-        Task { await model.regenerate(message) }
+}
+
+/// «Ответить заново» в меню ответа. Отдельный вид: идёт ли ответ, узнаётся, когда меню открывают.
+private struct AnswerAgainItem: View {
+    @Environment(AppModel.self) private var model
+    let message: FeedMessage
+
+    var body: some View {
+        if !model.answering {
+            Divider()
+            Button { Task { await model.regenerate(message) } } label: {
+                Label("Ответить заново", icon: "arrow.counterclockwise")
+            }
+            .disabled(model.branchBusy)
+        }
     }
 }
 

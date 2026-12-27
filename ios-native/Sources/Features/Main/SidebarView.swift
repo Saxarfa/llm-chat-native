@@ -343,10 +343,11 @@ struct SidebarView: View {
 }
 
 /// Список шторки прокручивается к началу по нажатию на часы, только пока шторка открыта: закрытая лежит под чатом,
-/// и вторая такая прокрутка на экране отняла бы это у ленты (`ScrollsToTop`). Отдельный вид: смена `motionPaused`
+/// и вторая такая прокрутка на экране отняла бы это у ленты (`ScrollsToTop`). Отдельный вид: смена паузы
 /// пересчитывает только его, а не всю шторку.
 private struct SidebarScrollsToTop: View {
-    @Environment(\.motionPaused) private var closed
+    @Environment(\.motionLayer) private var layer
+    private var closed: Bool { layer.paused }
 
     var body: some View {
         ScrollsToTop(enabled: !closed)

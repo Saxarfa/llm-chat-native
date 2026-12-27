@@ -42,7 +42,10 @@ struct StudioScreen: View {
             && !studio.loop && !StudioIdea.all.isEmpty
     }
 
-    private var ideas: Bool { canShowIdeas && (studio.selected == nil || showingIdeas) }
+    /// Есть ли что показать на сцене. Не через `selected`: смена арта пересчитывала бы весь экран.
+    private var blank: Bool { studio.sceneJobs.isEmpty }
+
+    private var ideas: Bool { canShowIdeas && (blank || showingIdeas) }
 
     private var studio: StudioModel { model.studio }
 
@@ -95,16 +98,22 @@ struct StudioScreen: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) { if !typing { header } }
         .backgroundPreferenceValue(StudioLight.self) { sample in
-            if let sample, !typing, !ideas {
-                Image(uiImage: sample)
-                    .resizable()
-                    .interpolation(.high)
-                    .opacity(0.22)
-                    .mask(LinearGradient(colors: [.white, .white.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+            ZStack {
+                if let sample, !typing, !ideas {
+                    Image(uiImage: sample)
+                        .resizable()
+                        .interpolation(.high)
+                        .opacity(0.22)
+                        .mask(LinearGradient(colors: [.white, .white.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
+                        .id(ObjectIdentifier(sample))
+                        .transition(.opacity)
+                }
             }
+            // Свет перетекает от арта к арту, а не переключается.
+            .animation(.easeOut(duration: 0.35), value: sample.map(ObjectIdentifier.init))
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .background(Theme.canvas.ignoresSafeArea())
         .task { await studio.run() }
@@ -137,7 +146,7 @@ struct StudioScreen: View {
                     .id(item.id)
             }
         }
-        .onChange(of: studio.selected?.id) { _, _ in showingIdeas = false }
+        .background { StudioSelectionWatch { showingIdeas = false } }
         .onChange(of: canShowIdeas) { _, available in
             if !available { showingIdeas = false }
         }
@@ -158,7 +167,7 @@ struct StudioScreen: View {
             CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
             Spacer()
             HStack(spacing: 8) {
-                if !typing, studio.selected != nil, canShowIdeas {
+                if !typing, !blank, canShowIdeas {
                     Button {
                         Haptics.tap()
                         withAnimation(.easeInOut(duration: 0.22)) { showingIdeas.toggle() }
@@ -246,6 +255,12 @@ private struct StudioStage: View {
     let onOpen: (ViewerOrigin?) -> Void
     let onDetails: () -> Void
 
+    /// Арт едет: кнопки поверх него в это время скрыты.
+    @State private var moving = false
+    /// Картинка показанного арта: по её размеру стоят кнопки, по цвету светится фон.
+    @State private var picture: UIImage?
+    @State private var light: UIImage?
+
     private var studio: StudioModel { model.studio }
 
     var body: some View {
@@ -253,23 +268,15 @@ private struct StudioStage: View {
             ZStack {
                 Color.clear
                 if let selected = studio.selected {
-                    TabView(selection: Binding(
-                        get: { studio.selected?.id ?? selected.id },
-                        set: { id in
-                            if id != studio.selected?.id, let job = studio.sceneJobs.first(where: { $0.id == id }) {
-                                studio.selectNeighbor(job)
-                            }
-                        }
-                    )) {
-                        ForEach(pages(around: selected.id)) { job in
-                            StudioArtPage(id: job.id, onDetails: onDetails) { origin in
-                                guard studio.selected?.id == job.id, !DrawerSwipe.blocksTaps else { return }
-                                onOpen(origin)
-                            }
-                            .tag(job.id)
-                        }
-                    }
-                    .tabViewStyle(.page(indexDisplayMode: .never))
+                    StudioPager(ids: studio.sceneJobs.map(\.id), selected: selected.id, app: model, onSettle: { id in
+                        if let job = studio.sceneJobs.first(where: { $0.id == id }) { studio.selectNeighbor(job) }
+                    }, onMove: { moving = $0 }, onPicture: { _, image in
+                        if picture !== image { picture = image }
+                    }, onOpen: { origin in
+                        guard !DrawerSwipe.blocksTaps else { return }
+                        onOpen(origin)
+                    })
+                    .overlay { artButtons(selected) }
                 } else if studio.pendingJob != nil {
                     GenerationAura()
                         .transition(.opacity)
@@ -293,17 +300,36 @@ private struct StudioStage: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
+        .preference(key: StudioLight.self, value: studio.selected == nil ? nil : light)
+        .task(id: picture.map(ObjectIdentifier.init)) {
+            guard let picture else { return }
+            let sample = await Task.detached(priority: .userInitiated) { StudioLight.sample(picture) }.value
+            if !Task.isCancelled { light = sample }
+        }
     }
 
-    /// Страницы сцены — готовые арты около показанного: окно до 30 артов, сдвигается шагом 10, так что
-    /// по обе стороны от показанного всегда есть куда листать. Раньше пейджер держал всю историю и
-    /// пересобирал её на каждом опросе студии (аудит 20.11.2026).
-    private func pages(around id: String) -> ArraySlice<StudioJob> {
-        let done = studio.sceneJobs
-        let index = done.firstIndex { $0.id == id } ?? 0
-        let lower = max(0, index / 10 * 10 - 10)
-        let upper = min(done.count, lower + 30)
-        return done[lower..<upper]
+    /// Кнопки следуют за видимой границей картинки, а не сцены.
+    private func artButtons(_ job: StudioJob) -> some View {
+        GeometryReader { page in
+            let fit = ZoomScrollView.fitRect(picture?.size ?? page.size, in: page.size)
+            let favorite = studio.jobs.first { $0.id == job.id }?.favorite ?? job.favorite
+            HStack(spacing: 8) {
+                tool(favorite ? "star.fill" : "star", favorite ? "Убрать из избранного" : "В избранное") {
+                    Task { await studio.toggleFavorite(job) }
+                }
+                tool("square.and.arrow.down", "Сохранить в «Фото»") {
+                    Task { await studio.saveToPhotos(job) }
+                }
+                tool("ellipsis", "Действия с артом", action: onDetails)
+                    .accessibilityIdentifier("studio.details")
+            }
+            .padding(.trailing, fit.width >= 164 ? fit.minX + 10 : 10)
+            .padding(.bottom, fit.height >= 88 ? fit.minY + 10 : 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        }
+        .opacity(moving ? 0 : 1)
+        .allowsHitTesting(!moving)
+        .animation(.easeOut(duration: 0.16), value: moving)
     }
 
     @ViewBuilder
@@ -360,6 +386,21 @@ private struct StudioStage: View {
         }
     }
 
+    private func tool(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
+        Button {
+            guard !DrawerSwipe.blocksTaps else { return }
+            action()
+        } label: {
+            LineIcon(icon, size: IconSize.row)
+                .foregroundStyle(Theme.ink)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .glassPressStyle()
+        .glassChrome(Circle())
+        .accessibilityLabel(label)
+    }
+
     private var empty: some View {
         VStack(spacing: 10) {
             LineIcon("photo.badge.plus", size: IconSize.hero)
@@ -406,115 +447,15 @@ private struct StudioStage: View {
 
 }
 
-/// У каждой страницы своё изображение. Системный пейджер ведёт обе страницы за пальцем и завершает
-/// перелистывание или возврат с текущей позиции.
-private struct StudioArtPage: View {
+/// Следит за сменой арта отдельно от экрана: сам экран от неё не пересчитывается.
+private struct StudioSelectionWatch: View {
     @Environment(AppModel.self) private var model
-    let id: String
-    let onDetails: () -> Void
-    let onOpen: (ViewerOrigin?) -> Void
-    @State private var light: UIImage?
-    @State private var preview: UIImage?
-    /// Почему арта нет.
-    @State private var trouble: String?
+    let changed: () -> Void
 
     var body: some View {
-        GeometryReader { page in
-            let image = preview ?? ImageStore.image("art:\(id):p") ?? ImageStore.image("art:\(id):t")
-            ZStack {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
-                } else if let trouble {
-                    Text(trouble)
-                        .font(.system(size: TextSize.note))
-                        .foregroundStyle(Theme.muted)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
-                } else {
-                    DelayedSpinner()
-                }
-            }
-            .frame(width: page.size.width, height: page.size.height)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                guard let image else {
-                    onOpen(nil)
-                    return
-                }
-                let box = page.frame(in: .global)
-                let frame = ZoomScrollView.fitRect(image.size, in: box.size).offsetBy(dx: box.minX, dy: box.minY)
-                onOpen(ViewerOrigin(frame: frame, cornerRadius: Radius.large, image: image))
-            }
-            // Кнопки поверх работы следуют за видимой границей картинки, а не границей пейджера.
-            .overlay(alignment: .bottomTrailing) {
-                if let job = model.studio.selected, job.id == id {
-                    let fit = ZoomScrollView.fitRect(image?.size ?? page.size, in: page.size)
-                    artButtons(job)
-                        .padding(.trailing, fit.width >= 164 ? fit.minX + 10 : 10)
-                        .padding(.bottom, fit.height >= 88 ? fit.minY + 10 : 10)
-                }
-            }
-        }
-        .preference(key: StudioLight.self, value: model.studio.selected?.id == id ? light : nil)
-        .task(id: id) { await load() }
-    }
-
-    private func artButtons(_ job: StudioJob) -> some View {
-        let studio = model.studio
-        let favorite = studio.jobs.first { $0.id == id }?.favorite ?? job.favorite
-        return HStack(spacing: 8) {
-            tool(favorite ? "star.fill" : "star", favorite ? "Убрать из избранного" : "В избранное") {
-                Task { await studio.toggleFavorite(job) }
-            }
-            tool("square.and.arrow.down", "Сохранить в «Фото»") {
-                Task { await studio.saveToPhotos(job) }
-            }
-            tool("ellipsis", "Действия с артом", action: onDetails)
-                .accessibilityIdentifier("studio.details")
-        }
-    }
-
-    private func tool(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
-        Button {
-            guard !DrawerSwipe.blocksTaps else { return }
-            action()
-        } label: {
-            LineIcon(icon, size: IconSize.row)
-                .foregroundStyle(Theme.ink)
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .glassPressStyle()
-        .glassChrome(Circle())
-        .accessibilityLabel(label)
-    }
-
-    /// При обрыве связи повторяем загрузку через 1, 2, 4 и дальше каждые 10 секунд.
-    private func load() async {
-        var wait = 1.0
-        while !Task.isCancelled {
-            do {
-                let loaded = try await model.loadArt(id, preview: true)
-                guard !Task.isCancelled else { return }
-                preview = loaded
-                light = StudioLight.sample(loaded)
-                trouble = nil
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                let status = (error as? APIError)?.status ?? 0
-                guard status == 0 || status >= 500 || status == 408 || status == 429 else {
-                    trouble = status == 404 ? "Файл арта не найден." : "Не удалось загрузить изображение."
-                    return
-                }
-                trouble = "Не удалось загрузить изображение. Повторяю загрузку…"
-                try? await Task.sleep(for: .seconds(wait))
-                wait = min(10, wait * 2)
-            }
-        }
+        Color.clear
+            .accessibilityHidden(true)
+            .onChange(of: model.studio.selected?.id) { _, _ in changed() }
     }
 }
 
@@ -526,7 +467,7 @@ private struct StudioLight: PreferenceKey {
         if let next = nextValue() { value = next }
     }
 
-    @MainActor static func sample(_ image: UIImage) -> UIImage {
+    static func sample(_ image: UIImage) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         let rect = CGRect(x: 0, y: 0, width: 2, height: 3)
