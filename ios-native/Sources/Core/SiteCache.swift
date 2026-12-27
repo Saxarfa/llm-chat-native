@@ -43,8 +43,9 @@ final class SiteCache: @unchecked Sendable {
 
     /// Список сессий. Не `chats`: так называется папка переписок, и одно не дало бы записать другое.
     static let list = "chat-list"
-    static func chat(_ id: String) -> String { "chats/" + safe(id) }
-    static func picture(_ key: String) -> String { "pictures/" + safe(key) }
+    // Один и тот же «_» раньше заменял разные знаки. Длинные ключи не помещались в имя файла.
+    static func chat(_ id: String) -> String { "chats/~" + PhoneContext.sha(id) }
+    static func picture(_ key: String) -> String { "pictures/~" + PhoneContext.sha(key) }
 
     func data(_ name: String) -> Data? {
         guard let folder else { return nil }

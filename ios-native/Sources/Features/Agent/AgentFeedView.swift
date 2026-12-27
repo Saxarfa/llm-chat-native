@@ -124,7 +124,8 @@ struct AgentFeedView: View {
         switch item.kind {
         case "user": return .asymmetric(insertion: .opacity.combined(with: .offset(y: 220)), removal: .identity)
         case "question": return AgentMotion.card
-        case "text": return .identity
+        // Пересказ доигрывает сцену сжатия: он встаёт на её место без появления.
+        case "text", "summary": return .identity
         default: return .asymmetric(insertion: .opacity, removal: .identity)
         }
     }
@@ -225,8 +226,10 @@ private struct AgentStatusLine: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let phase = model.agent.live.phase
+        // Сжатие показано своей сценой вместо строки хода.
+        let phase = model.agent.squeezing == nil ? model.agent.live.phase : nil
         ZStack(alignment: .leading) {
+            AgentSqueezing()
             if let phase { line(phase).transition(.asymmetric(insertion: .opacity, removal: .identity)) }
         }
         .animation(AgentMotion.appear, value: phase == nil)
@@ -284,7 +287,9 @@ private struct AgentBlockView: View {
             ForEach(Array(item.findings.enumerated()), id: \.offset) { _, finding in
                 AgentNote(text: finding, bad: false)
             }
-        case "summary": AgentSummary(item: item)
+        case "summary":
+            let agent = model.agent
+            AgentSummary(item: item, live: agent.squeezed.flatMap { $0.item == item.id ? $0.from : nil })
         case "question":
             if item.state == "run" { AgentAskForm(item: item) } else { answered(item) }
         case "end": AgentTurnEnd(item: item)
@@ -392,19 +397,6 @@ private struct AgentUserMessage: View {
 }
 
 /// Пересказ после сжатия контекста.
-private struct AgentSummary: View {
-    @Environment(AppModel.self) private var model
-    let item: AgentItem
-    @State private var open = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            AgentFoldRow(symbol: "arrow.down.right.and.arrow.up.left", title: "Контекст сжат", open: open) { open.toggle() }
-            if open { MarkdownView(blocks: model.agent.markdown(item)).transition(.opacity) }
-        }
-    }
-}
-
 /// Строка, которая раскрывает то, что под ней.
 private struct AgentFoldRow: View {
     let symbol: String

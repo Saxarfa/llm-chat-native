@@ -61,17 +61,19 @@ extension AppModel {
         do {
             let auth = try await api.me(known: user)
             // Ответа ждали и цикл, и возвращение в приложение: связь восстанавливает первый.
-            guard offline, self.api === api else { return true }
+            guard offline, phase == .ready, self.api === api else { return true }
             reconnectTask?.cancel()
             reconnectTask = nil
             offline = false
             accept(auth)
             await refreshChats()
+            guard self.api === api, phase == .ready else { return true }
             startSession()
             if let id = activeChatID { threadCache[id] = nil }
             await loadThread()
             return true
         } catch let error as APIError where error.status == 401 {
+            guard offline, self.api === api, phase == .ready else { return true }
             await logout(forget: false)
             return false
         } catch {
@@ -470,7 +472,7 @@ extension AppModel {
 
     /// Отправляет на ПК всё, что накопилось без связи.
     func syncPhoneChats() async {
-        guard preview == nil, !offline, !syncing else { return }
+        guard preview == nil, !offline, !syncing, user != nil else { return }
         syncing = true
         defer { syncing = false }
         for id in store.dirty.map(\.id) where !phoneRuns.contains(id) {

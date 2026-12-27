@@ -221,4 +221,62 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(AgentFeed.foreign(items, after: "e1"), "a.txt, b.txt")
         XCTAssertNil(AgentFeed.foreign(items, after: "n2"))
     }
+
+    /// Размеры сжатия — по замерам журнала; само оно началось, если шло посреди хода.
+    func testCompactionSizes() {
+        var feed = AgentFeed()
+        feed.apply(["type": "snapshot", "status": ["session": "s"], "contextSamples": [["offset": 1, "total": 900], ["offset": 4, "total": 120]],
+                    "items": [["id": "u1", "kind": "user", "text": "а"], ["id": "t1", "kind": "text", "text": "б"],
+                              ["id": "s1", "kind": "summary", "text": "в"], ["id": "t2", "kind": "text", "text": "г"]]])
+        XCTAssertEqual(feed.compaction("s1"), AgentCompaction(before: 900, after: 120, auto: true))
+        feed.apply(["type": "items", "items": [["id": "e1", "kind": "end"], ["id": "s2", "kind": "summary", "text": "д"]]])
+        XCTAssertEqual(feed.compaction("s2"), AgentCompaction(before: 120, after: nil, auto: false))
+        feed.apply(["type": "items", "items": [["id": "t3", "kind": "text", "text": "е"]], "contextSamples": [["offset": 7, "total": 40]]])
+        XCTAssertEqual(feed.compaction("s2").after, 40)
+        XCTAssertEqual(AgentText.clock(11), "11 с")
+        XCTAssertEqual(AgentText.clock(125), "2 мин 05 с")
+    }
+
+    private func sample(_ session: String, _ items: [[String: Any]], compacting: Bool = false) -> [String: Any] {
+        ["type": "snapshot", "items": items, "status": ["session": session, "folder": "D:\\a", "busy": compacting, "compacting": compacting] as [String: Any]]
+    }
+
+    /// Выбранная сессия встаёт сразу: новая — пустой страницей, недавняя — своей лентой.
+    @MainActor
+    func testTurnShowsTheChosenSessionAtOnce() {
+        let agent = AppModel(preview: nil, store: PhoneStore(folder: nil)).agent
+        agent.receive(sample("a", [["id": "u1", "kind": "user", "text": "первая"]]))
+        agent.turn(to: "b", in: "D:\\a")
+        XCTAssertEqual(agent.session, "b")
+        XCTAssertTrue(agent.loading)
+        XCTAssertTrue(agent.blocks.isEmpty)
+        XCTAssertFalse(agent.ready, "пока сервер не ответил, действия закрыты")
+        agent.receive(sample("b", [["id": "u1", "kind": "user", "text": "вторая"]]))
+        XCTAssertFalse(agent.loading)
+        XCTAssertTrue(agent.ready)
+        agent.turn(to: "a", in: "D:\\a")
+        XCTAssertFalse(agent.loading)
+        XCTAssertEqual(agent.session, "a")
+        guard case .item(let item)? = agent.blocks.first else { return XCTFail("лента пуста") }
+        XCTAssertEqual(item.text, "первая")
+    }
+
+    @MainActor
+    func testCompactionIsFollowed() {
+        let agent = AppModel(preview: nil, store: PhoneStore(folder: nil)).agent
+        let said: [[String: Any]] = [["id": "u1", "kind": "user", "text": "а"]]
+        agent.receive(sample("a", said, compacting: true))
+        XCTAssertNotNil(agent.squeezing)
+        agent.receive(["type": "items", "items": [["id": "s1", "kind": "summary", "text": "итог"]]])
+        XCTAssertNil(agent.squeezing, "пересказ пришёл раньше состояния")
+        XCTAssertEqual(agent.squeezed?.item, "s1")
+        agent.squeezeSeen("s1")
+        XCTAssertNil(agent.squeezed)
+        // Остановлено: пересказа нет, доигрывать нечего.
+        agent.receive(sample("b", said, compacting: true))
+        XCTAssertNotNil(agent.squeezing)
+        agent.receive(sample("b", said))
+        XCTAssertNil(agent.squeezing)
+        XCTAssertNil(agent.squeezed)
+    }
 }

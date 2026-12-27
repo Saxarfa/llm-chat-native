@@ -201,6 +201,34 @@ final class PhoneStore {
     private(set) var pendingFacts: [PendingFact] = []
     private let folder: URL?
     private let secrets: SecretBox
+    private var serverScope: String?
+
+    /// На первом ПК оставляем прежние пути черновиков и кеша. У нового ПК даже длинный адрес
+    /// с общим именем узла и другим путём занимает ровно один короткий компонент пути.
+    func accountFolder(_ legacy: String, userID: Int) -> String {
+        if let serverScope { return "site-\(serverScope)-\(userID)" }
+        return legacy.utf8.count <= 255 ? legacy : "site-" + PhoneContext.sha(legacy)
+    }
+
+    /// До разделения по ПК папка и записи связки были одни. Закрепляем их за сохранённым
+    /// адресом ровно один раз. У каждого следующего адреса своя папка рядом с первой.
+    static func open(server: URL, previous: URL?, root: URL = defaultFolder,
+                     defaults: UserDefaults = .standard, secrets: SecretBox = .keychain) -> PhoneStore {
+        let key = "phone_chats_original_server"
+        if defaults.string(forKey: key) == nil {
+            defaults.set(previous.map { PhoneContext.sha($0.absoluteString) } ?? "", forKey: key)
+        }
+        let scope = PhoneContext.sha(server.absoluteString)
+        if defaults.string(forKey: key) == scope {
+            return PhoneStore(folder: root, secrets: secrets)
+        }
+        let folder = root.deletingLastPathComponent().appendingPathComponent(root.lastPathComponent + "-" + scope, isDirectory: true)
+        let scoped = SecretBox(get: { secrets.get(scope + "." + $0) },
+                               set: { secrets.set($0, scope + "." + $1) })
+        let store = PhoneStore(folder: folder, secrets: scoped)
+        store.serverScope = scope
+        return store
+    }
 
     /// `folder == nil` — только в памяти (режим снимков и модульные тесты).
     init(folder: URL? = PhoneStore.defaultFolder, secrets: SecretBox = .keychain) {
@@ -215,6 +243,7 @@ final class PhoneStore {
     }
 
     private var chatsFolder: URL? { folder?.appendingPathComponent("chats", isDirectory: true) }
+    private var legacyFiles: [String: URL] = [:]
 
     private func load() {
         loadMemory()
@@ -224,7 +253,13 @@ final class PhoneStore {
             let url = chatsFolder.appendingPathComponent(name)
             guard let data = try? Data(contentsOf: url),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let chat = LocalChat(json: json) else { continue }
+                  let chat = LocalChat(json: json), !chat.isTemporary else { continue }
+            if name != Self.fileName(chat.id) {
+                guard !name.hasPrefix("~") else { continue }
+                legacyFiles[chat.id] = url
+                // После прерванного переноса на диске могут остаться обе записи.
+                if chats[chat.id] != nil { continue }
+            }
             chats[chat.id] = chat
         }
     }
@@ -244,7 +279,10 @@ final class PhoneStore {
         guard let chatsFolder, !chat.isTemporary else { return }
         try? FileManager.default.createDirectory(at: chatsFolder, withIntermediateDirectories: true)
         guard let data = try? JSONSerialization.data(withJSONObject: chat.json) else { return }
-        try? data.write(to: chatsFolder.appendingPathComponent(Self.fileName(chat.id)), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        do {
+            try data.write(to: chatsFolder.appendingPathComponent(Self.fileName(chat.id)), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try removeLegacy(chat.id)
+        } catch { return }
     }
 
     /// Меняет запись, если она ещё есть: за время запроса сессию могли удалить или дописать.
@@ -257,13 +295,19 @@ final class PhoneStore {
     func remove(_ id: String) {
         chats[id] = nil
         guard let chatsFolder else { return }
+        try? removeLegacy(id)
         try? FileManager.default.removeItem(at: chatsFolder.appendingPathComponent(Self.fileName(id)))
     }
 
-    /// Имя файла из id чата — без символов, недопустимых в пути.
+    private func removeLegacy(_ id: String) throws {
+        guard let url = legacyFiles[id] else { return }
+        try FileManager.default.removeItem(at: url)
+        legacyFiles[id] = nil
+    }
+
+    /// Прежняя замена символов на «_» давала одно имя разным сессиям. «~» в старых именах не было.
     nonisolated static func fileName(_ id: String) -> String {
-        let safe = id.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" ? String($0) : "_" }.joined()
-        return safe + ".json"
+        "~" + PhoneContext.sha(id) + ".json"
     }
 
     // MARK: - Снимок входа
@@ -375,6 +419,7 @@ final class PhoneStore {
     /// Выход из аккаунта: чаты и снимок входа принадлежат прежнему пользователю.
     func clear() {
         chats = [:]
+        legacyFiles = [:]
         memory = MemorySnapshot()
         pendingFacts = []
         guard let folder else { return }

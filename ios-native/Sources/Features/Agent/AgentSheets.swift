@@ -220,7 +220,12 @@ struct AgentSessionsSheet: View {
         let own = AgentText.sameFolder(project.folder, agent.folder)
         return Button {
             Haptics.tap()
-            Task { if await agent.open(project.folder, session: session.id) || agent.question != nil { finish() } }
+            Task { await agent.open(project.folder, session: session.id) }
+            // Лента выбранной сессии встаёт до того, как шторка тронется, а не посреди её хода.
+            Task {
+                try? await Task.sleep(for: .milliseconds(30))
+                finish()
+            }
         } label: {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -294,6 +299,12 @@ struct AgentModelSheet: View {
                             }
                         }
                     }
+                    if let status, !status.model.isEmpty {
+                        let current = AgentModel.Preferred(model: status.model, effort: status.effort)
+                        DefaultModelCard(chosen: agent.preferred == current, name: agent.preferred.map(defaultName)) {
+                            model.saveAgentDefault(agent.preferred == current ? nil : current)
+                        }
+                    }
                     HStack(alignment: .firstTextBaseline) {
                         SectionCaption(text: short ? "Мои модели" : "Все модели")
                         Spacer()
@@ -355,6 +366,10 @@ struct AgentModelSheet: View {
                            items: group.models.map { ModelGroup.Item(id: $0, name: model.agentModelName($0)) })
             }, shown: mine, own: model.agentShelf.picked != nil, portraits: false) { model.saveShelf($0, agent: true) }
         }
+    }
+
+    private func defaultName(_ choice: AgentModel.Preferred) -> String {
+        [model.agentModelName(choice.model), AgentText.efforts[choice.effort] ?? choice.effort].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private func row(_ id: String, chosen: Bool, source: String? = nil) -> some View {

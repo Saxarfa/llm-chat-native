@@ -25,6 +25,11 @@ final class AppModel {
     var user: User? {
         didSet {
             guard user?.id != oldValue?.id else { return }
+            if oldValue != nil {
+                for task in artLoads.values { task.cancel() }
+                artLoads = [:]
+                ImageStore.clear()
+            }
             restorePanel()
             openDrafts()
             openCache()
@@ -256,7 +261,7 @@ final class AppModel {
     /// ПК не ответил при запуске: работают только модели телефона и их чаты (этап 8.2).
     var offline = false
     /// Чаты телефона и снимок входа на самом телефоне.
-    @ObservationIgnored let store: PhoneStore
+    @ObservationIgnored private(set) var store: PhoneStore
     /// Последние ответы ПК на диске — для запуска и первого открытия без ожидания (`WarmStart.swift`).
     @ObservationIgnored let cache: SiteCache
     /// Поток событий и загрузка списков уже запущены (`startSession`).
@@ -317,7 +322,14 @@ final class AppModel {
     init(preview: PreviewScene? = PreviewScene.current, store: PhoneStore? = nil, cache: SiteCache? = nil) {
         self.preview = preview
         self.cache = cache ?? SiteCache(root: preview == nil && store == nil ? SiteCache.defaultRoot : nil)
-        self.store = store ?? PhoneStore(folder: preview == nil ? PhoneStore.defaultFolder : nil)
+        if let store {
+            self.store = store
+        } else if preview == nil, let saved = UserDefaults.standard.string(forKey: Self.serverKey),
+                  let server = APIClient.normalize(saved) {
+            self.store = PhoneStore.open(server: server, previous: server)
+        } else {
+            self.store = PhoneStore(folder: nil)
+        }
         studio.app = self
         agent.app = self
         phone.app = self
@@ -380,23 +392,26 @@ final class AppModel {
         // Вход уже был: экраны открываются по сохранённому, а запросы уходят разом, не дожидаясь проверки входа.
         let shown = showRemembered()
         if shown { startSession(listed: false) }
+        let expected = phase
         do {
             let auth = try await api.me(known: user)
-            guard self.api === api, !shown || phase == .ready else { return }
+            guard self.api === api, phase == expected, !Task.isCancelled else { return }
             accept(auth)
             guard !shown else { return }
             await refreshChats()
+            guard self.api === api, phase == .ready else { return }
             startSession()
         } catch let error as APIError where error.status == 401 {
+            guard self.api === api, phase == expected, !Task.isCancelled else { return }
             guard !shown else {
-                if self.api === api, phase == .ready { await logout(forget: false) }
+                await logout(forget: false)
                 return
             }
             Keychain.set(nil, for: Self.tokenKey)
             api.token = nil
             phase = .needsLogin
         } catch {
-            guard self.api === api, !shown || phase == .ready else { return }
+            guard self.api === api, phase == expected, !Task.isCancelled else { return }
             // Вход на этом телефоне уже был — работаем с моделями телефона, пока ПК не ответит.
             if !enterOffline() { phase = .offline }
         }
@@ -408,8 +423,22 @@ final class AppModel {
         }
         let client = APIClient(baseURL: url)
         try await client.probe()
-        UserDefaults.standard.set(url.absoluteString, forKey: Self.serverKey)
+        try Task.checkCancellation()
+        guard phase == .needsServer else { return }
+        if serverURL != url {
+            guard phoneRuns.isEmpty, uploads.isEmpty, !syncing else {
+                throw APIError(status: 0, message: "Дождитесь окончания ответа или синхронизации сессий и повторите подключение.")
+            }
+            let next = PhoneStore.open(server: url, previous: serverURL)
+            if serverURL != nil { await logout(forget: false) }
+            store = next
+            settingsTag = nil
+            dropped = []
+        } else if user != nil {
+            await logout(forget: false)
+        }
         Keychain.set(nil, for: Self.tokenKey)
+        UserDefaults.standard.set(url.absoluteString, forKey: Self.serverKey)
         serverURL = url
         api = client
         phase = .needsLogin
@@ -418,8 +447,10 @@ final class AppModel {
     func login(username: String, password: String) async throws {
         guard let api else { throw APIError.unreachable }
         let auth = try await api.login(username: username, password: password)
+        guard self.api === api, phase == .needsLogin, !Task.isCancelled else { return }
         accept(auth)
         await refreshChats()
+        guard self.api === api, phase == .ready else { return }
         startSession()
     }
 
@@ -507,7 +538,6 @@ final class AppModel {
         threadChatID = nil
         threadCache = [:]
         recentChatIDs = []
-        artLoads = [:]
         phase = .needsLogin
     }
 

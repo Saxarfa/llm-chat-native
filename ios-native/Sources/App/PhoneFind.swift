@@ -92,7 +92,7 @@ extension AppModel {
 
     /// «Веб-поиск» этой сессии: «disabled», «auto» или «forced».
     func searchMode(_ id: String) -> String {
-        ChatConfig.text(chatMeta[id]?.overrides["searchMode"]) ?? ChatConfig.text(settings.shared["searchMode"]) ?? "auto"
+        ChatConfig.searchMode(chatMeta[id]?.overrides ?? [:], settings: settings)
     }
 
     /// Ищет в интернете, если вопросу это нужно. `first` — с какого номера идут источники; `answered` — в спорном случае искать не

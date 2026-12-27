@@ -260,6 +260,8 @@ final class DrawerMotion {
     static let shared = DrawerMotion()
     fileprivate(set) var cardCovered = false
     fileprivate(set) var menuShown = false
+    /// Шторка едет: тяжёлое в это время не строится.
+    var moving: Bool { menuShown && !cardCovered }
 
     fileprivate func set(covered: Bool, shown: Bool) {
         if cardCovered != covered { cardCovered = covered }

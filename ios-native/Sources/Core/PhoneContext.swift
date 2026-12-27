@@ -73,7 +73,9 @@ enum PhoneContext {
         let files = (message["attachments"] as? [[String: Any]]) ?? []
         let names = files.map { (($0["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }) ?? "файл" }
         if !names.isEmpty { text += "\n[Вложения: " + names.joined(separator: ", ") + "]" }
-        for art in (message["generated_images"] as? [[String: Any]]) ?? [] where (art["status"] as? String) == "done" {
+        for item in (message["generated_images"] as? [Any]) ?? [] {
+            guard let art = item as? [String: Any], art["status"] as? String == "done",
+                  let id = art["id"] as? String, !id.isEmpty else { continue }
             text += "\n[Создана картинка: \((art["prompt"] as? String) ?? "")]"
         }
         return text

@@ -473,7 +473,7 @@ enum ChatConfig {
 
         values.merge(connection(shared, serverURL: serverURL)) { _, new in new }
 
-        let mode = text(over["searchMode"]) ?? text(shared["searchMode"]) ?? "auto"
+        let mode = searchMode(over, settings: settings)
         // Qwen4 сочетает выключатель и уровни; у облачных моделей с уровнями выключателя нет.
         var thinking = true
         if ChatParameters.usesEffort(model) {
@@ -505,8 +505,17 @@ enum ChatConfig {
             "message_id": messageID,
             "attachments": attachments,
         ]
-        if let overrides { body["overrides"] = overrides }
+        // У старой сессии без своего режима запоминаем выбор при следующей отправке.
+        // nil означает, что ПК ещё не подтвердил параметры. Их по-прежнему не отправляем.
+        if var overrides {
+            overrides["searchMode"] = mode
+            body["overrides"] = overrides
+        }
         return body
+    }
+
+    static func searchMode(_ overrides: [String: Any], settings: ServerSettings) -> String {
+        text(overrides["searchMode"]) ?? text(settings.shared["searchMode"]) ?? "auto"
     }
 }
 

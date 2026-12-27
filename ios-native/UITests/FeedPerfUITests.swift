@@ -101,6 +101,25 @@ final class FeedPerfUITests: XCTestCase {
         }
     }
 
+    /// Переход между сессиями «Агента»: кадры за секунду от нажатия на строку.
+    func testAgentSwitchFrames() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview=agent", "--measure-hitches"]
+        app.launch()
+        let menu = app.buttons["Меню"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        sleep(2)
+        for title in ["Тёмная тема", "Поправить поиск по заметкам", "Тёмная тема", "График температуры"] {
+            menu.tap()
+            let row = app.buttons.matching(identifier: "agent.session").matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            sleep(1)
+            row.tap()
+            sleep(2)
+        }
+        save(element(app, "perf.report").label, as: "perf-agent-switch")
+    }
+
     /// Листание артов на сцене студии.
     func testArtFrames() {
         let app = XCUIApplication()

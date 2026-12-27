@@ -24,9 +24,11 @@ struct AgentScreen: View {
 
     private var screen: some View {
         let agent = model.agent
-        let feed = agent.folder != nil && agent.started
+        let feed = agent.folder != nil && (agent.started || agent.loading)
         return Group {
-            if feed {
+            if feed, agent.loading {
+                DelayedSpinner().transition(.identity)
+            } else if feed {
                 AgentFeedView()
                     .id(agent.session)
                     .contentShape(Rectangle())
@@ -108,7 +110,7 @@ struct AgentScreen: View {
         .sheet(item: $asked, onDismiss: { agent.question = nil }) { question in
             AgentTrustSheet(question: question)
         }
-        .task(id: agent.session) { await agent.loadSkills() }
+        .task(id: agent.ready ? agent.session : nil) { await agent.loadSkills() }
     }
 
     private var commandDialogs: some View {
@@ -162,7 +164,7 @@ struct AgentScreen: View {
         let agent = model.agent
         return HStack(spacing: 8) {
             CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
-            if agent.folder != nil, agent.started {
+            if agent.folder != nil, agent.started || agent.loading {
                 Button { onMenu() } label: {
                     Text(agent.title)
                         .font(.system(size: TextSize.body, weight: .semibold))
@@ -179,7 +181,7 @@ struct AgentScreen: View {
                 .accessibilityIdentifier("agent.sessions")
             }
             Spacer(minLength: 0)
-            if agent.folder != nil, agent.started {
+            if agent.folder != nil, agent.started || agent.loading {
                 capsule
             } else if !agent.denied {
                 Menu {

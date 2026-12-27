@@ -74,7 +74,10 @@ struct FeedArt: Identifiable, Equatable {
     }
 
     static func list(_ value: Any?) -> [FeedArt] {
-        ((value as? [[String: Any]]) ?? []).compactMap { FeedArt(json: $0) }
+        ((value as? [Any]) ?? []).compactMap { item in
+            guard let json = item as? [String: Any] else { return nil }
+            return FeedArt(json: json)
+        }
     }
 }
 
@@ -157,6 +160,12 @@ enum ImageStore {
     /// Не хватает памяти: раскодированные картинки снова соберутся из байтов.
     static func dropImages() {
         images.removeAllObjects()
+    }
+
+    /// У другого аккаунта или ПК те же идентификаторы могут обозначать другие файлы.
+    static func clear() {
+        bytes.removeAllObjects()
+        dropImages()
     }
 
     static func put(_ image: UIImage, key: String) {

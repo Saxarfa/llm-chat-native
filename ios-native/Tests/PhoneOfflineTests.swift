@@ -110,6 +110,33 @@ final class PhoneOfflineTests: XCTestCase {
     // MARK: - Хранилище
 
     @MainActor
+    func testSimilarIDsDoNotOverwriteOrRemoveEachOther() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("store-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let chats = folder.appendingPathComponent("chats")
+        try FileManager.default.createDirectory(at: chats, withIntermediateDirectories: true)
+        func chat(_ id: String) -> LocalChat {
+            LocalChat(id: id, title: id, model: "phone/qa", messages: [], overrides: [:],
+                      created: 1, serverUpdatedAt: 0, changed: 1, dirty: true)
+        }
+        let old = chats.appendingPathComponent("chat_1.json")
+        try JSONSerialization.data(withJSONObject: chat("chat/1").json).write(to: old)
+        let store = PhoneStore(folder: folder)
+        XCTAssertEqual(store.chats["chat/1"]?.title, "chat/1")
+        store.put(chat("chat_1"))
+        store.put(chat("Chat_1"))
+        let again = PhoneStore(folder: folder)
+        XCTAssertEqual(Set(again.chats.keys), ["chat/1", "chat_1", "Chat_1"])
+        again.settle("chat/1") { $0.title = "edited" }
+        again.remove("chat_1")
+        let last = PhoneStore(folder: folder)
+        XCTAssertEqual(last.chats["chat/1"]?.title, "edited")
+        XCTAssertNil(last.chats["chat_1"])
+        last.remove("chat/1")
+        XCTAssertEqual(Array(PhoneStore(folder: folder).chats.keys), ["Chat_1"])
+    }
+
+    @MainActor
     func testStoreSurvivesRestart() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("store-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: folder) }

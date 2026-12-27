@@ -13,6 +13,14 @@ final class PhoneContextTests: XCTestCase {
         }
     }
 
+    func testDamagedImageDoesNotHideTheOtherImages() {
+        let art: [String: Any] = ["id": "one", "status": "done", "prompt": "sky"]
+        let mixed: [Any] = [NSNull(), art, "bad", ["status": "done"]]
+        XCTAssertEqual(FeedArt.list(mixed).map(\.id), ["one"])
+        XCTAssertEqual(PhoneContext.text(["generated_images": mixed]), PhoneContext.text(["generated_images": [art]]))
+        XCTAssertEqual(PhoneContext.text(["content": "ok", "generated_images": art]), "ok")
+    }
+
     func testTokenEstimate() {
         XCTAssertEqual(PhoneContext.tokens(""), 1)
         XCTAssertEqual(PhoneContext.tokens(String(repeating: "а", count: 17)), 10)

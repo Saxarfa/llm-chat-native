@@ -161,17 +161,6 @@ final class StudioModel {
         return nil
     }
 
-    /// Строка состояния над лентой.
-    var status: String? {
-        if let job = pendingJob {
-            if job.status == "generating", !job.isCloud, let progress = job.progress {
-                return "\(job.statusText) · \(progress)%"
-            }
-            return job.statusText
-        }
-        return loop ? "Цикл включён" : nil
-    }
-
     var lastError: String? {
         syncError ?? error ?? (problem.flatMap { draft.prompt.isEmpty ? nil : $0 }) ?? jobs.first?.error
     }
@@ -988,6 +977,7 @@ final class StudioModel {
 
     /// Миниатюра для ленты и истории (320 px).
     func thumbnail(_ id: String) async -> UIImage? {
+        let owner = session
         let key = "art:\(id):t"
         if let ready = ImageStore.image(key) { return ready }
         guard let data = try? await app?.storedPicture("art-\(id)-t", {
@@ -997,6 +987,7 @@ final class StudioModel {
             guard let decoded = UIImage(data: data) else { return nil }
             return decoded.preparingForDisplay() ?? decoded
         }.value
+        guard owner == session, !Task.isCancelled else { return nil }
         if let image { ImageStore.put(image, key: key) }
         return image
     }
@@ -1076,7 +1067,7 @@ final class StudioModel {
         jobs.insert(job, at: 0)
         selectedID = nil
         Task {
-            // ~3.6 с: автотест успевает увидеть «Создаю арт» (стеклу iOS 26 нужно время «успокоиться»).
+            // ~3.6 с: автотест успевает увидеть плитку в очереди (стеклу iOS 26 нужно время «успокоиться»).
             for step in 1...4 {
                 try? await Task.sleep(nanoseconds: 900_000_000)
                 replace(job.id) { $0.progress = step * 25 }

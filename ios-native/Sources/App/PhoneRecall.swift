@@ -7,8 +7,11 @@ extension AppModel {
 
     /// Обновляет копию памяти с ПК и отправляет туда то, что просили запомнить или забыть без связи.
     func refreshPhoneMemory() async {
-        guard preview == nil, !offline, let api else { return }
+        guard preview == nil, !offline, let api, let owner = user?.id else { return }
+        let store = self.store
+        func current() -> Bool { self.api === api && user?.id == owner && self.store === store }
         for item in store.pendingFacts {
+            guard current() else { return }
             do {
                 switch item {
                 case .add(let text):
@@ -22,9 +25,10 @@ extension AppModel {
                 // Нет связи или ПК сломался — уйдёт в другой раз.
                 return
             }
+            guard current() else { return }
             store.sent(item)
         }
-        guard let json = try? await api.json("/api/memory") else { return }
+        guard let json = try? await api.json("/api/memory"), current() else { return }
         store.saveMemory(json)
     }
 

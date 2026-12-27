@@ -41,6 +41,9 @@ enum Theme {
     /// Луна и волна Selene — `--moon-light` и `--moon-wave` сайта.
     static let moon = dynamic(dark: 0xECE4D2, light: 0xD3A64F)
     static let wave = dynamic(dark: 0xD9B264, light: 0xB98A35)
+    /// Точки сцены сжатия — `--gravity-1…4` сайта.
+    static let gravity = [dynamic(dark: 0x519CED, light: 0x1F69C2), dynamic(dark: 0x4CB592, light: 0x157E63),
+                          dynamic(dark: 0xE0795B, light: 0xB9522F), dynamic(dark: 0x9A93E6, light: 0x5B52C4)]
     /// Метка «API» у модели по ключу — `--theme-text-amber` сайта.
     static let amber = dynamic(dark: 0xD9A94F, light: 0x8A5A0B)
     /// Синий акцент, как в настройках iOS: переключатели, галочки выбора, выбранная плитка.

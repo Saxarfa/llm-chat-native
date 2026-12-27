@@ -194,6 +194,20 @@ final class SessionSafetyTests: XCTestCase {
                            serverURL: nil, message: "", messageID: "")
     }
 
+    func testSearchDefaultStaysWithTheQuestion() {
+        var settings = ServerSettings()
+        settings.shared["searchMode"] = "forced"
+        let first = payload([:], settings: settings)
+        let saved = ChatConfig.dict(first["overrides"])
+        XCTAssertEqual(saved["searchMode"] as? String, "forced")
+        settings.shared["searchMode"] = "disabled"
+        XCTAssertEqual(payload(saved, settings: settings)["search_mode"] as? String, "forced")
+        XCTAssertEqual(payload(actor, settings: settings)["search_mode"] as? String, "disabled")
+        let unchecked = ChatConfig.payload(chatID: "c", model: model, settings: settings, overrides: nil, branch: "main",
+                                           serverURL: nil, message: "QA", messageID: "q")
+        XCTAssertNil(unchecked["overrides"])
+    }
+
     func testActorKeepsRole() {
         XCTAssertEqual(payload(actor)["system_prompt"] as? String, "Ты — капитан.")
         XCTAssertEqual((payload(actor)["settings"] as? [String: Any])?["reasoning_strength"] as? String, "high")

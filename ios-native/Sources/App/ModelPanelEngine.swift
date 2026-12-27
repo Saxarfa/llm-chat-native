@@ -15,6 +15,45 @@ extension AppModel {
         chatShelf = ModelShelf(picked: panelKey.flatMap { defaults.stringArray(forKey: $0 + ".mine") })
         agentShelf = ModelShelf(picked: panelKey.flatMap { defaults.stringArray(forKey: $0 + ".agent") })
         agentRecent = panelKey.flatMap { defaults.stringArray(forKey: $0 + ".agentRecent") } ?? []
+        let saved = panelKey.flatMap { defaults.dictionary(forKey: $0 + ".agentDefault") as? [String: String] }
+        agent.preferred = saved?["model"].map { AgentModel.Preferred(model: $0, effort: saved?["effort"] ?? "") }
+    }
+
+    // MARK: - Модель по умолчанию
+
+    /// Новые сессии «Агента» начинаются с неё; `nil` — с последней выбранной.
+    func saveAgentDefault(_ choice: AgentModel.Preferred?) {
+        agent.preferred = choice
+        guard let panelKey else { return }
+        let key = panelKey + ".agentDefault"
+        if let choice { UserDefaults.standard.set(["model": choice.model, "effort": choice.effort], forKey: key) }
+        else { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    /// Открытая модель со своим уровнем уже стоит по умолчанию. Уровень, выбранный только для этой сессии, — ещё нет.
+    var isDefaultChoice: Bool { settings.usualModel == activeModelID && (panelChoice == nil || panelChoice?.level == savedLevel(activeModelID)) }
+
+    /// Модель новых сессий чата и её уровень рассуждений.
+    var defaultChoiceName: String {
+        let id = settings.usualModel, level = savedLevel(id)
+        return [settings.modelName(id), panelLevels(id).first { $0.value == level }?.label ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func savedLevel(_ id: String) -> String {
+        let config = modelConfig(id)
+        if case .levels? = settings.reasoning(id) { return ChatParameters.level(id, config: config) }
+        return (config["thinking"] as? Bool ?? true) ? "on" : "off"
+    }
+
+    /// Та же настройка аккаунта, что «По умолчанию» на сайте. Уровень хранится в параметрах модели.
+    func makeDefault() async {
+        let id = activeModelID
+        guard !PhoneModelID.isPhone(id) else { return }
+        if let level = panelChoice?.level {
+            if case .levels? = settings.reasoning(id) { await setModelValue("reasoning_strength", level, model: id) }
+            else { await setModelValue("thinking", level == "on", model: id) }
+        }
+        _ = await saveShared(["model": id])
     }
 
     /// «Мои модели» чата или «Агента»; `nil` — вернуть подобранный список.

@@ -248,7 +248,8 @@ private struct EdgeToEdgeRow: ViewModifier {
     }
 }
 
-/// На сцене — выбранный или последний арт, ход генерации — в строке под ним.
+/// На сцене — выбранный или последний арт. Ход генерации показывает плитка в ленте, строки с подписью нет
+/// (просьба пользователя 28.12.2026).
 private struct StudioStage: View {
     @Environment(AppModel.self) private var model
     /// Открыть арт на весь экран — из его места на сцене.
@@ -264,40 +265,36 @@ private struct StudioStage: View {
     private var studio: StudioModel { model.studio }
 
     var body: some View {
-        VStack(spacing: 10) {
-            ZStack {
-                Color.clear
-                if let selected = studio.selected {
-                    StudioPager(ids: studio.sceneJobs.map(\.id), selected: selected.id, app: model, onSettle: { id in
-                        if let job = studio.sceneJobs.first(where: { $0.id == id }) { studio.selectNeighbor(job) }
-                    }, onMove: { moving = $0 }, onPicture: { _, image in
-                        if picture !== image { picture = image }
-                    }, onOpen: { origin in
-                        guard !DrawerSwipe.blocksTaps else { return }
-                        onOpen(origin)
-                    })
-                    .overlay { artButtons(selected) }
-                } else if studio.pendingJob != nil {
-                    GenerationAura()
-                        .transition(.opacity)
-                } else {
-                    empty
-                        .transition(.opacity)
-                }
+        ZStack {
+            Color.clear
+            if let selected = studio.selected {
+                StudioPager(ids: studio.sceneJobs.map(\.id), selected: selected.id, app: model, onSettle: { id in
+                    if let job = studio.sceneJobs.first(where: { $0.id == id }) { studio.selectNeighbor(job) }
+                }, onMove: { moving = $0 }, onPicture: { _, image in
+                    if picture !== image { picture = image }
+                }, onOpen: { origin in
+                    guard !DrawerSwipe.blocksTaps else { return }
+                    onOpen(origin)
+                })
+                .overlay { artButtons(selected) }
+            } else if studio.pendingJob != nil {
+                GenerationAura()
+                    .transition(.opacity)
+            } else {
+                empty
+                    .transition(.opacity)
             }
-            .animation(.easeOut(duration: 0.35), value: studio.pendingJob != nil)
-            .clipShape(RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
-            .contentShape(Rectangle())
-            .modifier(DrawerFreeZone(leadingGap: 36))
-            // В долгом нажатии остаются дополнительные действия.
-            .contextMenu { artMenu }
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("studio.canvas")
-            .accessibilityLabel(studio.selected == nil ? "Пустая сцена" : "Открыть арт на весь экран")
-            .accessibilityAddTraits(studio.selected == nil ? [] : .isButton)
-
-            if studio.status != nil || studio.pendingJob != nil { tools }
         }
+        .animation(.easeOut(duration: 0.35), value: studio.pendingJob != nil)
+        .clipShape(RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
+        .contentShape(Rectangle())
+        .modifier(DrawerFreeZone(leadingGap: 36))
+        // В долгом нажатии остаются дополнительные действия.
+        .contextMenu { artMenu }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("studio.canvas")
+        .accessibilityLabel(studio.selected == nil ? "Пустая сцена" : "Открыть арт на весь экран")
+        .accessibilityAddTraits(studio.selected == nil ? [] : .isButton)
         .padding(.horizontal, 16)
         .padding(.top, 4)
         .preference(key: StudioLight.self, value: studio.selected == nil ? nil : light)
@@ -409,42 +406,6 @@ private struct StudioStage: View {
         }
         .padding(24)
     }
-
-    private var tools: some View {
-        HStack(spacing: 8) {
-            if let status = studio.status {
-                HStack(spacing: 6) {
-                    // Идёт работа — как все статусы: Луна и волна (18.11.2026).
-                    if studio.pendingJob != nil {
-                        MoonIndicator(size: 16)
-                        WaveText(text: status, size: 13, weight: .medium)
-                    } else {
-                        Circle().fill(Theme.muted).frame(width: 6, height: 6)
-                        Text(status)
-                            .font(.system(size: TextSize.caption, weight: .medium).monospacedDigit())
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(Theme.fill, in: Capsule())
-                .accessibilityIdentifier("studio.status")
-                .transition(.opacity)
-            }
-            if studio.pendingJob != nil, !studio.loop {
-                // «Создать» теперь ставит новые арты в очередь, поэтому идущий останавливается здесь.
-                SmallIconButton(symbol: "stop.fill", label: "Остановить генерацию") {
-                    Task { await studio.stop() }
-                }
-                .accessibilityIdentifier("studio.stop")
-                .transition(.opacity)
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(height: 36)
-        .animation(.easeOut(duration: 0.2), value: studio.status)
-    }
-
 }
 
 /// Следит за сменой арта отдельно от экрана: сам экран от неё не пересчитывается.
@@ -491,28 +452,12 @@ private struct StudioFilmstrip: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 8) {
-                    ForEach(studio.activeJobs) { job in
-                        QueueTile(job: job, isCurrent: job.id == currentID && job.status != "queued")
-                            .id(job.id)
-                            .transition(.scale(scale: 0.6).combined(with: .opacity))
-                    }
-                    ForEach(studio.completed.prefix(30)) { job in
-                        Button {
-                            studio.select(job)
-                        } label: {
-                            StudioThumb(id: job.id)
-                                .frame(width: 48, height: 48)
-                                .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: Radius.small, style: .continuous)
-                                        .strokeBorder(job.id == studio.selected?.id ? Theme.ink : Color.clear, lineWidth: 2)
-                                )
-                        }
-                        .buttonStyle(PressScaleStyle())
-                        .id(job.id)
-                        .accessibilityLabel("Арт \(job.prompt.prefix(40))")
-                        .accessibilityAddTraits(job.id == studio.selected?.id ? .isSelected : [])
-                        .accessibilityIdentifier("studio.thumb.strip")
+                    // Список один: готовый арт остаётся той же плиткой, меняется только её вид. С двумя списками под одним
+                    // номером SwiftUI оставлял на месте готового арта пустую плитку очереди с крестиком.
+                    ForEach(studio.activeJobs + studio.completed.prefix(30)) { job in
+                        StripTile(job: job, isCurrent: job.id == currentID && job.status != "queued",
+                                  isSelected: job.id == studio.selected?.id)
+                            .transition(.asymmetric(insertion: .scale(scale: 0.6).combined(with: .opacity), removal: .identity))
                     }
                     // Сравнение закрывает ряд, как на сайте.
                     if studio.completed.count > 1 {
@@ -534,7 +479,42 @@ private struct StudioFilmstrip: View {
     }
 }
 
-/// Рамка связывает текущую плитку со статусом под сценой, часы обозначают ожидание.
+/// Плитка ленты: пока арт создаётся — место в очереди, затем сам арт.
+private struct StripTile: View {
+    @Environment(AppModel.self) private var model
+    let job: StudioJob
+    let isCurrent: Bool
+    let isSelected: Bool
+
+    var body: some View {
+        ZStack {
+            if job.isActive {
+                QueueTile(job: job, isCurrent: isCurrent)
+                    .transition(.identity)
+            } else {
+                Button {
+                    model.studio.select(job)
+                } label: {
+                    StudioThumb(id: job.id)
+                        .frame(width: 48, height: 48)
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Radius.small, style: .continuous)
+                                .strokeBorder(isSelected ? Theme.ink : Color.clear, lineWidth: 2)
+                        )
+                }
+                .buttonStyle(PressScaleStyle())
+                .accessibilityLabel("Арт \(job.prompt.prefix(40))")
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .accessibilityIdentifier("studio.thumb.strip")
+                .transition(.identity)
+            }
+        }
+        .frame(width: 48, height: 48)
+    }
+}
+
+/// Рамка отмечает арт, который создаётся сейчас, часы — ожидание.
 private struct QueueTile: View {
     @Environment(AppModel.self) private var model
     let job: StudioJob

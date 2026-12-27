@@ -164,18 +164,17 @@ final class StudioDataTests: XCTestCase {
         XCTAssertEqual(studio.activeJobs.map(\.id), ["r", "w"])
         XCTAssertEqual(studio.pendingJob?.id, "r", "идёт тот, что не ждёт в очереди")
         XCTAssertFalse(studio.queueFull)
-        XCTAssertEqual(studio.status, "Создаю арт · 64%")
 
         var preparing = StudioJob(id: "prep")
         preparing.status = "preparing"
         studio.jobs = [preparing, waiting, running]
         XCTAssertEqual(studio.pendingJob?.id, running.id)
-        running.progress = nil
-        studio.jobs = [running]
-        XCTAssertEqual(studio.status, "Создаю арт")
-        waiting.progress = 100
-        studio.jobs = [waiting]
-        XCTAssertEqual(studio.status, "В очереди")
+        // Готовый арт уходит из очереди в готовые под тем же номером: в ленте это одна плитка.
+        running.status = "done"
+        running.images = 1
+        studio.jobs = [waiting, running]
+        XCTAssertEqual(studio.activeJobs.map(\.id), ["w"])
+        XCTAssertEqual(studio.completed.map(\.id), ["r"])
     }
 
     // MARK: - FLUX 3 Klein

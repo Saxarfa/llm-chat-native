@@ -137,10 +137,13 @@ extension AppModel {
 
     /// Картинка, которая не меняется: с диска (`SiteCache`), а если её там нет — с ПК.
     func storedPicture(_ key: String, _ load: (APIClient) async throws -> Data) async throws -> Data {
-        let cache = cache, name = SiteCache.picture(key)
-        if let saved = await Task.detached(priority: .userInitiated, operation: { cache.data(name) }).value { return saved }
-        guard let api else { throw APIError.unreachable }
-        let data = try await load(api)
+        let cache = cache, name = SiteCache.picture(key), source = api, account = user?.id
+        let saved = await Task.detached(priority: .userInitiated, operation: { cache.data(name) }).value
+        guard api === source, user?.id == account, !Task.isCancelled else { throw CancellationError() }
+        if let saved { return saved }
+        guard let source else { throw APIError.unreachable }
+        let data = try await load(source)
+        guard api === source, user?.id == account, !Task.isCancelled else { throw CancellationError() }
         if ImageStore.fileExtension(data) != nil { cache.put(data, as: name) }
         return data
     }
@@ -156,6 +159,7 @@ extension AppModel {
         if let running = artLoads[key] { return try await running.value }
         let path = "/api/images/\(APIClient.pathSafe(id))/image/0" + (small ? "?preview=true&preview_size=960" : "")
         let load = Task { () throws -> UIImage in
+            try Task.checkCancellation()
             let data: Data
             if small {
                 data = try await storedPicture("art-\(id)-p") { try await $0.data(path) }
@@ -168,12 +172,13 @@ extension AppModel {
                 guard let decoded = UIImage(data: data) else { return nil }
                 return decoded.preparingForDisplay() ?? decoded
             }.value
+            try Task.checkCancellation()
             guard let image else { throw APIError(status: 415, message: "Файл арта не читается.") }
             ImageStore.put(image, key: key)
             return image
         }
         artLoads[key] = load
-        defer { artLoads[key] = nil }
+        defer { if artLoads[key] == load { artLoads[key] = nil } }
         return try await load.value
     }
 
@@ -196,20 +201,21 @@ extension AppModel {
     // MARK: - Видео прежних ответов
 
     /// Где лежит скачанный ролик: папка кэшей, система чистит её сама при нехватке места.
-    nonisolated static func videoURL(_ id: String) -> URL {
+    private func videoURL(_ id: String) -> URL {
         let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("omni", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let safe = id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
-        return folder.appendingPathComponent(safe + ".mp4")
+        let key = PhoneContext.sha("\(serverURL?.absoluteString ?? "")\n\(user?.id ?? 0)\n\(id)")
+        return folder.appendingPathComponent("~" + key + ".mp4")
     }
 
     /// Скачивает ролик, если его ещё нет на телефоне, и готовит первый кадр для ленты.
     func videoFile(_ id: String) async throws -> URL {
-        let target = Self.videoURL(id)
+        let target = videoURL(id)
         if FileManager.default.fileExists(atPath: target.path) { return target }
         guard let api else { throw APIError.unreachable }
         try await api.download("/api/images/nano/videos/\(APIClient.pathSafe(id))/0", to: target)
+        guard self.api === api, target == videoURL(id) else { throw CancellationError() }
         _ = await videoPoster(id)
         return target
     }
@@ -218,12 +224,12 @@ extension AppModel {
     func videoPoster(_ id: String) async -> UIImage? {
         let key = "video:\(id):poster"
         if let ready = ImageStore.image(key) { return ready }
-        let file = Self.videoURL(id)
+        let file = videoURL(id)
         guard FileManager.default.fileExists(atPath: file.path) else { return nil }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 960, height: 960)
-        guard let frame = try? await generator.image(at: .zero).image else { return nil }
+        guard let frame = try? await generator.image(at: .zero).image, file == videoURL(id), !Task.isCancelled else { return nil }
         let image = UIImage(cgImage: frame)
         ImageStore.put(image, key: key)
         return image
@@ -258,8 +264,10 @@ extension AppModel {
         if onlyHere { return }
         do {
             _ = try await api.json("/api/chats/\(APIClient.pathSafe(chat.id))/metadata", method: "PATCH", body: body)
+            guard self.api === api else { return }
             meetServer(chat.id, title: body["title"] as? String, model: nil)
         } catch {
+            guard self.api === api else { return }
             if let position = chats.firstIndex(where: { $0.id == chat.id }) { chats[position] = previous }
             keep(previous)
             chatsNotice = (error as? APIError)?.message ?? "Не удалось изменить сессию."

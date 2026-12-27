@@ -43,6 +43,22 @@ final class WarmStartTests: XCTestCase {
         XCTAssertNil(off.json("folders"))
     }
 
+    func testCacheSeparatesSimilarAndLongKeys() {
+        let cache = SiteCache(root: folder())
+        cache.open("a")
+        defer { cache.clear(); cache.flush() }
+        let ids = ["chat/1", "chat_1", "CHAT_1", String(repeating: "д", count: 300)]
+        for (number, id) in ids.enumerated() {
+            cache.put(["n": number], as: SiteCache.chat(id))
+            cache.put(["n": -number], as: SiteCache.picture(id))
+        }
+        cache.flush()
+        for (number, id) in ids.enumerated() {
+            XCTAssertEqual(cache.json(SiteCache.chat(id))?["n"] as? Int, number)
+            XCTAssertEqual(cache.json(SiteCache.picture(id))?["n"] as? Int, -number)
+        }
+    }
+
     func testTrimKeepsNewest() throws {
         let root = folder()
         let cache = SiteCache(root: root)
@@ -75,6 +91,57 @@ final class WarmStartTests: XCTestCase {
         app.user = try JSONDecoder().decode(User.self, from: Data(#"{"id":1,"username":"u"}"#.utf8))
         app.chats = [ChatSummary(id: "c1", title: "Сессия", modelID: "qwen")]
         return (app, server)
+    }
+
+    @MainActor
+    func testWrongChatOnDiskIsNotShown() async throws {
+        let cache = SiteCache(root: folder())
+        defer { cache.clear(); cache.flush() }
+        let (app, _) = try app(cache) { _, _, _ in [:] }
+        var other = chat("ответ")
+        other["id"] = "other"
+        cache.put(["tag": "t", "chat": other], as: SiteCache.chat("c1"))
+        cache.flush()
+        app.activeChatID = "c1"
+        let shown = await app.showSaved("c1")
+        XCTAssertFalse(shown)
+        XCTAssertNil(app.rawChats["c1"])
+    }
+
+    @MainActor
+    func testLatePictureIsNotCachedForAnotherComputer() async throws {
+        let cache = SiteCache(root: folder())
+        defer { cache.clear(); cache.flush() }
+        let (app, _) = try app(cache) { _, _, _ in [:] }
+        let next = StubServer { _, _, _ in [:] }
+        do {
+            _ = try await app.storedPicture("a") { _ in
+                app.api = next.api
+                cache.open("other")
+                return Data([0x89, 0x50, 0x4E, 0x47])
+            }
+            XCTFail("Запоздавшая картинка не должна попасть на экран")
+        } catch is CancellationError {}
+        cache.flush()
+        XCTAssertNil(cache.data(SiteCache.picture("a")))
+    }
+
+    @MainActor
+    func testLateUnauthorizedResponseDoesNotLogOutANewComputer() async throws {
+        let cache = SiteCache(root: nil)
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil), cache: cache)
+        let current = StubServer { _, _, _ in [:] }
+        let old = StubServer { [weak app] _, _, _ in
+            app?.api = current.api
+            app?.phase = .ready
+            throw APIError(status: 401, message: "QA")
+        }
+        app.api = old.api
+        app.phase = .offline
+        await app.restoreSession()
+        XCTAssertTrue(app.api === current.api)
+        XCTAssertEqual(app.phase, .ready)
+        XCTAssertNotNil(current.api.token)
     }
 
     /// Сессия открывается с диска, а ПК отвечает на её метку «без изменений» — вся переписка второй раз не едет.

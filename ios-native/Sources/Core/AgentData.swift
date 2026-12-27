@@ -401,6 +401,12 @@ enum AgentBlock: Equatable, Identifiable {
     }
 }
 
+struct AgentCompaction: Equatable {
+    var before: Int?
+    var after: Int?
+    var auto = false
+}
+
 /// Сессия, собранная из обновлений: снимок заменяет всё, дальше элементы добавляются или заменяются целиком.
 struct AgentFeed {
     static let outputKept = 20_000
@@ -422,7 +428,36 @@ struct AgentFeed {
     private(set) var running: [String] = []
     /// Последнее обновление начало ответ сначала: прежние слова на экране уже не дописываются.
     private(set) var restarted = false
+    /// Замеры контекста из журнала: сколько частей ленты было и сколько токенов занято.
+    private(set) var samples: [(offset: Int, total: Int)] = []
     private var places: [String: Int] = [:]
+
+    init() {}
+
+    /// Пустая страница сессии, которую ещё не прислали. Модель и список идущих сессий остаются прежними до её снимка.
+    init(waiting session: String, in folder: String, after previous: AgentFeed) {
+        var status = previous.status ?? AgentStatus(nil)
+        (status.session, status.folder) = (session, folder)
+        (status.branch, status.parent, status.used, status.parts) = (nil, nil, 0, [:])
+        self.status = status
+        running = previous.running
+        rest()
+    }
+
+    /// В копии ничего не идёт: ход, вопрос и очередь покажет только живая связь.
+    mutating func rest() {
+        status?.busy = false
+        status?.compacting = false
+        status?.queued = []
+        status?.jobs = []
+        status?.undoTurn = nil
+        card = nil
+        outputs = [:]
+        live = ""
+        thinking = false
+        error = nil
+        restarted = false
+    }
 
     mutating func apply(_ update: [String: Any], now: Date = Date()) {
         let kind = update["type"] as? String
@@ -434,6 +469,7 @@ struct AgentFeed {
             items = []
             places = [:]
             put(AgentItem.list(update["items"]))
+            samples = Self.samples(update["contextSamples"])
             status = AgentStatus(update["status"])
             card = AgentCard(update["card"])
             outputs = update["outputs"] as? [String: String] ?? [:]
@@ -445,6 +481,7 @@ struct AgentFeed {
         case "items":
             let list = AgentItem.list(update["items"])
             put(list)
+            samples += Self.samples(update["contextSamples"])
             for item in list where item.isCall && !["run", "wait", "ask"].contains(item.state) { outputs[item.id] = nil }
             restarted = list.contains(where: Self.startedOver)
             // Ответ, который писался, пришёл целиком или запрошен заново.
@@ -475,6 +512,24 @@ struct AgentFeed {
                 items.append(item)
             }
         }
+    }
+
+    private static func samples(_ raw: Any?) -> [(offset: Int, total: Int)] {
+        ((raw as? [[String: Any]]) ?? []).compactMap { item in
+            guard let offset = AgentText.int(item["offset"]), let total = AgentText.int(item["total"]) else { return nil }
+            return (offset, total)
+        }
+    }
+
+    /// Итог сжатия (`compactionAt` сайта): размер до него и после, и само ли оно началось. «После» известно со следующего ответа.
+    func compaction(_ id: String) -> AgentCompaction {
+        guard let place = places[id], items.indices.contains(place) else { return AgentCompaction() }
+        let next = items[(place + 1)...].firstIndex { $0.kind == "summary" }
+        // `/compact` — свой ход: перед ним прошлый уже закончен. Автосжатие случается посреди хода.
+        let previous = items[..<place].last { $0.kind != "note" && $0.kind != "findings" }
+        return AgentCompaction(before: samples.last { $0.offset <= place }?.total,
+                               after: samples.first { sample in sample.offset > place && next.map { sample.offset <= $0 } ?? true }?.total,
+                               auto: previous.map { $0.kind != "end" && $0.kind != "summary" } ?? false)
     }
 
     /// Человек или модель уже что-то сказали.
@@ -563,6 +618,12 @@ enum AgentText {
     static let efforts = ["low": "Низкий", "medium": "Средний", "high": "Высокий", "xhigh": "Очень высокий", "max": "Максимальный", "ultra": "Ультра"]
 
     static func int(_ raw: Any?) -> Int? { (raw as? NSNumber)?.intValue }
+
+    /// «11 с», «2 мин 05 с» — как `clock` сайта.
+    static func clock(_ seconds: TimeInterval) -> String {
+        let all = max(0, Int(seconds)), rest = all % 60
+        return all < 60 ? "\(all) с" : "\(all / 60) мин \(rest < 10 ? "0" : "")\(rest) с"
+    }
 
     static func fileName(_ path: String) -> String {
         path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? path

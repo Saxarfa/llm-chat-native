@@ -112,7 +112,7 @@ extension AppModel {
 
     /// Веб-поиск этого чата: «disabled», «auto» или «forced».
     var activeSearchMode: String {
-        ChatConfig.text(activeOverrides["searchMode"]) ?? ChatConfig.text(settings.shared["searchMode"]) ?? "auto"
+        ChatConfig.searchMode(activeOverrides, settings: settings)
     }
 
     func setSearchMode(_ mode: String) async {

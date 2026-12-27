@@ -3,6 +3,54 @@ import XCTest
 
 /// Чужие данные не вредят: служебные метки в тексте страниц и файлов, подмена адреса, ключи в файлах, испорченные модели.
 final class PhoneSafetyTests: XCTestCase {
+    @MainActor
+    func testServerSwitchKeepsUnsentChatsMemoryAndSettingsWithTheirComputer() throws {
+        let name = "phone-scope-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let root = dir.appendingPathComponent("PhoneChats", isDirectory: true)
+        var box: [String: String] = [:]
+        let secrets = SecretBox(get: { box[$0] }, set: { box[$1] = $0 })
+        let a = try XCTUnwrap(URL(string: "https://pc.test/one"))
+        let b = try XCTUnwrap(URL(string: "https://pc.test/two"))
+        let user = User(id: 1, username: "qa", avatar: nil, displayName: "QA")
+        func open(_ server: URL, after previous: URL) -> PhoneStore {
+            PhoneStore.open(server: server, previous: previous, root: root, defaults: defaults, secrets: secrets)
+        }
+        func save(_ store: PhoneStore, _ label: String) {
+            store.saveSession(user: user, settings: ["settings": ["tavilyApiKey": label]])
+            store.put(LocalChat(id: "same", title: label, model: "phone/qa", messages: [], overrides: [:],
+                                created: 1, serverUpdatedAt: 0, changed: 1, dirty: true))
+            store.queue(.add(label))
+        }
+        func check(_ store: PhoneStore, _ label: String) {
+            XCTAssertEqual(store.dirty.map(\.title), [label])
+            XCTAssertEqual(store.pendingFacts, [.add(label)])
+            XCTAssertEqual(ChatConfig.dict(store.loadSession()?.settings["settings"])["tavilyApiKey"] as? String, label)
+        }
+        save(PhoneStore(folder: root, secrets: secrets), "a")
+        let first = open(a, after: a)
+        check(first, "a")
+        let second = open(b, after: a)
+        let legacy = "pc.test-0-1"
+        XCTAssertEqual(first.accountFolder(legacy, userID: 1), legacy)
+        XCTAssertNotEqual(first.accountFolder(legacy, userID: 1), second.accountFolder(legacy, userID: 1))
+        XCTAssertNotEqual(second.accountFolder(legacy, userID: 1), second.accountFolder(legacy, userID: 2))
+        let long = String(repeating: "ю", count: 300)
+        for store in [first, second] { XCTAssertLessThan(store.accountFolder(long, userID: 1).utf8.count, 255) }
+        XCTAssertNil(second.loadSession())
+        XCTAssertEqual(second.unsent, 0)
+        save(second, "b")
+        check(open(b, after: b), "b")
+        check(open(a, after: b), "a")
+        second.clear()
+        check(open(a, after: a), "a")
+    }
+
     // MARK: - Служебные метки
 
     /// Ни одна метка не остаётся служебной, где бы она ни стояла.

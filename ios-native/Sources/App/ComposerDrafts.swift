@@ -277,7 +277,8 @@ extension AppModel {
             drafts.open(nil)
             return
         }
-        drafts.open("\(serverURL.host ?? "")-\(serverURL.port ?? 0)-\(user.id)", root: root)
+        let legacy = "\(serverURL.host ?? "")-\(serverURL.port ?? 0)-\(user.id)"
+        drafts.open(store.accountFolder(legacy, userID: user.id), root: root)
         restoreQuestions()
     }
 }

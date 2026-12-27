@@ -289,19 +289,6 @@ struct StudioJob: Identifiable, Equatable {
     var isActive: Bool { ["queued", "preparing", "generating"].contains(status) }
     var isDone: Bool { status == "done" && images > 0 }
     var isCloud: Bool { provider == "aistudio" || provider == "openai" || model.hasPrefix("aistudio/") }
-
-    /// Подпись хода работы, как в мобильной студии сайта.
-    var statusText: String {
-        if operation == "upscale", status == "generating" { return "Увеличиваю арт" }
-        switch status {
-        case "queued": return "В очереди"
-        case "preparing": return "Подготовка"
-        case "generating": return "Создаю арт"
-        case "error": return "Ошибка"
-        case "cancelled": return "Остановлено"
-        default: return "Генерация"
-        }
-    }
 }
 
 /// Состояние ComfyUI и списки для выбора (`/api/images/config`).

@@ -195,6 +195,44 @@ final class AgentUITests: XCTestCase {
         XCTAssertTrue(picture.isHittable)
     }
 
+    /// Сжатие контекста: сцена, затем на её месте черта с итогом.
+    func testCompactionScene() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview=agent", "--sample-compaction"]
+        app.launch()
+        XCTAssertTrue(element(app, "agent.squeezing").waitForExistence(timeout: 8))
+        sleep(1)
+        snap("ui-agent-squeezing")
+        let line = element(app, "agent.summary")
+        XCTAssertTrue(line.waitForExistence(timeout: 20))
+        snap("ui-agent-squeeze-end")
+        sleep(3)
+        XCTAssertFalse(element(app, "agent.squeezing").exists)
+        snap("ui-agent-squeezed")
+        line.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "слова ищутся по отдельности")).firstMatch.waitForExistence(timeout: 5))
+        snap("ui-agent-squeezed-open")
+    }
+
+    /// Нажатая сессия открывается сразу: её название, затем лента, а возврат в прежнюю не ждёт.
+    func testSwitchSession() {
+        let app = launch("agent")
+        let menu = app.buttons["Меню"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        for (title, words) in [("Тёмная тема", "Вопрос 24"), ("Поправить поиск по заметкам", "Добавь подсветку найденного")] {
+            sleep(1)
+            menu.tap()
+            let row = app.buttons.matching(identifier: "agent.session").matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            sleep(1)
+            row.tap()
+            XCTAssertTrue(app.staticTexts[words].waitForExistence(timeout: 5), title)
+            sleep(1)
+            snap("ui-agent-switch-" + (title == "Тёмная тема" ? "1" : "2"))
+            XCTAssertTrue(element(app, "agent.sessions").label.contains(title))
+        }
+    }
+
     func testSessionsSheet() {
         let app = launch("agentSessions")
         XCTAssertTrue(app.staticTexts["Тёмная тема"].waitForExistence(timeout: 10))

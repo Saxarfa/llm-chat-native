@@ -115,7 +115,7 @@ final class StudioUITests: XCTestCase {
         let value = prompt.value as? String ?? ""
         XCTAssertTrue(value.hasPrefix(original))
         XCTAssertTrue(value.contains("Italian Riviera"))
-        XCTAssertFalse(element(app, "studio.stop").exists)
+        XCTAssertFalse(app.buttons["Остановить генерацию"].exists)
     }
 
     func testPromptCaret() {
@@ -183,15 +183,17 @@ final class StudioUITests: XCTestCase {
 
         let create = element(app, "studio.create")
         XCTAssertTrue(create.isEnabled)
+        let thumbs = app.buttons.matching(identifier: "studio.thumb.strip")
+        let before = thumbs.element(boundBy: 0).label
         create.tap()
-        let status = text(app, beginsWith: "Создаю арт")
-        XCTAssertTrue(status.waitForExistence(timeout: 5))
-        let canvas = element(app, "studio.canvas")
-        XCTAssertGreaterThanOrEqual(status.frame.minY, canvas.frame.maxY - 1, "статус должен быть под артом")
-        XCTAssertFalse(canvas.descendants(matching: .any)
-            .matching(NSPredicate(format: "label BEGINSWITH %@", "Создаю арт")).firstMatch.exists)
+        let stop = app.buttons["Остановить генерацию"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 5), "плитка идущего арта в ленте")
+        XCTAssertFalse(text(app, beginsWith: "Создаю арт").exists, "строки состояния нет")
         snap("ui-04-generating")
-        wait(create, "label CONTAINS 'Создать'", timeout: 15)
+        // Готовый арт встаёт на место своей плитки: пустая с крестиком не остаётся (замечание 28.12.2026).
+        wait(stop, "exists == false", timeout: 15)
+        wait(thumbs.element(boundBy: 0), "selected == true")
+        XCTAssertNotEqual(thumbs.element(boundBy: 0).label, before, "первым в ленте стоит новый арт")
         sleep(1)
         snap("ui-05-done")
     }

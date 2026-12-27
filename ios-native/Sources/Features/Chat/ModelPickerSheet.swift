@@ -128,6 +128,7 @@ struct ModelPickerSheet: View {
                         } else if layout.visibleKinds.isDisjoint(with: [.other, .phone]) {
                             SettingsCard { managePhone }
                         }
+                        if !blocks.contains(where: { $0.kind == .reasoning }) { defaultCard }
                         if !model.offline {
                             SettingsCard {
                                 navRow(title: "Актёры и пресеты", value: model.activeActor?.name, identifier: "picker.actors") {
@@ -157,6 +158,7 @@ struct ModelPickerSheet: View {
                     navRow(title: "Усилия", value: reasoning.label, identifier: "picker.reasoning") { path.append(.reasoning) }
                 }
             }
+            defaultCard
         case .other:
             SettingsCard {
                 navRow(title: "Все модели", value: String(catalog.items.count), identifier: "picker.other") { path.append(.catalog) }
@@ -206,6 +208,16 @@ struct ModelPickerSheet: View {
                         if block.kind == .phone { SettingsCard { managePhone } }
                     }
                 }
+            }
+        }
+    }
+
+    /// Модели телефона по умолчанию не ставятся: настройка общая с сайтом, а там их нет.
+    @ViewBuilder private var defaultCard: some View {
+        if !model.offline, !PhoneModelID.isPhone(model.activeModelID) {
+            DefaultModelCard(chosen: model.isDefaultChoice, name: model.defaultChoiceName) {
+                guard !model.isDefaultChoice else { return }
+                Task { await model.makeDefault() }
             }
         }
     }
@@ -361,6 +373,45 @@ struct ModelPickerSheet: View {
                 savingFavorite = false
             }
         })
+    }
+}
+
+/// «По умолчанию»: открытая модель вместе с её уровнем рассуждений становится моделью новых сессий. Одна у чата и «Агента».
+struct DefaultModelCard: View {
+    let chosen: Bool
+    /// Что стоит по умолчанию сейчас.
+    let name: String?
+    let action: () -> Void
+
+    var body: some View {
+        SettingsCard {
+            Button {
+                Haptics.selection()
+                action()
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(chosen ? "По умолчанию" : "Сделать по умолчанию")
+                            .font(.system(size: RowMetrics.text))
+                            .foregroundStyle(Theme.ink)
+                        if let name {
+                            Text(chosen ? name : "Сейчас " + name)
+                                .font(.system(size: TextSize.caption))
+                                .foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if chosen { SelectedMark() }
+                }
+                .padding(.horizontal, RowMetrics.plainLeading)
+                .frame(minHeight: 58)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(RowPressStyle())
+            .accessibilityAddTraits(chosen ? .isSelected : [])
+            .accessibilityIdentifier("model.default")
+        }
     }
 }
 

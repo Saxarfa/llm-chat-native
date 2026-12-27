@@ -456,6 +456,10 @@ extension AppModel {
             chatMeta[id] = ChatMeta(overrides: draftOverrides, branch: "main")
             draftOverrides = [:]
         }
+        if var meta = chatMeta[id], meta.checked, ChatConfig.text(meta.overrides["searchMode"]) == nil {
+            meta.overrides["searchMode"] = ChatConfig.searchMode(meta.overrides, settings: settings)
+            chatMeta[id] = meta
+        }
         if onPhone {
             return await startOnPhone(id, model: model, text: text, messageID: messageID, now: now, isNew: isNew,
                                       attachments: attachments)

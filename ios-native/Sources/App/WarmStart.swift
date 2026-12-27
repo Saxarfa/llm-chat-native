@@ -16,7 +16,8 @@ extension AppModel {
             cache.open(nil)
             return
         }
-        cache.open("\(serverURL.scheme ?? "")-\(serverURL.host ?? "")-\(serverURL.port ?? 0)-\(user.id)")
+        let legacy = "\(serverURL.scheme ?? "")-\(serverURL.host ?? "")-\(serverURL.port ?? 0)-\(user.id)"
+        cache.open(store.accountFolder(legacy, userID: user.id))
     }
 
     // MARK: - Запуск
@@ -90,16 +91,17 @@ extension AppModel {
                 && lives[id] == nil && settling[id] == nil && queued[id] == nil
         }
         guard free(), !id.hasPrefix("temp_") else { return false }
-        let cache = cache, account = user?.id
+        let cache = cache, account = user?.id, source = api
         let saved = await Task.detached(priority: .userInitiated) { () -> SavedThread? in
             guard let json = cache.json(SiteCache.chat(id)), let tag = json["tag"] as? String,
-                  let chat = json["chat"] as? [String: Any], let raw = chat["messages"] as? [[String: Any]] else { return nil }
+                  let chat = json["chat"] as? [String: Any], chat["id"] as? String == id,
+                  let raw = chat["messages"] as? [[String: Any]] else { return nil }
             let items = FeedMessage.build(from: raw.map { ChatMessage(json: $0) })
             InlineMarkdown.warm(items.suffix(30))
             return SavedThread(chat: chat, tag: tag, messages: raw, items: items)
         }.value
         // Пока файл читался, сессию могли удалить, начать в ней ответ или выйти из аккаунта.
-        guard let saved, free(), user?.id == account, chats.contains(where: { $0.id == id }) else { return false }
+        guard let saved, free(), api === source, user?.id == account, chats.contains(where: { $0.id == id }) else { return false }
         let history = chatSync.change(id)
         rawChats[id] = RawChat(messages: saved.messages, updatedAt: Self.updatedAt(saved.chat), title: ChatConfig.text(saved.chat["title"]))
         chatMeta[id] = ChatMeta(overrides: ChatConfig.dict(saved.chat["overrides"]), branch: ChatConfig.text(saved.chat["active_branch_id"]) ?? "main",

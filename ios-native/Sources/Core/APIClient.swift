@@ -41,7 +41,13 @@ final class APIClient: @unchecked Sendable {
     static let temporarySession: String = (0..<24).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
 
     let baseURL: URL
-    var token: String?
+    // Запрос потока читает токен вне главного потока, а вход и выход меняют его на главном.
+    private let tokenLock = NSLock()
+    private var storedToken: String?
+    var token: String? {
+        get { tokenLock.withLock { storedToken } }
+        set { tokenLock.withLock { storedToken = newValue } }
+    }
     private let session: URLSession
     /// Отдельная сессия для долгого потока событий: без общего предела времени.
     private let streamSession: URLSession
@@ -49,7 +55,7 @@ final class APIClient: @unchecked Sendable {
     /// `protocols` — подмена сети в тестах.
     init(baseURL: URL, token: String? = nil, protocols: [AnyClass]? = nil) {
         self.baseURL = baseURL
-        self.token = token
+        self.storedToken = token
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         config.waitsForConnectivity = false
