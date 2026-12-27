@@ -131,6 +131,12 @@ final class StudioUITests: XCTestCase {
         prompt.typeText("123 ")
         let typed = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "123 "), evaluatedWith: prompt)
         wait(for: [typed], timeout: 10)
+        // Второе касание должно попасть между уже набранными цифрами «1» и «2».
+        prompt.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 14, dy: 17)).tap()
+        prompt.typeText("5")
+        let middle = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "1523 "), evaluatedWith: prompt)
+        wait(for: [middle], timeout: 10)
+        snap("ui-studio-caret")
     }
 
     /// Промпт → «Создать» → ход генерации → готовый арт на сцене.

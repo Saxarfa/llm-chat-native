@@ -269,26 +269,6 @@ enum Keyboard {
     @MainActor
     fileprivate static weak var focused: UIResponder?
 
-    /// Касание в редакторе Студии. Пустое место ниже последней строки означает конец,
-    /// а на строке нужна ближайшая граница символов, включая середину слова.
-    @MainActor
-    static func placeCaret(at point: CGPoint, in text: String) {
-        focused = nil
-        UIApplication.shared.sendAction(#selector(UIResponder.llmchatRememberFocused), to: nil, from: nil, for: nil)
-        defer { focused = nil }
-        guard let view = focused as? UITextView, view.text == text,
-              view.markedTextRange == nil, view.selectedRange.length == 0 else { return }
-        let location = CGPoint(x: point.x + view.bounds.minX, y: point.y + view.bounds.minY)
-        let end = view.endOfDocument
-        let index = location.y >= view.caretRect(for: end).maxY ? end : (view.closestPosition(to: location) ?? end)
-        // UIKit обрабатывает то же касание. Не перебиваем последующий ввод, выделение или длинное нажатие.
-        DispatchQueue.main.async { [weak view] in
-            guard let view, view.isFirstResponder, view.text == text, view.markedTextRange == nil,
-                  view.selectedRange.length == 0 else { return }
-            view.selectedTextRange = view.textRange(from: index, to: index)
-        }
-    }
-
     /// В каком-то поле стоит курсор — открыта клавиатура (или ввод идёт с внешней).
     @MainActor
     static var isEditing: Bool {

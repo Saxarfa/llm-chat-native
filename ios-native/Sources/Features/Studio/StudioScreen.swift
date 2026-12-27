@@ -30,7 +30,7 @@ struct StudioScreen: View {
     let onMenu: DrawerAction
     @State private var panel: StudioPanel?
     @State private var viewer: ViewerItem?
-    @FocusState private var typing: Bool
+    @State private var typing = false
     @State private var pendingViewer: String?
     @State private var window: StudioWindow?
     @State private var pendingWindow: StudioWindow?
@@ -725,7 +725,7 @@ struct SmallIconButton: View {
 /// Над полем — быстрые параметры. Во время ввода само поле растёт до клавиатуры.
 private struct StudioComposer: View {
     @Environment(AppModel.self) private var model
-    var typing: FocusState<Bool>.Binding
+    var typing: Binding<Bool>
     let onPanel: (StudioPanel) -> Void
     let onWindow: (StudioWindow) -> Void
     let onOpenArt: () -> Void
@@ -983,7 +983,7 @@ private struct StudioComposer: View {
                     typing.wrappedValue = false
                     return
                 }
-                studio.edit { $0.prompt = String(next.prefix(16000)) }
+                studio.edit { $0.prompt = next }
             }
         )
         // Один нативный редактор для обеих высот. Перекомпоновка не меняет выделение.
@@ -1005,20 +1005,8 @@ private struct StudioComposer: View {
                         .padding(.leading, 5).padding(.top, 8)
                         .allowsHitTesting(false)
                 }
-                TextEditor(text: value)
-                    .font(.system(size: TextSize.reading))
-                    .foregroundStyle(Theme.ink)
-                    .scrollContentBackground(.hidden)
-                    .scrollDismissesKeyboard(.never)
-                    .submitLabel(.done)
-                    .focused(typing)
-                    .autocorrectionDisabled()
-                    .simultaneousGesture(SpatialTapGesture().onEnded { tap in
-                        Keyboard.placeCaret(at: tap.location, in: studio.draft.prompt)
-                    })
-                    .accessibilityLabel("Промпт")
-                    .accessibilityIdentifier("studio.prompt")
-                    // Внутренние поля TextEditor при прокрутке пропускают часть соседней строки.
+                StudioPromptEditor(text: value, typing: typing)
+                    // Внутренние поля UITextView при прокрутке пропускают часть соседней строки.
                     // Убираем её только в капсуле, сохраняя прежние границы для касания.
                     .mask {
                         Rectangle()
