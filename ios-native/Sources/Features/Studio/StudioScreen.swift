@@ -88,6 +88,7 @@ struct StudioScreen: View {
             }
             StudioComposer(typing: $typing, onPanel: { open($0) }, onWindow: { open($0) }, onOpenArt: { openArt() })
                 .frame(maxHeight: typing ? .infinity : nil, alignment: .top)
+                .modifier(KeyboardClearance(active: typing))
             if !typing { SectionBar().transition(.opacity) }
         }
         .animation(.easeOut(duration: 0.2), value: typing)
@@ -1011,8 +1012,19 @@ private struct StudioComposer: View {
                     .scrollDismissesKeyboard(.never)
                     .submitLabel(.done)
                     .focused(typing)
+                    .autocorrectionDisabled()
+                    .simultaneousGesture(SpatialTapGesture().onEnded { tap in
+                        Keyboard.placeCaret(at: tap.location, in: studio.draft.prompt)
+                    })
                     .accessibilityLabel("Промпт")
                     .accessibilityIdentifier("studio.prompt")
+                    // Внутренние поля TextEditor при прокрутке пропускают часть соседней строки.
+                    // Убираем её только в капсуле, сохраняя прежние границы для касания.
+                    .mask {
+                        Rectangle()
+                            .padding(.top, editing ? 0 : 8)
+                            .padding(.bottom, editing ? 0 : 9)
+                    }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 6)

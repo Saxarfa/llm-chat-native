@@ -89,6 +89,8 @@ final class AgentUITests: XCTestCase {
         let context = element(app, "command.context")
         XCTAssertTrue(context.waitForExistence(timeout: 6))
         snap("ui-agent-commands")
+        XCTAssertTrue(context.isHittable)
+        XCTAssertTrue(element(app, "agent.send").isHittable)
         context.tap()
         XCTAssertTrue(app.staticTexts["Занято токенов"].waitForExistence(timeout: 8))
         snap("ui-agent-context")

@@ -48,6 +48,7 @@ struct AgentScreen: View {
         .softEdgeBar(edge: .top, tint: Theme.canvas, hasScrollContent: feed) { header }
         .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: feed) {
             inputArea
+                .modifier(KeyboardClearance(active: focused))
         }
         // Схема из ответа — на весь экран, как в чате.
         .overlay {

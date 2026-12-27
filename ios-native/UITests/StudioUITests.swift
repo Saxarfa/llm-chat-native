@@ -142,8 +142,14 @@ final class StudioUITests: XCTestCase {
         app.skipKeyboardTip()
         // Касание после текста ставит курсор в конец даже в пустой нижней части редактора.
         XCTAssertTrue(element(app, "studio.thumb").waitForExistence(timeout: 5))
+        snap("ui-studio-expanded")
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists {
+            XCTAssertLessThanOrEqual(prompt.frame.maxY, keyboard.frame.minY + 1)
+        }
         prompt.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.9)).tap()
         prompt.typeText(", дракон в облаках")
+        snap("ui-studio-insertion")
         // Медленная машина CI дописывает буквы уже после набора.
         let typed = expectation(for: NSPredicate(format: "value ENDSWITH %@", ", дракон в облаках"), evaluatedWith: prompt)
         wait(for: [typed], timeout: 15)
