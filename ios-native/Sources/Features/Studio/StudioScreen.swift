@@ -86,6 +86,8 @@ struct StudioScreen: View {
                     }
                 }
                 .animation(.easeOut(duration: 0.2), value: studio.undo)
+                // Идеи уходят и от выбора арта, и от генерации, и от «Истории» — всегда одинаково.
+                .animation(.easeInOut(duration: 0.22), value: ideas)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transition(.opacity)
             }
@@ -94,9 +96,10 @@ struct StudioScreen: View {
                 .modifier(KeyboardClearance(active: typing))
             if !typing { SectionBar().transition(.opacity) }
         }
-        .animation(.easeOut(duration: 0.2), value: typing)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .top, spacing: 0) { if !typing { header } }
+        .safeAreaInset(edge: .top, spacing: 0) { if !typing { header.transition(.opacity) } }
+        // Снаружи шапки: она уходит вместе со всем, а не раньше на кадр.
+        .animation(.easeOut(duration: 0.2), value: typing)
         .backgroundPreferenceValue(StudioLight.self) { sample in
             ZStack {
                 if let sample, !typing, !ideas {
@@ -170,9 +173,9 @@ struct StudioScreen: View {
                 if !typing, !blank, canShowIdeas {
                     Button {
                         Haptics.tap()
-                        withAnimation(.easeInOut(duration: 0.22)) { showingIdeas.toggle() }
+                        showingIdeas.toggle()
                     } label: {
-                        LineIcon(showingIdeas ? "xmark" : "sparkles", size: Theme.headerGlyph)
+                        IconSwap(showingIdeas ? "xmark" : "sparkles", size: Theme.headerGlyph)
                             .foregroundStyle(Theme.ink)
                             .frame(width: Theme.headerButton, height: Theme.headerButton)
                             .contentShape(Rectangle())
@@ -180,6 +183,7 @@ struct StudioScreen: View {
                     .glassPressStyle()
                     .accessibilityLabel(showingIdeas ? "Вернуться к арту" : "Идеи для арта")
                     .accessibilityIdentifier("studio.ideas")
+                    .transition(.opacity)
                 }
                 Button {
                     showingIdeas = false
@@ -195,6 +199,7 @@ struct StudioScreen: View {
                 .accessibilityIdentifier("studio.history")
             }
             .glassChrome(Capsule())
+            .animation(Theme.appear, value: canShowIdeas)
         }
         // Кнопки там же, где в чате (как у Claude): круги 44 pt, центр в 22 pt под безопасной зоной.
         .padding(.horizontal, Theme.headerInset)
@@ -324,9 +329,9 @@ private struct StudioStage: View {
             .padding(.bottom, fit.height >= 88 ? fit.minY + 10 : 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         }
-        .opacity(moving ? 0 : 1)
+        // Анимируется одна прозрачность: место кнопок у следующего арта другое, и они к нему ехали.
+        .animation(.easeOut(duration: 0.16)) { $0.opacity(moving ? 0 : 1) }
         .allowsHitTesting(!moving)
-        .animation(.easeOut(duration: 0.16), value: moving)
     }
 
     @ViewBuilder
@@ -388,7 +393,7 @@ private struct StudioStage: View {
             guard !DrawerSwipe.blocksTaps else { return }
             action()
         } label: {
-            LineIcon(icon, size: IconSize.row)
+            IconSwap(icon, size: IconSize.row)
                 .foregroundStyle(Theme.ink)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
@@ -468,6 +473,8 @@ private struct StudioFilmstrip: View {
                 .padding(.horizontal, 16)
                 .animation(Theme.spring, value: studio.activeJobs.map(\.id))
             }
+            // Лента создаётся заново после набора промпта и возврата в студию: выбранный арт снова на виду.
+            .onAppear { if let id = studio.selectedID { proxy.scrollTo(id, anchor: .center) } }
             .onChange(of: studio.selected?.id) { _, id in
                 guard let id else { return }
                 withAnimation(Theme.spring) { proxy.scrollTo(id, anchor: .center) }
@@ -562,14 +569,20 @@ struct StudioThumb: View {
     /// Картинка вместе с номером арта: у плитки, перешедшей к другому, прежняя не остаётся.
     @State private var picture: (id: String, image: UIImage)?
 
+    /// Готовая миниатюра стоит с первого кадра: лента, созданная заново, иначе мигала пустыми плитками.
+    private var shown: UIImage? {
+        if let picture, picture.id == id { return picture.image }
+        return ImageStore.image("art:\(id):t").map(Self.square)
+    }
+
     var body: some View {
         // Размер задаёт подложка, а картинка заранее обрезана в квадрат: `scaledToFill`
         // неквадратной картинки выступал за ячейку — в 0.7 миниатюры истории наезжали друг на друга,
         // а невидимый выступ после `clipped` всё равно ловил нажатия.
         Theme.surface
             .overlay {
-                if let picture, picture.id == id {
-                    Image(uiImage: picture.image)
+                if let shown {
+                    Image(uiImage: shown)
                         .resizable()
                         .scaledToFill()
                         .transition(.opacity)
@@ -657,6 +670,8 @@ private struct StudioComposer: View {
     @Environment(AppModel.self) private var model
     var typing: Binding<Bool>
     @State private var caret = StudioPromptCaret()
+    /// Задание ставится дольше трети секунды — вместо значка колёсико; быстрое им не мигает.
+    @State private var slow = false
     let onPanel: (StudioPanel) -> Void
     let onWindow: (StudioWindow) -> Void
     let onOpenArt: () -> Void
@@ -739,7 +754,10 @@ private struct StudioComposer: View {
     }
 
     private func quickAction(_ symbol: String, title: String, active: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            guard !DrawerSwipe.blocksTaps else { return }
+            action()
+        } label: {
             LineIcon(symbol, size: IconSize.row)
                 .foregroundStyle(active ? Theme.buttonPrimaryText : Theme.ink)
                 .frame(width: 36, height: 36)
@@ -765,6 +783,7 @@ private struct StudioComposer: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
+        .modifier(DrawerLock())
         .accessibilityLabel("Настройки и режимы")
         .accessibilityIdentifier("studio.add")
     }
@@ -941,6 +960,7 @@ private struct StudioComposer: View {
 
     private var createButton: some View {
         Button {
+            guard !DrawerSwipe.blocksTaps else { return }
             if studio.loop {
                 Task { await studio.toggleLoop() }
             } else {
@@ -950,7 +970,7 @@ private struct StudioComposer: View {
             }
         } label: {
             Group {
-                if studio.busy {
+                if slow, studio.busy {
                     ProgressView().tint(Theme.buttonPrimaryText).controlSize(.small)
                 } else {
                     LineIcon(studio.loop ? "stop.fill" : "sparkles", size: studio.loop ? IconSize.badge : IconSize.row)
@@ -965,6 +985,12 @@ private struct StudioComposer: View {
         .buttonStyle(PressScaleStyle())
         .disabled(createDisabled)
         .opacity(createDisabled && !studio.busy ? 0.45 : 1)
+        .task(id: studio.busy) {
+            slow = false
+            guard studio.busy else { return }
+            try? await Task.sleep(for: .milliseconds(350))
+            if !Task.isCancelled { slow = true }
+        }
         .accessibilityLabel(createTitle)
         .accessibilityIdentifier("studio.create")
     }
@@ -983,7 +1009,7 @@ private struct StudioComposer: View {
     }
 
     private var message: String? {
-        if let error = studio.lastError { return error }
+        if let error = studio.shownError { return error }
         if let flash = studio.flash { return flash }
         if studio.loop, studio.loopPaused, !studio.settling { return "Следующий арт ждёт корректных настроек" }
         if let notice = studio.notice { return notice }
@@ -992,7 +1018,7 @@ private struct StudioComposer: View {
         return nil
     }
 
-    private var isError: Bool { studio.lastError != nil }
+    private var isError: Bool { studio.shownError != nil }
 }
 
 /// Кнопка-«таблетка» быстрой настройки.
@@ -1062,6 +1088,7 @@ private struct StudioRecipeMenu: View {
             ChipLabel(title: title, symbol: "chevron.down")
         }
         .menuOrder(.fixed)
+        .modifier(DrawerLock())
         .disabled(studio.recipeBusy || !studio.canImport)
         .accessibilityIdentifier("studio.recipes")
         .confirmationDialog("Удалить пресет «\(deleting?.name ?? "")»?",

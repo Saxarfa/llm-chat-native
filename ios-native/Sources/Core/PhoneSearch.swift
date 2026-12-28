@@ -207,41 +207,52 @@ enum PhoneSearch {
     /// Места страницы по вопросу (`evidence_excerpt` сервера): абзацы с нужными словами и соседние с ними.
     static func evidence(_ text: String, focus: String, limit: Int) -> String {
         guard limit > 0 else { return "" }
-        guard text.count > limit else { return text }
+        guard text.utf8.count > limit, text.count > limit else { return text }
         var passages: [String] = []
-        var current = ""
+        // Длина куска ведётся счётчиком: `count` на каждой строке заново проходил бы весь кусок.
+        var current = "", length = 0
         func flush() {
             if !current.isEmpty { passages.append(current) }
             current = ""
+            length = 0
         }
         for paragraph in text.components(separatedBy: "\n\n") {
             for raw in paragraph.split(whereSeparator: \.isNewline) {
                 var line = raw.trimmingCharacters(in: .whitespaces)
                 guard !line.isEmpty else { continue }
-                if !current.isEmpty, current.count + line.count + 1 > 900 { flush() }
-                while line.count > 1000 {
+                var count = line.count
+                if !current.isEmpty, length + count + 1 > 900 { flush() }
+                while count > 1000 {
                     let head = line.prefix(1000)
                     let stop = head.lastIndex(of: " ").map { line.distance(from: line.startIndex, to: $0) }.flatMap { $0 > 0 ? $0 : nil } ?? 1000
                     flush()
                     passages.append(String(line.prefix(stop)))
                     line = String(line.dropFirst(stop)).trimmingCharacters(in: .whitespaces)
+                    count = line.count
                 }
-                current = current.isEmpty ? line : current + "\n" + line
+                if current.isEmpty {
+                    current = line
+                    length = count
+                } else {
+                    current += "\n" + line
+                    length += count + 1
+                }
             }
-            if current.count >= 350 { flush() }
+            if length >= 350 { flush() }
         }
         flush()
         let words = PhoneContext.terms(focus.replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression))
+            .map { Needle(PhoneContext.folded($0)) }
         let scores = passages.map { passage -> Int in
-            let folded = passage.lowercased()
-            return words.reduce(0) { $0 + min(3, folded.components(separatedBy: $1).count - 1) }
+            var low = PhoneContext.folded(passage)
+            return low.withUTF8 { text in words.reduce(0) { $0 + $1.count(in: text, most: 3) } }
         }
         guard !passages.isEmpty, scores.contains(where: { $0 > 0 }) else { return String(text.prefix(limit)) }
         let separator = "\n[…]\n"
         var chosen = Set<Int>()
         var size = 0
         func add(_ index: Int) {
-            guard passages.indices.contains(index), !chosen.contains(index) else { return }
+            guard size < limit, passages.indices.contains(index), !chosen.contains(index) else { return }
             let next = size + passages[index].count + (chosen.isEmpty ? 0 : separator.count)
             guard next <= limit else { return }
             chosen.insert(index)

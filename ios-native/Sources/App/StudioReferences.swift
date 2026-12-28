@@ -98,13 +98,15 @@ extension StudioModel {
     func referenceImage(_ reference: StudioReference, large: Bool) async -> UIImage? {
         if reference.source == "job" {
             guard let id = reference.jobID else { return nil }
-            return large ? await app?.artImage(id, preview: true) : await thumbnail(id)
+            guard large else { return await thumbnail(id) }
+            guard let app else { return nil }
+            return await Self.patient { try await app.loadArt(id, preview: true) }
         }
         let key = "ref:\(reference.id):" + (large ? "p" : "t")
         if let ready = ImageStore.image(key) { return ready }
         guard app?.preview == nil, let api = app?.api else { return nil }
         let path = "/api/images/references/\(APIClient.pathSafe(reference.id))?preview=true&preview_size=\(large ? 960 : 320)"
-        guard let data = try? await api.data(path) else { return nil }
+        guard let data = await Self.patient({ try await api.data(path) }) else { return nil }
         let image = await Task.detached(priority: .utility) { () -> UIImage? in
             guard let decoded = UIImage(data: data) else { return nil }
             return decoded.preparingForDisplay() ?? decoded

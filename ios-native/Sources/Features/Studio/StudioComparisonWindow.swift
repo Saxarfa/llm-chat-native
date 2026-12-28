@@ -12,6 +12,11 @@ struct StudioComparisonWindow: View {
     @State private var pinch: StudioCompareView?
     @State private var pan: StudioCompareView?
     @State private var panStart = CGSize.zero
+    /// Пальцы на арте. Прерванный системой жест о конце не сообщает, а это значение iOS сбрасывает сама.
+    @GestureState private var pinching = false
+    @GestureState private var panning = false
+    /// С какого касания и места ведут ручку шторки: она не прыгает под палец.
+    @State private var grip: (at: CGPoint, split: CGFloat)?
     @State private var showsRows = false
 
     private static let space = "studio.comparison"
@@ -37,9 +42,11 @@ struct StudioComparisonWindow: View {
         .background(Theme.canvas.ignoresSafeArea())
         .onAppear {
             guard pair == nil else { return }
-            jobs = model.studio.sceneJobs
+            jobs = StudioComparison.choice(scene: model.studio.sceneJobs, recent: model.studio.completed)
             pair = StudioComparison(jobs: jobs, initial: model.studio.selected?.id)
         }
+        .onChange(of: pinching) { _, active in if !active { pinch = nil } }
+        .onChange(of: panning) { _, active in if !active { pan = nil } }
         .sheet(isPresented: $showsRows) {
             if let pair { StudioComparisonRows(rows: pair.rows) }
         }
@@ -194,7 +201,10 @@ struct StudioComparisonWindow: View {
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space))
-                .onChanged { value in split = min(1, max(0, value.location.x / size.width)) }
+                .onChanged { value in
+                    if grip?.at != value.startLocation { grip = (value.startLocation, split) }
+                    split = min(1, max(0, (grip?.split ?? split) + value.translation.width / size.width))
+                }
         )
         .position(x: size.width * split, y: size.height / 2)
         .accessibilityLabel("Положение шторки")
@@ -223,6 +233,7 @@ struct StudioComparisonWindow: View {
 
     private func pinching(_ size: CGSize) -> some Gesture {
         MagnifyGesture()
+            .updating($pinching) { _, active, _ in active = true }
             .onChanged { value in
                 let base = pinch ?? view
                 pinch = base
@@ -236,6 +247,7 @@ struct StudioComparisonWindow: View {
     /// Увеличенные арты двигаются вместе; без увеличения палец в режиме шторки ведёт саму шторку.
     private func moving(_ size: CGSize, wipes: Bool) -> some Gesture {
         DragGesture(minimumDistance: 4)
+            .updating($panning) { _, active, _ in active = true }
             .onChanged { value in
                 guard pinch == nil else { return }
                 if wipes, view.zoom <= 1 {
@@ -266,29 +278,34 @@ struct StudioComparisonWindow: View {
     // MARK: - Лента и различия
 
     private func strip(_ pair: StudioComparison) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 8) {
-                ForEach(jobs) { job in
-                    Button {
-                        Haptics.tap()
-                        if self.pair?.select(job) == true { reset() }
-                    } label: {
-                        StudioThumb(id: job.id)
-                            .frame(width: 50, height: 50)
-                            .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Radius.small, style: .continuous)
-                                    .strokeBorder(job.id == pair.active.id ? Theme.ink : Color.clear, lineWidth: 2)
-                            )
-                    }
-                    .buttonStyle(PressScaleStyle())
-                    .accessibilityLabel("Арт \(job.prompt.prefix(40))")
-                    .accessibilityAddTraits(job.id == pair.active.id ? .isSelected : [])
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(jobs) { job in choice(job, active: job.id == pair.active.id) }
                 }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
+            .onAppear { proxy.scrollTo(pair.active.id, anchor: .center) }
         }
         .frame(height: 52)
+    }
+
+    private func choice(_ job: StudioJob, active: Bool) -> some View {
+        Button {
+            Haptics.tap()
+            if pair?.select(job) == true { reset() }
+        } label: {
+            StudioThumb(id: job.id)
+                .frame(width: 50, height: 50)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.small, style: .continuous)
+                        .strokeBorder(active ? Theme.ink : Color.clear, lineWidth: 2)
+                )
+        }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityLabel("Арт \(job.prompt.prefix(40))")
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func differences(_ pair: StudioComparison) -> some View {
@@ -306,8 +323,14 @@ struct StudioComparisonWindow: View {
 private struct StudioComparisonImage: View {
     @Environment(AppModel.self) private var model
     let id: String
-    @State private var image: UIImage?
+    @State private var loaded: (id: String, image: UIImage)?
     @State private var failed = false
+
+    /// Готовая копия видна с первого кадра: «Рядом» и «Шторка» строят картинки заново, и арты мигали пустотой.
+    private var image: UIImage? {
+        if let loaded, loaded.id == id { return loaded.image }
+        return ImageStore.image("art:\(id):o") ?? ImageStore.image("art:\(id):p") ?? loaded?.image
+    }
 
     var body: some View {
         ZStack {
@@ -327,11 +350,11 @@ private struct StudioComparisonImage: View {
             failed = false
             let small = await model.artImage(id, preview: true)
             guard !Task.isCancelled else { return }
-            if let small { image = small }
+            if let small { loaded = (id, small) }
             let full = await model.artImage(id, preview: false)
             guard !Task.isCancelled else { return }
-            if let full { image = full } else if small == nil {
-                image = nil
+            if let full { loaded = (id, full) } else if small == nil {
+                loaded = nil
                 failed = true
             }
         }

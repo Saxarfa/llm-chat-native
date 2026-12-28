@@ -39,7 +39,7 @@ struct StudioBoxesWindow: View {
             backdrop = nil
             guard let reference = studio.draft.references.first else { return }
             let loaded = await studio.referenceImage(reference, large: true)
-            if !Task.isCancelled { backdrop = loaded }
+            if !Task.isCancelled { withAnimation(Theme.appear) { backdrop = loaded } }
         }
     }
 
@@ -68,6 +68,7 @@ struct StudioBoxesWindow: View {
                     .resizable()
                     .scaledToFit()
                     .frame(width: size.width, height: size.height)
+                    .transition(.opacity)
             }
             ForEach(Array(shown.enumerated()), id: \.offset) { index, box in
                 StudioBoxFrame(box: box, index: index, active: index == active, field: size)
@@ -146,25 +147,15 @@ struct StudioBoxesWindow: View {
 
     private func tabs(_ current: Int) -> some View {
         HStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(boxes.indices, id: \.self) { index in
-                        Button {
-                            Haptics.tap()
-                            selected = index
-                        } label: {
-                            Text(StudioKlein.boxTag(index))
-                                .font(.system(size: TextSize.caption, weight: .medium))
-                                .foregroundStyle(Theme.ink)
-                                .padding(.horizontal, 12)
-                                .frame(height: 36)
-                                .background(index == current ? Theme.fillActive : Theme.fill, in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PressScaleStyle())
-                        .accessibilityAddTraits(index == current ? .isSelected : [])
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(boxes.indices, id: \.self) { index in tab(index, active: index == current) }
                     }
+                }
+                // Чип новой рамки последний и появлялся за краем.
+                .onChange(of: current, initial: true) { _, index in
+                    DispatchQueue.main.async { withAnimation(Theme.appear) { proxy.scrollTo(index, anchor: .center) } }
                 }
             }
             SmallIconButton(symbol: "text.badge.plus", label: "Вставить \(StudioKlein.boxTag(current))") {
@@ -172,6 +163,24 @@ struct StudioBoxesWindow: View {
             }
             SmallIconButton(symbol: "trash", label: "Удалить рамку") { remove(current) }
         }
+    }
+
+    private func tab(_ index: Int, active: Bool) -> some View {
+        Button {
+            Haptics.tap()
+            selected = index
+        } label: {
+            Text(StudioKlein.boxTag(index))
+                .font(.system(size: TextSize.caption, weight: .medium))
+                .foregroundStyle(Theme.ink)
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(active ? Theme.fillActive : Theme.fill, in: Capsule())
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func line(_ title: String, _ index: Int, _ key: WritableKeyPath<StudioBox, String>, limit: Int) -> some View {

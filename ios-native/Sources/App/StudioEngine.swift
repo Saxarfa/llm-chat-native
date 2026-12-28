@@ -63,6 +63,8 @@ final class StudioModel {
     var historyFilter = StudioHistoryFilter()
     private(set) var historyVersion = 0
     private var historySelection: [StudioJob]?
+    /// Где в листаемой выдаче стоял удалённый арт: «Вернуть» ставит его туда же.
+    @ObservationIgnored private var taken: (id: String, place: Int)?
     var sceneJobs: [StudioJob] { historySelection ?? completed }
     var followingRecent: Bool { historySelection == nil }
     private var favoritePending: Set<String> = []
@@ -85,6 +87,8 @@ final class StudioModel {
     /// Настройки читаются из файла арта.
     var importing = false
     var importNotice: StudioImportNotice?
+    /// Открыто окно настроек: итог импорта показывает оно.
+    @ObservationIgnored var settingsOpen = false
     var uploadingReference = false
     /// Идёт сохранение или подготовка нескольких артов.
     var export: StudioExport?
@@ -99,11 +103,18 @@ final class StudioModel {
     /// Сколько артов можно поставить в очередь за раз (сервер принимает задания и во время генерации).
     static let queueLimit = 4
 
+    /// Перевод промпта и «Переводчик»: набранное и идущий ответ переживают закрытое окно.
+    @ObservationIgnored let promptTranslation = StudioTranslationWork()
+    @ObservationIgnored let freeTranslation = StudioTranslationWork()
     @ObservationIgnored weak var app: AppModel?
     /// Правки, ещё не принятые сервером (в формате сервера).
     @ObservationIgnored private var pending: [String: Any] = [:]
     @ObservationIgnored private var version = -1
+    /// Версия ПК, на которой сделаны правки, поднятые с диска (`remember`).
+    @ObservationIgnored private var outboxVersion: Int?
     @ObservationIgnored private var flushTask: Task<Void, Never>?
+    /// Пауза перед повтором записи: растёт до 15 секунд, после удачи снова 1,5.
+    @ObservationIgnored private var retryPause = 1.5
     @ObservationIgnored private var writer: Task<Bool, Never>?
     @ObservationIgnored private var inflight: [String: Any] = [:]
     @ObservationIgnored private var unfinishedNumbers: [String: String] = [:]
@@ -111,7 +122,13 @@ final class StudioModel {
     @ObservationIgnored private var jobsRevision = 0
     @ObservationIgnored private var completionFetchActive = false
     @ObservationIgnored private var completionPending = false
+    /// Слежение за очередью, пока открыт другой раздел.
+    @ObservationIgnored private var watchTask: Task<Void, Never>?
+    /// Об ошибке и отмене событий нет, поэтому вне студии задания изредка сверяются (меняют тесты).
+    @ObservationIgnored var watchPause: Duration = .seconds(20)
     @ObservationIgnored private var stopping: Set<String> = []
+    /// Файлы, которые сейчас качаются для «Фото» и «Поделиться»: второе нажатие не делает второго снимка.
+    @ObservationIgnored private var fetching: Set<String> = []
     @ObservationIgnored private var loopRevision = 0
     @ObservationIgnored private var loopPending = false
     @ObservationIgnored private var activeIDs: Set<String> = []
@@ -123,7 +140,17 @@ final class StudioModel {
     @ObservationIgnored var recipesRevision = 0
     /// Меняется при выходе из аккаунта: ответ прежнего аккаунта не попадает в новый.
     @ObservationIgnored private(set) var session = 0
-    @ObservationIgnored let tab = "ios-" + String(UUID().uuidString.prefix(8))
+    /// Один на телефон, а не на запуск: пауза цикла от недописанного числа числится на ПК за этим именем, и снять её
+    /// может только оно.
+    @ObservationIgnored let tab = StudioModel.phoneTab()
+
+    private static func phoneTab() -> String {
+        let key = "studio.tab"
+        if let saved = UserDefaults.standard.string(forKey: key) { return saved }
+        let fresh = "ios-" + String(UUID().uuidString.prefix(8))
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }
 
     private var api: APIClient? { app?.api }
     private var isPreview: Bool { app?.preview != nil }
@@ -138,6 +165,8 @@ final class StudioModel {
             ?? active.first
     }
     var queueFull: Bool { activeJobs.count >= Self.queueLimit }
+    /// В студии идёт работа: точка у её вкладки. Цикл между двумя артами — тоже работа.
+    var working: Bool { pendingJob != nil || (loop && !loopPaused) }
     var available: Bool { config?.online == true }
     /// Seed закреплён: следующие арты получают одно и то же число (замок у «Создать»).
     var seedLocked: Bool { draft.seed != "-1" }
@@ -165,11 +194,15 @@ final class StudioModel {
         syncError ?? error ?? (problem.flatMap { draft.prompt.isEmpty ? nil : $0 }) ?? jobs.first?.error
     }
 
+    /// Ошибка под «Создать». Короткое подтверждение действия важнее: ошибка вернётся, когда оно погаснет.
+    var shownError: String? { flash == nil ? lastError : nil }
+
     // MARK: - Жизненный цикл
 
     func reset() {
         session += 1
         completionPending = false
+        watchTask?.cancel()
         flushTask?.cancel()
         writer?.cancel()
         writer = nil
@@ -214,9 +247,14 @@ final class StudioModel {
         uploadingReference = false
         export = nil
         pending = [:]
+        outboxVersion = nil
+        retryPause = 1.5
+        taken = nil
         version = -1
         stopping = []
         activeIDs = []
+        promptTranslation.reset()
+        freeTranslation.reset()
     }
 
     /// Пока студия на экране: черновик, затем опрос заданий и состояния ComfyUI.
@@ -225,7 +263,10 @@ final class StudioModel {
             if jobs.isEmpty { loadPreview() }
             return
         }
-        remember()
+        watchTask?.cancel()
+        // Готовое без нас уже не новость: вибрация — только за арт, который дорисовался при открытой студии.
+        activeIDs = []
+        await remember()
         // Задания, состояние ComfyUI и настройки идут разом: раньше лента ждала, пока загрузятся настройки.
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.pollJobs() }
@@ -238,21 +279,56 @@ final class StudioModel {
             }
         }
         await flush()
+        watch()
+    }
+
+    /// Студия закрыта, а арт рисуется: задания сверяются, пока работа не кончится, — иначе точка у вкладки горела бы до
+    /// следующего захода.
+    private func watch() {
+        watchTask?.cancel()
+        watchTask = Task {
+            while !Task.isCancelled, app?.screen != .studio, working {
+                try? await Task.sleep(for: watchPause)
+                guard !Task.isCancelled, app?.screen != .studio else { return }
+                await refreshJobs()
+            }
+        }
     }
 
     /// Арты и черновик прошлого раза: сцена видна сразу. Править черновик можно только после ответа ПК (`ready`).
-    private func remember() {
+    private func remember() async {
         guard let cache = app?.cache else { return }
-        if !historyReady, jobs.isEmpty, let saved = cache.json("studio-jobs")?["jobs"] as? [[String: Any]] {
-            // Что тогда рисовалось, давно закончилось.
-            let done = saved.compactMap(StudioJob.init(json:)).filter(\.isDone)
-            if !done.isEmpty {
+        if !historyReady, jobs.isEmpty {
+            let owner = session
+            // Сотня заданий разбирается вне главного потока: студия в это время проявляется.
+            let done = await Task.detached(priority: .userInitiated) { () -> [StudioJob] in
+                let saved = cache.json("studio-jobs")?["jobs"] as? [[String: Any]] ?? []
+                // Что тогда рисовалось, давно закончилось.
+                return saved.compactMap(StudioJob.init(json:)).filter(\.isDone)
+            }.value
+            if owner == session, !historyReady, jobs.isEmpty, !done.isEmpty {
                 jobs = done
                 newestCreated = done[0].created
                 historyReady = true
             }
         }
-        if !ready, version < 0, let values = cache.json("studio-settings")?["values"] as? [String: Any] { draft = StudioDraft(json: values) }
+        guard !ready, version < 0 else { return }
+        if let values = cache.json("studio-settings")?["values"] as? [String: Any] { draft = StudioDraft(json: values) }
+        // Набранное без связи: приложение выгрузили раньше, чем правки ушли на ПК.
+        if pending.isEmpty, let saved = cache.json(Self.outbox), let values = saved["values"] as? [String: Any], !values.isEmpty {
+            pending = values
+            outboxVersion = StudioValue.int(saved["version"])
+            draft.apply(values)
+        }
+    }
+
+    private static let outbox = "studio-outbox"
+
+    /// Непринятые правки лежат на диске, пока ПК их не подтвердит.
+    private func keepOutbox() {
+        guard let cache = app?.cache, !isPreview else { return }
+        let waiting = inflight.merging(pending) { _, newer in newer }
+        if waiting.isEmpty { cache.remove(Self.outbox) } else { cache.put(["values": waiting, "version": version], as: Self.outbox) }
     }
 
     private func pollJobs() async {
@@ -293,12 +369,12 @@ final class StudioModel {
     }
 
     func refreshCompletedJobs() async {
-        guard app?.screen == .studio, !isPreview else { return }
+        guard app?.screen == .studio || working, !isPreview else { return }
         completionPending = true
         guard !completionFetchActive else { return }
         completionFetchActive = true
         defer { completionFetchActive = false }
-        while completionPending && app?.screen == .studio && !Task.isCancelled {
+        while completionPending && !Task.isCancelled {
             completionPending = false
             await refreshJobs()
         }
@@ -313,22 +389,27 @@ final class StudioModel {
             let history = try await api.json("/api/images", timeout: 20)
             guard ticket == jobsRevision else { return }
             let list = ((history["jobs"] as? [[String: Any]]) ?? []).compactMap(StudioJob.init(json:))
-            historyReady = true
+            // Равное значение не присваивается: опрос раз в секунду перерисовывал бы весь экран.
+            if !historyReady { historyReady = true }
             var finished = false
             for job in list {
                 if job.isActive { activeIDs.insert(job.id) } else if activeIDs.remove(job.id) != nil, job.isDone { finished = true }
             }
             if list != jobs {
+                let saved = historyVersion
                 jobs = list
-                app?.cache.put(history, as: "studio-jobs")
+                // `remember` поднимает только готовые: ради хода генерации вся история не переписывается.
+                if historyVersion != saved { app?.cache.put(history, as: "studio-jobs") }
             }
-            if finished { Haptics.success() }
+            if finished, app?.screen == .studio { Haptics.success() }
             if !loopPending, revision == loopRevision {
                 let control = history["loop"] as? [String: Any]
                 let wasEnabled = loop
-                loop = control?["enabled"] as? Bool == true
-                loopPaused = control?["paused"] as? Bool == true
-                if loop, !wasEnabled, hasUnfinishedNumber {
+                let enabled = control?["enabled"] as? Bool == true, paused = control?["paused"] as? Bool == true
+                if loop != enabled { loop = enabled }
+                if loopPaused != paused { loopPaused = paused }
+                // Пауза могла остаться от прошлого запуска, а число с тех пор дописано: запись без паузы её снимает.
+                if loop, !wasEnabled, hasUnfinishedNumber || loopPaused {
                     pauseChanged = true
                     await flush()
                 }
@@ -383,6 +464,9 @@ final class StudioModel {
     private func accept(_ result: [String: Any]) {
         let incoming = StudioValue.int(result["version"]) ?? 0
         guard incoming >= version, let values = result["values"] as? [String: Any] else { return }
+        // С тех пор черновик правили на ПК: его правка новее набранного на телефоне.
+        if let made = outboxVersion, incoming > made { pending = [:]; app?.cache.remove(Self.outbox) }
+        outboxVersion = nil
         if incoming > version { app?.cache.put(["values": values], as: "studio-settings") }
         version = incoming
         var next = StudioDraft(json: values)
@@ -403,7 +487,12 @@ final class StudioModel {
     func edit(_ change: (inout StudioDraft) -> Void) {
         let before = draft
         let wasIncomplete = hasUnfinishedNumber
-        change(&draft)
+        var next = before
+        change(&next)
+        // Предел сервера: длиннее он не примет, и правка осталась бы неотправленной.
+        next.prompt = StudioText.clip(next.prompt, StudioDraft.textLimit)
+        next.negative = StudioText.clip(next.negative, StudioDraft.textLimit)
+        draft = next
         let oldValues = before.values
         // Другой движок («Повторить настройки», «Вернуть»): сервер подставит его прежний профиль, поэтому уходит всё,
         // а не только отличия от черновика.
@@ -457,6 +546,7 @@ final class StudioModel {
             let patch = pending
             pending = [:]
             inflight = patch
+            if !patch.isEmpty { keepOutbox() }
             let changed = pauseChanged
             pauseChanged = false
             do {
@@ -466,15 +556,26 @@ final class StudioModel {
                 guard !Task.isCancelled else { return false }
                 inflight = [:]
                 accept(result)
+                if !patch.isEmpty { keepOutbox() }
                 syncError = nil
+                retryPause = 1.5
             } catch {
                 guard !Task.isCancelled else { return false }
                 inflight = [:]
                 if changed { pauseChanged = true }
+                let newer = !pending.isEmpty
                 pending = patch.merging(pending) { _, newer in newer }
+                // ПК не принял сами значения: повтор ничего не изменит. Набранное остаётся и уйдёт со следующей правкой.
+                if let refusal = error as? APIError, (400..<500).contains(refusal.status), ![401, 408, 429].contains(refusal.status) {
+                    syncError = refusal.message
+                    if !newer { flushTask?.cancel() }
+                    return false
+                }
                 syncError = "Нет синхронизации настроек. Повторяю…"
+                let pause = retryPause
+                retryPause = min(15, pause * 2)
                 flushTask = Task {
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    try? await Task.sleep(for: .seconds(pause))
                     guard !Task.isCancelled else { return }
                     await self.flush()
                 }
@@ -507,6 +608,7 @@ final class StudioModel {
     /// Смена чекпоинта: сервер подставляет сохранённый профиль его движка.
     func switchModel(_ model: String) async {
         guard model != draft.model, ready, !switching else { return }
+        forgetError()
         Haptics.tap()
         if isPreview {
             draft.model = model
@@ -521,7 +623,7 @@ final class StudioModel {
                                       body: ["values": ["model": model], "source_tab": tab]))
             syncError = nil
         } catch {
-            syncError = (error as? APIError)?.message ?? "Не удалось сменить чекпоинт."
+            self.error = (error as? APIError)?.message ?? "Не удалось сменить чекпоинт."
         }
     }
 
@@ -555,6 +657,9 @@ final class StudioModel {
     }
 
     // MARK: - Генерация
+
+    /// Новое действие снимает ошибку прошлого.
+    private func forgetError() { if error != nil { error = nil } }
 
     /// Новый арт. Если уже что-то рисуется, задание встаёт в очередь (до `queueLimit`).
     func generate() async {
@@ -600,6 +705,7 @@ final class StudioModel {
         guard let api else { return }
         do {
             _ = try await api.json("/api/images/\(APIClient.pathSafe(job.id))/stop", method: "POST", timeout: 30)
+            forgetError()
             await refreshJobs()
         } catch {
             self.error = (error as? APIError)?.message ?? "Не удалось остановить генерацию."
@@ -616,6 +722,7 @@ final class StudioModel {
     /// `true` — сервер подтвердил состояние цикла.
     @discardableResult
     private func setLoop(_ enabled: Bool) async -> Bool {
+        forgetError()
         let before = loop
         loopRevision = max(Int(Date().timeIntervalSince1970 * 1000), loopRevision + 1)
         let revision = loopRevision
@@ -666,6 +773,8 @@ final class StudioModel {
     /// не должен сбрасывать выбор арта, которого уже нет среди последних ста.
     func select(_ job: StudioJob, from page: [StudioJob]? = nil) {
         Haptics.tap()
+        // Открыта другая выдача: место удалённого арта было не в ней.
+        if page?.map(\.id) != historySelection?.map(\.id) { taken = nil }
         historySelection = page
         selectedID = page == nil && job.id == completed.first?.id ? nil : job.id
     }
@@ -706,7 +815,9 @@ final class StudioModel {
 
     /// «Сохранить в Фото» из меню арта: файл с сервера как есть, вместе с настройками генерации внутри.
     func saveToPhotos(_ job: StudioJob) async {
-        guard let app else { return }
+        guard let app, fetching.insert("save:" + job.id).inserted else { return }
+        defer { fetching.remove("save:" + job.id) }
+        Haptics.tap()
         guard let file = await app.artFile(job.id) else {
             Haptics.error()
             show("Не удалось загрузить арт.")
@@ -732,6 +843,9 @@ final class StudioModel {
 
     /// «Поделиться» из меню арта — тот же файл.
     func share(_ job: StudioJob) async {
+        guard fetching.insert("share:" + job.id).inserted else { return }
+        defer { fetching.remove("share:" + job.id) }
+        Haptics.tap()
         guard let app, let file = await app.artFileURL(job.id) else {
             Haptics.error()
             show("Не удалось загрузить арт.")
@@ -743,6 +857,7 @@ final class StudioModel {
     func toggleFavorite(_ job: StudioJob) async {
         guard favoritePending.insert(job.id).inserted else { return }
         defer { favoritePending.remove(job.id) }
+        forgetError()
         Haptics.tap()
         var updated = jobs.first { $0.id == job.id } ?? job
         updated.favorite.toggle()
@@ -762,25 +877,28 @@ final class StudioModel {
         else { historyVersion += 1 }
     }
 
-    func delete(_ job: StudioJob) async {
-        guard !deleting else { return }
+    @discardableResult
+    func delete(_ job: StudioJob) async -> Bool {
+        guard !deleting else { return false }
         deleting = true
+        forgetError()
         defer { deleting = false }
         if !isPreview {
-            guard let api else { return }
+            guard let api else { return false }
             do {
                 _ = try await api.json("/api/images/\(APIClient.pathSafe(job.id))", method: "DELETE")
             } catch {
                 self.error = (error as? APIError)?.message ?? "Не удалось удалить арт."
                 Haptics.error()
-                return
+                return false
             }
         }
-        historySelection?.removeAll { $0.id == job.id }
-        if selectedID == job.id { selectedID = historySelection?.first?.id }
+        taken = historySelection?.firstIndex { $0.id == job.id }.map { (job.id, $0) }
+        leave([job.id])
         if !jobs.contains(where: { $0.id == job.id }) { historyVersion += 1 }
         jobs.removeAll { $0.id == job.id }
         showUndo(.single(job))
+        return true
     }
 
     /// Отмеченные в истории арты удаляются одной пачкой: и возвращаются тоже разом.
@@ -806,18 +924,31 @@ final class StudioModel {
                 return false
             }
         }
-        historySelection?.removeAll { removed.contains($0.id) }
-        if let id = selectedID, removed.contains(id) { selectedID = historySelection?.first?.id }
+        leave(removed)
         if !jobs.contains(where: { removed.contains($0.id) }) { historyVersion += 1 }
         jobs.removeAll { removed.contains($0.id) }
         showUndo(.batch(batch, count))
         return true
     }
 
+    /// Удалённые арты уходят из листаемой выдачи, сцена встаёт на соседний: место в ней не теряется.
+    private func leave(_ ids: Set<String>) {
+        let page = historySelection ?? []
+        historySelection?.removeAll { ids.contains($0.id) }
+        guard let id = selectedID, ids.contains(id) else { return }
+        guard let left = historySelection, let last = left.indices.last else {
+            selectedID = nil
+            return
+        }
+        let before = page.prefix { $0.id != id }.filter { !ids.contains($0.id) }.count
+        selectedID = left[min(before, last)].id
+    }
+
     /// Очистка истории: избранное и идущие задания остаются, вернуть можно сразу после.
     func clearHistory() async {
         guard !deleting else { return }
         deleting = true
+        forgetError()
         defer { deleting = false }
         let removable = jobs.filter { !$0.favorite && ["done", "error", "cancelled"].contains($0.status) }
         var batch = "preview"
@@ -851,6 +982,7 @@ final class StudioModel {
 
     func restore() async {
         guard let undo, canRestore else { return }
+        forgetError()
         if case .settings(let saved, _) = undo {
             edit { $0 = saved }
             self.undo = nil
@@ -875,6 +1007,9 @@ final class StudioModel {
                     jobs.removeAll { $0.id == restored.id }
                     jobs.append(restored)
                     jobs.sort { $0.created > $1.created }
+                    if let taken, taken.id == restored.id, let page = historySelection {
+                        historySelection?.insert(restored, at: min(taken.place, page.count))
+                    }
                 }
             case .batch(let batch, _):
                 _ = try await api.json("/api/images/history/\(APIClient.pathSafe(batch))/restore", method: "POST")
@@ -921,25 +1056,29 @@ final class StudioModel {
         defer { lorasLoading = false }
         let owner = session
         let revision = libraryRevision
+        // Карточки и наборы лежат на ПК: их видно и без ComfyUI.
+        let library = try? await api.json("/api/lora-library", timeout: 20)
+        guard owner == session, !Task.isCancelled else { return }
+        if let library, revision == libraryRevision {
+            let notes = ((library["notes"] as? [Any]) ?? []).compactMap(LoraNote.init(json:))
+            loraNotes = Dictionary(notes.map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
+            loraSets = ((library["sets"] as? [Any]) ?? []).compactMap(LoraSet.init(json:))
+            libraryReady = true
+        }
         do {
             let data = try await api.json("/api/images/loras", timeout: 20)
+            guard owner == session else { return }
             var entries = ((data["loras"] as? [[String: Any]]) ?? []).compactMap { item -> LoraEntry? in
                 guard let name = item["name"] as? String else { return nil }
                 return LoraEntry(name: name, description: item["description"] as? String ?? "",
                                  triggers: item["triggers"] as? String ?? "")
             }
-            let library = try? await api.json("/api/lora-library", timeout: 20)
-            guard owner == session else { return }
-            if let library, revision == libraryRevision {
-                let notes = ((library["notes"] as? [Any]) ?? []).compactMap(LoraNote.init(json:))
-                loraNotes = Dictionary(notes.map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
-                loraSets = ((library["sets"] as? [Any]) ?? []).compactMap(LoraSet.init(json:))
-                libraryReady = true
-            }
             // Своя карточка заменяет описание из ComfyUI целиком: стёртое на сайте или здесь не возвращается.
             entries = entries.map { entry in loraNotes[entry.name].map { LoraEntry(note: $0) } ?? entry }
             catalog = entries.sorted { ($0.favorite ? 0 : 1, $0.title.lowercased()) < ($1.favorite ? 0 : 1, $1.title.lowercased()) }
             lorasError = nil
+        } catch is CancellationError {
+            // Окно закрыли раньше ответа.
         } catch {
             guard owner == session else { return }
             lorasError = "Не удалось загрузить LoRA из ComfyUI."
@@ -980,8 +1119,10 @@ final class StudioModel {
         let owner = session
         let key = "art:\(id):t"
         if let ready = ImageStore.image(key) { return ready }
-        guard let data = try? await app?.storedPicture("art-\(id)-t", {
-            try await $0.data("/api/images/\(APIClient.pathSafe(id))/image/0?preview=true&preview_size=320")
+        guard let app, let data = await Self.patient({
+            try await app.storedPicture("art-\(id)-t") {
+                try await $0.data("/api/images/\(APIClient.pathSafe(id))/image/0?preview=true&preview_size=320")
+            }
         }) else { return nil }
         let image = await Task.detached(priority: .utility) { () -> UIImage? in
             guard let decoded = UIImage(data: data) else { return nil }
@@ -990,6 +1131,21 @@ final class StudioModel {
         guard owner == session, !Task.isCancelled else { return nil }
         if let image { ImageStore.put(image, key: key) }
         return image
+    }
+
+    /// При обрыве связи загрузка повторяется через 1, 2, 4 и дальше каждые 10 секунд, пока картинка на экране: её задача
+    /// кончается вместе с плиткой. На отказ («файла нет») повтора нет.
+    static func patient<Value>(_ load: () async throws -> Value) async -> Value? {
+        var wait = 1.0
+        while !Task.isCancelled {
+            do { return try await load() } catch {
+                let status = (error as? APIError)?.status ?? 0
+                guard status == 0 || status >= 500 || status == 408 || status == 429 else { return nil }
+                try? await Task.sleep(for: .seconds(wait))
+                wait = min(10, wait * 2)
+            }
+        }
+        return nil
     }
 
     // MARK: - Снимки для симулятора
@@ -1101,6 +1257,8 @@ final class StudioModel {
 }
 
 extension StudioDraft {
+    static let textLimit = 16_000
+
     /// Все числа черновика — как набраны.
     var numbers: [String] { [seed, width, height, String(steps), String(cfg), String(denoise)] }
 
@@ -1118,5 +1276,60 @@ extension StudioDraft {
             result["bboxes"] = boxes.map(\.json)
         }
         return result
+    }
+}
+
+/// Один переводчик студии (`translationWork.ts`): живёт дольше своего окна, поэтому случайно смахнутое окно не теряет ни
+/// набранный текст, ни ответ, который ещё идёт.
+@MainActor
+@Observable
+final class StudioTranslationWork {
+    /// Текст «Переводчика»; у перевода промпта его хранит сам черновик.
+    var text = ""
+    var source = "ru"
+    /// Что просили перевести: ответ и ошибка относятся только к этому.
+    private(set) var asked: StudioTranslation.Request?
+    private(set) var busy = false
+    private(set) var result: String?
+    private(set) var failure: String?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    func start(_ request: StudioTranslation.Request, failed: String,
+               _ translate: @escaping (StudioTranslation.Request) async throws -> String) {
+        stop()
+        asked = request
+        busy = true
+        task = Task {
+            do {
+                let answer = try await translate(request)
+                guard !Task.isCancelled else { return }
+                self.result = answer
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.failure = (error as? APIError)?.message ?? failed
+            }
+            self.busy = false
+        }
+    }
+
+    /// «Отмена», другой текст или другая модель: прежний ответ больше не нужен.
+    func stop() {
+        task?.cancel()
+        task = nil
+        asked = nil
+        busy = false
+        result = nil
+        failure = nil
+    }
+
+    /// Окно открыто для `current`: перевод другого текста уходит.
+    func settle(for current: StudioTranslation.Request) {
+        if let asked, asked != current { stop() }
+    }
+
+    func reset() {
+        stop()
+        text = ""
+        source = "ru"
     }
 }

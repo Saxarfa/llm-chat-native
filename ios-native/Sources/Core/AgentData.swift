@@ -30,7 +30,7 @@ struct AgentFile: Equatable, Identifiable {
         binary = json["binary"] as? Bool ?? false
         rows = ((json["rows"] as? [Any]) ?? []).map { item in
             guard let row = item as? [Any], row.count == 3, let number = AgentText.int(row[0]) else { return nil }
-            return Row(number: number, mark: row[1] as? String ?? "", text: row[2] as? String ?? "")
+            return Row(number: number, mark: row[1] as? String ?? "", text: AgentText.native(row[2]))
         }
     }
 
@@ -90,7 +90,7 @@ struct AgentItem: Equatable, Identifiable {
 
     init?(_ raw: Any?) {
         guard let json = raw as? [String: Any], let id = json["id"] as? String, let kind = json["kind"] as? String else { return nil }
-        func text(_ key: String) -> String { json[key] as? String ?? "" }
+        func text(_ key: String) -> String { AgentText.native(json[key]) }
         self.id = id
         self.kind = kind
         self.text = text("text")
@@ -382,6 +382,14 @@ enum AgentBlock: Equatable, Identifiable {
         }
     }
 
+    /// Первая часть сессии в этом блоке.
+    var first: String {
+        switch self {
+        case .item(let item): return item.id
+        case .steps(let id, _): return id
+        }
+    }
+
     /// Размышления и план скрыты и подряд идущие шаги не разрывают.
     static func blocks(_ items: [AgentItem]) -> [AgentBlock] {
         var result: [AgentBlock] = []
@@ -398,6 +406,45 @@ enum AgentBlock: Equatable, Identifiable {
         }
         flush()
         return result
+    }
+}
+
+/// Сколько частей ленты строить — как `FeedBudget` чата: высота оценивается по длине текста, без раскладки.
+enum AgentBudget {
+    /// Вход в сессию: конец высотой около двух экранов.
+    static let opening = 1500.0
+    /// Порция ранних частей у верха ленты.
+    static let portion = 1200.0
+
+    /// Примерная высота части вместе с промежутком под ней.
+    static func height(_ block: AgentBlock) -> Double {
+        switch block {
+        case .steps(_, let steps): return 56 + (steps.contains { !$0.pictures.isEmpty } ? 140 : 0)
+        case .item(let item):
+            let text = Double(item.text.utf8.count), media = item.pictures.isEmpty ? 0.0 : 200
+            switch item.kind {
+            case "user": return 78 + text * 0.25 + media + Double(item.attachments.count) * 50
+            case "text": return 58 + text * 0.33 + media
+            case "end": return 70 + Double(item.files.count) * 45
+            case "question": return 120 + Double(item.questions.count) * 180
+            default: return 62
+            }
+        }
+    }
+
+    /// Сколько частей перед `end` набирают высоту `budget` (не меньше `least` и не больше `most`).
+    static func count(_ blocks: [AgentBlock], before end: Int, budget: Double, least: Int, most: Int) -> Int {
+        var total = 0.0, taken = 0
+        while taken < min(end, most), taken < least || total < budget {
+            taken += 1
+            total += height(blocks[end - taken])
+        }
+        return taken
+    }
+
+    /// Сколько первых частей не строить при входе.
+    static func openingSkip(_ blocks: [AgentBlock]) -> Int {
+        blocks.count - count(blocks, before: blocks.count, budget: opening, least: 3, most: 60)
     }
 }
 
@@ -431,6 +478,8 @@ struct AgentFeed {
     /// Замеры контекста из журнала: сколько частей ленты было и сколько токенов занято.
     private(set) var samples: [(offset: Int, total: Int)] = []
     private var places: [String: Int] = [:]
+    /// Первая часть, изменённая после прошлой сборки ленты (`tail`).
+    private var touched: Int?
 
     init() {}
 
@@ -459,7 +508,8 @@ struct AgentFeed {
         restarted = false
     }
 
-    mutating func apply(_ update: [String: Any], now: Date = Date()) {
+    /// `parsed` — части обновления `items`, уже разобранные в стороне.
+    mutating func apply(_ update: [String: Any], parsed: [AgentItem]? = nil, now: Date = Date()) {
         let kind = update["type"] as? String
         // Скорость локальной модели приходит событием без слов: новым словом она не считается.
         if kind == "live" || kind == "thinking", update["tokensPerSecond"] is NSNumber, (update["text"] as? String ?? "").isEmpty { return }
@@ -479,7 +529,7 @@ struct AgentFeed {
             error = ChatConfig.text(update["error"])
             running = update["runningSessions"] as? [String] ?? running
         case "items":
-            let list = AgentItem.list(update["items"])
+            let list = parsed ?? AgentItem.list(update["items"])
             put(list)
             samples += Self.samples(update["contextSamples"])
             for item in list where item.isCall && !["run", "wait", "ask"].contains(item.state) { outputs[item.id] = nil }
@@ -497,7 +547,9 @@ struct AgentFeed {
         case "thinking": thinking = true
         case "output":
             guard let id = update["id"] as? String, let text = update["text"] as? String else { return }
-            outputs[id] = String(((outputs[id] ?? "") + text).suffix(Self.outputKept))
+            outputs[id, default: ""] += text
+            // Обрезка обходит весь текст, поэтому она не на каждый кусок.
+            if let long = outputs[id], long.utf8.count > Self.outputKept * 3 { outputs[id] = String(long.suffix(Self.outputKept)) }
         case "status": status = AgentStatus(update["status"])
         case "error": error = update["text"] as? String
         case "runningSessions": running = update["sessions"] as? [String] ?? []
@@ -507,11 +559,31 @@ struct AgentFeed {
 
     private mutating func put(_ list: [AgentItem]) {
         for item in list {
-            if let place = places[item.id] { items[place] = item } else {
-                places[item.id] = items.count
+            let place = places[item.id] ?? items.count
+            if place < items.count { items[place] = item } else {
+                places[item.id] = place
                 items.append(item)
             }
+            touched = min(touched ?? place, place)
         }
+    }
+
+    /// Конец ленты после новых частей: блоки `shown` до `keep` прежние. Сборка и сравнение всей длинной сессии на каждый
+    /// шаг занимали миллисекунды главного потока. `nil` — с прошлой сборки ничего не менялось.
+    mutating func tail(after shown: [AgentBlock]) -> (keep: Int, blocks: [AgentBlock])? {
+        guard var start = touched else { return nil }
+        touched = nil
+        // Подряд идущие шаги и скрытое между ними — один блок: отходим к его началу.
+        while start > 0, ["call", "reasoning", "todos"].contains(items[start - 1].kind) { start -= 1 }
+        var keep = shown.count
+        while keep > 0, let place = places[shown[keep - 1].first], place >= start { keep -= 1 }
+        return (keep, AgentBlock.blocks(Array(items[start...])))
+    }
+
+    /// Вся лента целиком.
+    mutating func whole() -> [AgentBlock] {
+        touched = nil
+        return AgentBlock.blocks(items)
     }
 
     private static func samples(_ raw: Any?) -> [(offset: Int, total: Int)] {
@@ -619,6 +691,13 @@ enum AgentText {
 
     static func int(_ raw: Any?) -> Int? { (raw as? NSNumber)?.intValue }
 
+    /// Русская строка из JSON — обёртка NSString: каждое сравнение и обход шли бы медленным путём.
+    static func native(_ raw: Any?) -> String {
+        var text = raw as? String ?? ""
+        text.makeContiguousUTF8()
+        return text
+    }
+
     /// «11 с», «2 мин 05 с» — как `clock` сайта.
     static func clock(_ seconds: TimeInterval) -> String {
         let all = max(0, Int(seconds)), rest = all % 60
@@ -700,10 +779,21 @@ enum AgentText {
         return runs.map { $0.times > 1 ? "\($0.line) ×\($0.times)" : $0.line }.joined(separator: "\n")
     }
 
+    /// Идёт с конца: вывод команды — до сотни килобайт, а нужны из него последние строки, двенадцать раз в секунду.
     static func lastLines(_ text: String, _ count: Int) -> String {
-        var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        while lines.last?.isEmpty == true { lines.removeLast() }
-        return lines.suffix(count).joined(separator: "\n")
+        let bytes = text.utf8
+        var end = bytes.endIndex
+        while end > bytes.startIndex, [10, 13].contains(bytes[bytes.index(before: end)]) { end = bytes.index(before: end) }
+        var start = end, left = count
+        while start > bytes.startIndex {
+            let before = bytes.index(before: start)
+            if bytes[before] == 10 {
+                left -= 1
+                if left == 0 { break }
+            }
+            start = before
+        }
+        return String(text[start..<end])
     }
 
     /// Первая строка команды.

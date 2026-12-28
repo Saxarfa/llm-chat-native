@@ -30,15 +30,17 @@ struct MarkdownBlock: Identifiable, Equatable {
 
 enum MarkdownParser {
     static func parse(_ source: String) -> [MarkdownBlock] {
-        let lines = source
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
-        return numbered(blocks(in: lines).map { $0.kind })
+        blocks(in: lines(unix(source)[...])).enumerated().map { MarkdownBlock(id: $0.offset, kind: $0.element.kind) }
     }
 
-    static func numbered(_ kinds: [MarkdownBlock.Kind]) -> [MarkdownBlock] {
-        kinds.enumerated().map { MarkdownBlock(id: $0.offset, kind: $0.element) }
+    /// Переводы строк Windows — как обычные.
+    fileprivate static func unix(_ source: String) -> String {
+        guard source.utf8.contains(13) else { return source }
+        return source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    fileprivate static func lines(_ text: Substring) -> [String] {
+        text.utf8.split(separator: 10, omittingEmptySubsequences: false).map { String(Substring($0)) }
     }
 
     /// Блоки по порядку и номер строки, с которой начинается каждый. Разбор идёт только вперёд:
@@ -60,22 +62,20 @@ enum MarkdownParser {
 
             // Код начинается и прямо в пункте списка («1. ```bash»): номер остаётся своей строкой, код — своим блоком.
             let item = listItem(line)
-            if let fence = Fence(trimmed) ?? item.flatMap({ Fence($0.text) }) {
+            if let code = OpenCode(trimmed, line: line, item: item?.text) {
                 if let item {
                     let row = MarkdownBlock.ListItem(id: 0, indent: 0, marker: item.marker, text: "")
                     kinds.append((kind: .list([row]), line: start))
                 }
-                let margin = columns(line.prefix { $0 != fence.mark })
                 var body: [String] = []
                 index += 1
                 while index < lines.count {
                     let row = lines[index]
                     index += 1
-                    if fence.isClosed(by: row.trimmingCharacters(in: .whitespaces)),
-                       columns(row.prefix { $0 == " " || $0 == "\t" }) < margin + 4 { break }
-                    body.append(dropping(margin, from: row))
+                    if code.isClosed(by: row) { break }
+                    body.append(code.text(of: row))
                 }
-                kinds.append((kind: .code(language: fence.label, text: body.joined(separator: "\n")), line: start))
+                kinds.append((kind: .code(language: code.language, text: body.joined(separator: "\n")), line: start))
                 continue
             }
 
@@ -103,16 +103,12 @@ enum MarkdownParser {
                 continue
             }
 
-            if trimmed.contains("|"), index + 1 < lines.count, isTableSeparator(lines[index + 1]) {
+            if startsTable(trimmed, in: lines, at: index) {
                 let header = tableCells(trimmed)
                 var rows: [[String]] = []
                 index += 2
-                while index < lines.count {
-                    let rowLine = lines[index].trimmingCharacters(in: .whitespaces)
-                    guard !rowLine.isEmpty, rowLine.contains("|") else { break }
-                    var cells = tableCells(rowLine)
-                    while cells.count < header.count { cells.append("") }
-                    rows.append(Array(cells.prefix(header.count)))
+                while index < lines.count, let row = tableRow(lines[index], columns: header.count) {
+                    rows.append(row)
                     index += 1
                 }
                 kinds.append((kind: .table(header: header, rows: rows), line: start))
@@ -147,7 +143,8 @@ enum MarkdownParser {
                         guard next < lines.count, listItem(lines[next]) != nil,
                               !isRule(lines[next].trimmingCharacters(in: .whitespaces)) else { break }
                         index = next
-                    } else if startsBlock(currentTrimmed) || !(current.hasPrefix(" ") || current.hasPrefix("\t")) {
+                    } else if startsBlock(currentTrimmed) || !(current.hasPrefix(" ") || current.hasPrefix("\t"))
+                                || startsTable(currentTrimmed, in: lines, at: index) {
                         break
                     } else {
                         // Продолжение пункта на следующей строке с отступом.
@@ -170,7 +167,7 @@ enum MarkdownParser {
             while index < lines.count {
                 let next = lines[index].trimmingCharacters(in: .whitespaces)
                 if next.isEmpty || startsBlock(next) || listItem(lines[index]) != nil { break }
-                if next.contains("|"), index + 1 < lines.count, isTableSeparator(lines[index + 1]) { break }
+                if startsTable(next, in: lines, at: index) { break }
                 body.append(next)
                 index += 1
             }
@@ -201,6 +198,33 @@ enum MarkdownParser {
         func isClosed(by trimmed: String) -> Bool {
             trimmed.allSatisfy { $0 == mark } && trimmed.count >= count
         }
+    }
+
+    /// Начатый блок кода: чем он закроется и какой отступ в нём не часть кода.
+    fileprivate struct OpenCode {
+        private let fence: Fence
+        private let margin: Int
+        var language: String { fence.label }
+
+        /// `item` — текст пункта списка, если строка — пункт: код начинается и прямо в нём.
+        init?(_ trimmed: String, line: String, item: String?) {
+            guard let fence = Fence(trimmed) ?? item.flatMap({ Fence($0) }) else { return nil }
+            self.fence = fence
+            margin = columns(line.prefix { $0 != fence.mark })
+        }
+
+        init?(_ line: String) {
+            self.init(line.trimmingCharacters(in: .whitespaces), line: line, item: listItem(line)?.text)
+        }
+
+        func isClosed(by row: String) -> Bool {
+            // Почти каждая строка кода начинается с другого знака — видно по первому байту.
+            guard let first = row.utf8.first(where: { $0 != 0x20 && $0 != 0x09 }), first == fence.mark.asciiValue || first >= 0x80 else { return false }
+            return fence.isClosed(by: row.trimmingCharacters(in: .whitespaces))
+                && columns(row.prefix { $0 == " " || $0 == "\t" }) < margin + 4
+        }
+
+        func text(of row: String) -> String { margin == 0 ? row : dropping(margin, from: row) }
     }
 
     /// Ширина начала строки: табуляция — четыре пробела.
@@ -280,20 +304,42 @@ enum MarkdownParser {
     }
 
     private static func isRule(_ trimmed: String) -> Bool {
-        let compact = trimmed.filter { $0 != " " }
-        guard compact.count >= 3, let first = compact.first, first == "-" || first == "*" || first == "_" else {
-            return false
+        guard let first = trimmed.first(where: { $0 != " " }), first == "-" || first == "*" || first == "_" else { return false }
+        var count = 0
+        for character in trimmed where character != " " {
+            guard character == first else { return false }
+            count += 1
         }
-        return compact.allSatisfy { $0 == first }
+        return count >= 3
+    }
+
+    /// С этой строки начинается таблица: в ней есть черта, а под ней — строка-разделитель.
+    private static func startsTable(_ trimmed: String, in lines: [String], at index: Int) -> Bool {
+        trimmed.utf8.contains(0x7C) && index + 1 < lines.count && isTableSeparator(lines[index + 1])
     }
 
     private static func isTableSeparator(_ line: String) -> Bool {
+        guard line.utf8.contains(0x7C), line.utf8.contains(0x2D) else { return false }
+        return line.trimmingCharacters(in: .whitespaces).allSatisfy { $0 == "|" || $0 == "-" || $0 == ":" || $0 == " " }
+    }
+
+    /// Ячейки строки таблицы, ровно `columns`; nil — таблица на ней кончилась.
+    fileprivate static func tableRow(_ line: String, columns: Int) -> [String]? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.contains("-"), trimmed.contains("|") else { return false }
-        return trimmed.allSatisfy { $0 == "|" || $0 == "-" || $0 == ":" || $0 == " " }
+        guard trimmed.utf8.contains(0x7C) else { return nil }
+        var cells = tableCells(trimmed)
+        while cells.count < columns { cells.append("") }
+        return cells.count == columns ? cells : Array(cells.prefix(columns))
     }
 
     private static func tableCells(_ trimmed: String) -> [String] {
+        // Ни «\», ни «$» — нет ни экранированной черты, ни формулы.
+        guard trimmed.utf8.contains(where: { $0 == 0x5C || $0 == 0x24 || $0 == 0x01 }) else {
+            var text = Substring(trimmed)
+            if text.first == "|" { text = text.dropFirst() }
+            if text.last == "|" { text = text.dropLast() }
+            return text.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        }
         let placeholder = "\u{1}"
         var text = trimmed.replacingOccurrences(of: "\\|", with: placeholder)
         // Черта внутри формулы (`$|x|$`) столбцы не делит.
@@ -346,63 +392,431 @@ enum MarkdownParser {
     }
 }
 
-/// Разбор растущего текста живого ответа: заново разбирается только хвост — с начала предпоследнего
-/// блока. Дописанный текст меняет лишь последнюю строку и добавляет новые, а блок смотрит не дальше строк
-/// следующего за ним блока (`MarkdownParser.blocks(in:)`). Поэтому блоки до предпоследнего остаются
-/// прежними, и результат совпадает с полным `MarkdownParser.parse` (проверяет `MarkdownStreamTests`).
-/// Раньше живой ответ разбирался целиком ~30 раз в секунду, и длинный ответ к концу тормозил (аудит 20.11.2026).
+/// Разбор растущего текста живого ответа: заново разбирается только хвост. Дописанный текст меняет лишь последнюю
+/// строку и добавляет новые, а блок смотрит не дальше строк следующего за ним блока (`MarkdownParser.blocks(in:)`),
+/// поэтому блоки до предпоследнего остаются прежними. Код и таблица — один блок на весь свой объём: начатые, они
+/// продолжаются с последней строки (`Open`), а кончившись, больше не разбираются. Результат совпадает с полным
+/// `MarkdownParser.parse` (проверяет `MarkdownStreamTests`). Раньше живой ответ разбирался целиком ~30 раз в секунду, и
+/// длинный ответ к концу тормозил (аудит 20.11.2026).
 struct MarkdownStream {
-    /// Разобранный текст.
-    private var text = ""
-    private var kinds: [MarkdownBlock.Kind] = []
-    /// Где в `text` начинается каждый блок (байты UTF-8).
-    private var offsets: [Int] = []
-
-    mutating func update(_ source: String) -> [MarkdownBlock] {
-        // Перевод строки \r сдвигает смещения — такой текст всегда разбираем целиком.
-        if source.utf8.contains(13) {
-            reset()
-            return MarkdownParser.parse(source)
-        }
-        // Текст дописан, а не переписан заново: прежние блоки до предпоследнего остаются.
-        let place = settled
-        let grown = place > 0 && source.utf8.count >= text.utf8.count
-            && source.utf8.starts(with: text.utf8)
-        let keep = grown ? place : 0
-        let base = grown ? offsets[keep] : 0
-        let start = source.utf8.index(source.utf8.startIndex, offsetBy: base)
-        let lines = source[start...].components(separatedBy: "\n")
-        var lineOffsets: [Int] = []
-        lineOffsets.reserveCapacity(lines.count)
-        var position = base
-        for line in lines {
-            lineOffsets.append(position)
-            position += line.utf8.count + 1
-        }
-        kinds.removeSubrange(keep...)
-        offsets.removeSubrange(keep...)
-        for block in MarkdownParser.blocks(in: lines) {
-            kinds.append(block.kind)
-            offsets.append(lineOffsets[block.line])
-        }
-        text = source
-        return MarkdownParser.numbered(kinds)
+    /// Код или таблица, которые ещё пишутся: последний блок и готовые строки.
+    private struct Open {
+        let block: Int
+        /// Байт, с которого начинается первая строка, ещё не вошедшая в готовые.
+        var place: Int
+        /// nil — таблица.
+        let code: MarkdownParser.OpenCode?
+        var text = ""
+        var count = 0
+        var header: [String] = []
+        var rows: [[String]] = []
     }
 
-    /// Сколько блоков уже не изменится — все до предпоследнего. Блоки одной строки (номер пункта и код в нём)
-    /// меняются вместе и считаются за один.
-    private var settled: Int {
-        var place = offsets.count
-        for _ in 0..<2 where place > 0 {
-            let line = offsets[place - 1]
-            while place > 0, offsets[place - 1] == line { place -= 1 }
+    /// Разобранный текст.
+    private var text = ""
+    /// В тексте встретился \r: дальше он весь приводится к обычным переводам строк.
+    private var returns = false
+    private var blocks: [MarkdownBlock] = []
+    /// Где в `text` начинается каждый блок (байты UTF-8).
+    private var offsets: [Int] = []
+    /// Сколько первых блоков уже не изменится и с какого байта разбирать дальше.
+    private var fixed = (count: 0, place: 0)
+    private var open: Open?
+
+    mutating func update(_ value: String) -> [MarkdownBlock] {
+        var source = value
+        source.makeContiguousUTF8()
+        var grown = !returns && source.starts(withBytesOf: text)
+        if returns || source.utf8.dropFirst(grown ? text.utf8.count : 0).contains(13) {
+            source = MarkdownParser.unix(source)
+            returns = true
+            grown = source.starts(withBytesOf: text)
         }
-        return place
+        // Текст переписан заново, а не дописан.
+        if !grown { clear() }
+        text = source
+        if open == nil { parse() } else { resume() }
+        return blocks
     }
 
     mutating func reset() {
+        clear()
+        returns = false
+    }
+
+    private mutating func clear() {
         text = ""
-        kinds = []
+        blocks = []
         offsets = []
+        fixed = (0, 0)
+        open = nil
+    }
+
+    private func rest(from place: Int) -> Substring { text[text.utf8.index(text.startIndex, offsetBy: place)...] }
+
+    private mutating func keep(_ count: Int) {
+        blocks.removeSubrange(count...)
+        offsets.removeSubrange(count...)
+    }
+
+    private mutating func append(_ kind: MarkdownBlock.Kind, at place: Int) {
+        blocks.append(MarkdownBlock(id: blocks.count, kind: kind))
+        offsets.append(place)
+    }
+
+    /// Разбор с первого места, которое ещё может измениться.
+    private mutating func parse() {
+        keep(fixed.count)
+        let lines = MarkdownParser.lines(rest(from: fixed.place))
+        var starts: [Int] = []
+        starts.reserveCapacity(lines.count)
+        var place = fixed.place
+        for line in lines {
+            starts.append(place)
+            place += line.utf8.count + 1
+        }
+        let found = MarkdownParser.blocks(in: lines)
+        for block in found { append(block.kind, at: starts[block.line]) }
+        guard let last = found.last else { return }
+
+        // Первая строка кода (у таблицы — две) дописана: дальше блок только растёт, а всё до него решено.
+        switch last.kind {
+        case .code where last.line + 1 < lines.count:
+            open = MarkdownParser.OpenCode(lines[last.line]).map { Open(block: blocks.count - 1, place: starts[last.line + 1], code: $0) }
+        case .table(let header, _) where last.line + 2 < lines.count:
+            open = Open(block: blocks.count - 1, place: starts[last.line + 2], code: nil, header: header)
+        default:
+            break
+        }
+        if open != nil {
+            resume()
+            return
+        }
+        settle(found, lines: lines)
+    }
+
+    /// Не изменятся блоки до предпоследнего, а кончившийся код или таблица — и предпоследний. Блоки одной строки (номер
+    /// пункта и код в нём) меняются вместе и считаются за один.
+    private mutating func settle(_ found: [(kind: MarkdownBlock.Kind, line: Int)], lines: [String]) {
+        guard let last = found.last, let before = found.last(where: { $0.line < last.line }) else { return }
+        let ended: Bool
+        switch before.kind {
+        case .code: ended = true
+        // Строка, на которой таблица кончилась, ещё может оказаться её строкой, пока не дописана.
+        case .table: ended = last.line + 1 < lines.count || lines[last.line - 1].trimmingCharacters(in: .whitespaces).isEmpty
+        default: ended = false
+        }
+        let border = ended ? last.line : before.line
+        guard let index = found.firstIndex(where: { $0.line == border }) else { return }
+        let count = blocks.count - found.count + index
+        fixed = (count, offsets[count])
+    }
+
+    /// Код или таблица продолжаются: готовые строки прибавляются по одной, последняя — ещё может измениться.
+    private mutating func resume() {
+        guard var now = open else { return }
+        // Своя копия готовых строк в `open` заставила бы копировать их на каждой строке.
+        open = nil
+        keep(now.block + 1)
+        var tail = rest(from: now.place)
+        while let end = tail.utf8.firstIndex(of: 10) {
+            let line = String(tail[..<end])
+            let next = now.place + line.utf8.count + 1
+            if let code = now.code {
+                if code.isClosed(by: line) {
+                    finish(now, at: next)
+                    return
+                }
+                let row = code.text(of: line)
+                if now.count == 0 { now.text = row } else { now.text += "\n" + row }
+                now.count += 1
+            } else if let row = MarkdownParser.tableRow(line, columns: now.header.count) {
+                now.rows.append(row)
+            } else {
+                finish(now, at: now.place)
+                return
+            }
+            now.place = next
+            tail = tail[tail.utf8.index(after: end)...]
+        }
+        let line = String(tail)
+        if let code = now.code {
+            let closed = code.isClosed(by: line)
+            let whole = closed ? now.text : now.count == 0 ? code.text(of: line) : now.text + "\n" + code.text(of: line)
+            show(now, .code(language: code.language, text: whole))
+        } else if let row = MarkdownParser.tableRow(line, columns: now.header.count) {
+            show(now, .table(header: now.header, rows: now.rows + [row]))
+        } else {
+            show(now, .table(header: now.header, rows: now.rows))
+            for block in MarkdownParser.blocks(in: [line]) { append(block.kind, at: now.place) }
+        }
+        open = now
+    }
+
+    private mutating func show(_ now: Open, _ kind: MarkdownBlock.Kind) {
+        blocks[now.block] = MarkdownBlock(id: now.block, kind: kind)
+    }
+
+    /// Блок кончился: он и всё до него больше не меняются, остальное разбирается с `place`.
+    private mutating func finish(_ now: Open, at place: Int) {
+        if let code = now.code {
+            show(now, .code(language: code.language, text: now.text))
+        } else {
+            show(now, .table(header: now.header, rows: now.rows))
+        }
+        fixed = (now.block + 1, place)
+        parse()
+    }
+}
+
+/// Конец растущего ответа без недописанной разметки, как `tidyTail` сайта (`agentPace.ts`): иначе «**», «[текст](https://…» и
+/// строка таблицы стояли бы на экране сырыми и пропадали скачком, когда дописан закрывающий знак.
+enum MarkdownTail {
+    /// Меняется только последний блок; пустой не показывается вовсе.
+    static func tidy(_ blocks: [MarkdownBlock]) -> [MarkdownBlock] {
+        guard let last = blocks.last else { return blocks }
+        let kind = tidy(last.kind)
+        guard kind != last.kind else { return blocks }
+        var shown = blocks
+        shown.removeLast()
+        if let kind { shown.append(MarkdownBlock(id: last.id, kind: kind)) }
+        return shown
+    }
+
+    private static func tidy(_ kind: MarkdownBlock.Kind) -> MarkdownBlock.Kind? {
+        switch kind {
+        case .paragraph(let text):
+            return lines(text).map { .paragraph($0) }
+        case .quote(let text):
+            return lines(text).map { .quote($0) }
+        case .heading(let level, let text):
+            let title = inline(text)
+            return title.isEmpty ? nil : .heading(level: level, text: title)
+        case .list(let items):
+            guard let last = items.last else { return kind }
+            var text = last.text
+            // Маркер вложенного пункта, пока он без слов, приклеен к тексту этого.
+            for mark in [" -", " *", " +"] where text.hasSuffix(mark) { text.removeLast(2) }
+            text = inline(text)
+            if text == last.text, !text.isEmpty, !isMarker(text) { return kind }
+            let head = Array(items.dropLast())
+            if text.isEmpty || isMarker(text) { return head.isEmpty ? nil : .list(head) }
+            return .list(head + [MarkdownBlock.ListItem(id: last.id, indent: last.indent, marker: last.marker, text: text)])
+        case .table(let header, let rows):
+            guard let row = rows.last, let index = row.lastIndex(where: { !$0.isEmpty }) else { return kind }
+            let cell = inline(row[index])
+            guard cell != row[index] else { return kind }
+            var shown = rows
+            shown[rows.count - 1][index] = cell
+            return .table(header: header, rows: shown)
+        case .code(let language, let text):
+            // Начатая закрывающая строка — не код, а строка без знаков ещё не нужна: иначе блок в конце укорачивался бы.
+            var shown = Substring(text)
+            let line = text.utf8.lastIndex(of: 10).map { text[text.utf8.index(after: $0)...] } ?? shown
+            if let mark = line.first, mark == "`" || mark == "~", line.allSatisfy({ $0 == mark }) { shown.removeLast(line.count) }
+            if shown.hasSuffix("\n") { shown.removeLast() }
+            return shown.endIndex == text.endIndex ? kind : .code(language: language, text: String(shown))
+        case .math, .image, .rule:
+            return kind
+        }
+    }
+
+    /// Строка таблицы ждёт разделителя под собой, а маркер — своих слов.
+    private static func lines(_ text: String) -> String? {
+        var lines = text.components(separatedBy: "\n")
+        let rows = lines.reversed().prefix { $0.hasPrefix("|") }.count
+        if rows == 1 || rows == 2 {
+            lines.removeLast(rows)
+        } else if let last = lines.last, isMarker(last) {
+            lines.removeLast()
+        }
+        let shown = inline(lines.joined(separator: "\n"))
+        return shown.isEmpty ? nil : shown
+    }
+
+    /// Начало пункта, заголовка, цитаты, черты или задачи без единого слова.
+    private static func isMarker(_ line: String) -> Bool {
+        let text = line.trimmingCharacters(in: .whitespaces)
+        if ["[", "[ ", "[ ]", "[x", "[x]", "[X", "[X]"].contains(text) { return true }
+        guard let first = text.first, text.count <= 10 else { return false }
+        if "-*_=~".contains(first) { return text.count <= 3 && text.allSatisfy { $0 == first } }
+        if first == "+" { return text.count == 1 }
+        if first == "#" { return text.count <= 6 && text.allSatisfy { $0 == "#" } }
+        if first == ">" { return text.allSatisfy { $0 == ">" } }
+        guard let end = text.last, end == "." || end == ")", text.count > 1 else { return false }
+        return text.dropLast().allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Незакрытые `**`, `*`, `~~` и код закрываются, от ссылки до конца её адреса видны только слова, картинка ждёт целиком.
+    static func inline(_ text: String) -> String {
+        guard text.utf8.contains(where: { $0 == 0x2A || $0 == 0x60 || $0 == 0x5B || $0 == 0x7E }) else { return text }
+        var signs = Array(text.unicodeScalars)
+        // Знаки внутри формул — не разметка.
+        for span in MathText.spans(in: text) {
+            let start = text.unicodeScalars.distance(from: text.startIndex, to: span.range.lowerBound)
+            let count = text.unicodeScalars.distance(from: span.range.lowerBound, to: span.range.upperBound)
+            for index in start..<start + count { signs[index] = "x" }
+        }
+        let count = signs.count
+        var hidden = Set<Int>()
+        var end = count
+        /// Открытые выделения: знак, сколько их и где они начались.
+        var open: [(mark: Unicode.Scalar, count: Int, start: Int)] = []
+        var ticks = 0
+        var index = 0
+
+        func run(_ start: Int) -> Int {
+            var stop = start
+            while stop < count, signs[stop] == signs[start] { stop += 1 }
+            return stop - start
+        }
+        func isBlank(_ from: Int) -> Bool {
+            from >= end || (from..<end).allSatisfy { hidden.contains($0) || signs[$0].properties.isWhitespace }
+        }
+
+        while index < end {
+            let sign = signs[index]
+            let before = index > 0 ? signs[index - 1] : nil
+            if sign == "\\" {
+                index += 2
+            } else if sign == "`" {
+                let length = run(index)
+                var close = index + length
+                while close < count {
+                    guard signs[close] == "`" else { close += 1; continue }
+                    let found = run(close)
+                    if found == length { break }
+                    close += found
+                }
+                if close < count {
+                    index = close + length
+                } else {
+                    if isBlank(index + length) { end = index } else { ticks = length }
+                    index = count
+                }
+            } else if sign == "[" {
+                index = link(from: index, before: before)
+            } else if sign == "*" || sign == "~" {
+                let length = run(index)
+                if length <= 3, sign == "*" || length == 2 { emphasis(at: index, length: length, before: before) }
+                index += length
+            } else {
+                index += 1
+            }
+        }
+
+        /// Конец ссылки или место, откуда читать дальше.
+        func link(from start: Int, before: Unicode.Scalar?) -> Int {
+            var close = start + 1
+            while close < count, signs[close] != "]" {
+                if signs[close] == "[" || signs[close] == "\n" { return start + 1 }
+                close += 1
+            }
+            let picture = before == "!"
+            // Номер источника — не ссылка: дописанный остаётся, недописанный ждёт скобки.
+            let numbers = signs[(start + 1)..<close].allSatisfy { ("0"..."9").contains($0) || $0 == "," || $0 == ";" || $0 == " " }
+            guard close < count else {
+                if !picture, isWord(before) { return start + 1 }
+                if picture { end = start - 1 } else if numbers { end = start } else { hidden.insert(start) }
+                return picture || numbers ? count : start + 1
+            }
+            if close + 1 == count {
+                if picture { end = start - 1 } else if !numbers, !isWord(before) { hidden.formUnion([start, close]) }
+                return start + 1
+            }
+            guard signs[close + 1] == "(" else { return start + 1 }
+            var depth = 0
+            for place in (close + 1)..<count {
+                if signs[place] == "\n" { return start + 1 }
+                if signs[place] == "(" { depth += 1 }
+                if signs[place] == ")" { depth -= 1 }
+                if depth == 0 { return place + 1 }
+            }
+            if picture {
+                end = start - 1
+            } else {
+                hidden.insert(start)
+                end = close
+            }
+            return picture ? count : start + 1
+        }
+
+        func isWord(_ sign: Unicode.Scalar?) -> Bool {
+            guard let sign else { return false }
+            return sign.properties.isAlphabetic || sign.properties.numericType != nil
+        }
+
+        func emphasis(at start: Int, length: Int, before: Unicode.Scalar?) {
+            let next = start + length < end ? signs[start + length] : nil
+            let spaceBefore = before?.properties.isWhitespace ?? true, spaceAfter = next?.properties.isWhitespace ?? true
+            let markBefore = !spaceBefore && !isWord(before), markAfter = !spaceAfter && !isWord(next)
+            var left = length
+            if !spaceBefore, !markBefore || spaceAfter || markAfter, let place = open.lastIndex(where: { $0.mark == signs[start] }) {
+                if open[place].count <= left {
+                    left -= open[place].count
+                    open.removeSubrange(place...)
+                } else if next == nil {
+                    // Закрывающий знак пришёл не целиком.
+                    end = start
+                    return
+                } else if open[place].count == 3 {
+                    open[place].count -= left
+                    open.removeSubrange((place + 1)...)
+                    left = 0
+                }
+            }
+            guard left > 0 else { return }
+            if next == nil {
+                // Начало выделения без слов; «5*» — просто знак.
+                if left == length, length > 1 || spaceBefore || before.map({ "([{«„“\"'—–-/|*~".unicodeScalars.contains($0) }) == true { end = start }
+            } else if !spaceAfter, !markAfter || spaceBefore || markBefore {
+                open.append((signs[start], left, start))
+            }
+        }
+
+        // Выделение, от которого осталось одно начало, не показывается.
+        while let last = open.last, ticks == 0, isBlank(last.start + last.count) {
+            end = min(end, last.start)
+            open.removeLast()
+        }
+        guard end < count || !hidden.isEmpty || !open.isEmpty || ticks > 0 else { return text }
+        var shown = String.UnicodeScalarView()
+        for (place, sign) in text.unicodeScalars.prefix(end).enumerated() where !hidden.contains(place) { shown.append(sign) }
+        guard !open.isEmpty || ticks > 0 else { return String(shown) }
+        // Закрывающие знаки — сразу за последним словом: после пробела они не закрыли бы ничего.
+        var blank = String.UnicodeScalarView()
+        while let last = shown.last, last.properties.isWhitespace {
+            blank.insert(shown.removeLast(), at: blank.startIndex)
+        }
+        shown.append(contentsOf: String(repeating: "`", count: ticks).unicodeScalars)
+        for mark in open.reversed() { shown.append(contentsOf: String(repeating: Character(mark.mark), count: mark.count).unicodeScalars) }
+        shown.append(contentsOf: blank)
+        return String(shown)
+    }
+}
+
+/// Длинный растущий текст кусками: дописанное меняет только последний, и заново раскладывается только он.
+enum TextPieces {
+    /// Режется по переводам строк, куски — не короче `size` байт. Склеенные через перевод строки, они дают тот же текст.
+    static func split(_ text: String, size: Int = 1500) -> [String] {
+        var pieces: [String] = []
+        var start = text.startIndex
+        while let from = text.utf8.index(start, offsetBy: size, limitedBy: text.endIndex), let end = text.utf8[from...].firstIndex(of: 10) {
+            pieces.append(String(text[start..<end]))
+            start = text.utf8.index(after: end)
+        }
+        pieces.append(String(text[start...]))
+        return pieces
+    }
+}
+
+extension String {
+    /// Начинается с тех же байтов: одно сравнение памяти вместо перебора знаков.
+    func starts(withBytesOf old: String) -> Bool {
+        guard utf8.count >= old.utf8.count else { return false }
+        let same = utf8.withContiguousStorageIfAvailable { new in
+            old.utf8.withContiguousStorageIfAvailable { old in old.isEmpty || memcmp(new.baseAddress!, old.baseAddress!, old.count) == 0 }
+        }
+        return (same ?? nil) ?? utf8.starts(with: old.utf8)
     }
 }

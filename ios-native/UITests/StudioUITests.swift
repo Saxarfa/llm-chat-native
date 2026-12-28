@@ -184,7 +184,7 @@ final class StudioUITests: XCTestCase {
         let create = element(app, "studio.create")
         XCTAssertTrue(create.isEnabled)
         let thumbs = app.buttons.matching(identifier: "studio.thumb.strip")
-        let before = thumbs.element(boundBy: 0).label
+        let before = thumbs.count
         create.tap()
         let stop = app.buttons["Остановить генерацию"].firstMatch
         XCTAssertTrue(stop.waitForExistence(timeout: 5), "плитка идущего арта в ленте")
@@ -193,7 +193,8 @@ final class StudioUITests: XCTestCase {
         // Готовый арт встаёт на место своей плитки: пустая с крестиком не остаётся (замечание 28.12.2026).
         wait(stop, "exists == false", timeout: 15)
         wait(thumbs.element(boundBy: 0), "selected == true")
-        XCTAssertNotEqual(thumbs.element(boundBy: 0).label, before, "первым в ленте стоит новый арт")
+        // Подписи артов с одним промптом равны, поэтому новый виден по числу плиток.
+        XCTAssertEqual(thumbs.count, before + 1, "новый арт встал в ленту")
         sleep(1)
         snap("ui-05-done")
     }

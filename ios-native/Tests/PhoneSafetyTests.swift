@@ -36,6 +36,11 @@ final class PhoneSafetyTests: XCTestCase {
         let first = open(a, after: a)
         check(first, "a")
         let second = open(b, after: a)
+        XCTAssertNotEqual(first.engineSession("same"), second.engineSession("same"))
+        XCTAssertEqual(second.engineSession("same"), open(b, after: b).engineSession("same"))
+        XCTAssertNotEqual(first.engineSession(second.engineSession("same")), second.engineSession("same"))
+        XCTAssertEqual(second.engineSession(PhoneService.compact), PhoneService.compact)
+        XCTAssertFalse(PhoneService.keeps(second.engineSession("temp_x")))
         let legacy = "pc.test-0-1"
         XCTAssertEqual(first.accountFolder(legacy, userID: 1), legacy)
         XCTAssertNotEqual(first.accountFolder(legacy, userID: 1), second.accountFolder(legacy, userID: 1))
@@ -146,7 +151,10 @@ final class PhoneSafetyTests: XCTestCase {
         let secrets = SecretBox(get: { box[$0] }, set: { box[$1] = $0 })
         let user = try JSONDecoder().decode(User.self, from: Data(#"{"id":1,"username":"qa","display_name":"QA"}"#.utf8))
         let file = folder.appendingPathComponent("session.json")
-        func written() throws -> String { String(decoding: try Data(contentsOf: file), as: UTF8.self) }
+        func written() throws -> String {
+            PhoneDisk.shared.flush()
+            return String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        }
         func key(_ store: PhoneStore) -> String? { ChatConfig.dict(store.loadSession()?.settings["settings"])["tavilyApiKey"] as? String }
 
         let store = PhoneStore(folder: folder, secrets: secrets)
@@ -164,11 +172,13 @@ final class PhoneSafetyTests: XCTestCase {
         // Файл прежней версии: ключ переезжает при первом чтении.
         let old: [String: Any] = ["user": ["id": 1, "username": "qa", "display_name": "QA"] as [String: Any],
                                   "settings": ["settings": ["tavilyApiKey": "tvly-старый"] as [String: Any]] as [String: Any]]
+        store.flush()
         try JSONSerialization.data(withJSONObject: old).write(to: file)
-        XCTAssertEqual(key(store), "tvly-старый")
+        let updated = PhoneStore(folder: folder, secrets: secrets)
+        XCTAssertEqual(key(updated), "tvly-старый")
         XCTAssertFalse(try written().contains("старый"))
-        XCTAssertEqual(key(store), "tvly-старый")
-        store.clear()
+        XCTAssertEqual(key(PhoneStore(folder: folder, secrets: secrets)), "tvly-старый")
+        updated.clear()
         XCTAssertTrue(box.isEmpty)
     }
 

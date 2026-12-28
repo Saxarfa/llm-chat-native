@@ -59,7 +59,7 @@ extension AppModel {
         guard WebPicture.isStored(path) else { return nil }
         let key = "web:" + path
         if ImageStore.data(key) != nil { return key }
-        guard let api, let data = try? await api.data(path), ImageStore.fileExtension(data) != nil else { return nil }
+        guard let data = try? await storedPicture("web-" + path, { try await $0.data(path) }), ImageStore.fileExtension(data) != nil else { return nil }
         ImageStore.put(data, key: key)
         return key
     }

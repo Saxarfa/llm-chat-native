@@ -198,6 +198,15 @@ enum PhoneFiles {
         return made
     }
 
+    /// Готовит этот текст заранее и в стороне: на большом документе он собирается долго, и главный поток стоял бы.
+    static func prepare(_ messages: [[String: Any]], capacity: Int) async {
+        let list = messages.filter { $0["attachments"] != nil }
+        guard !list.isEmpty else { return }
+        await Task.detached(priority: .userInitiated) {
+            for message in list { _ = block(message, capacity: capacity) }
+        }.value
+    }
+
     static func block(_ files: [(name: String, text: String)], question: String, budget: Int) -> String {
         guard !files.isEmpty else { return "" }
         let sizes = files.map { PhoneContext.tokens($0.text) }

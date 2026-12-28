@@ -64,19 +64,38 @@ struct ContextSheet: View {
     @State private var busy = false
     @State private var problem: String?
     @State private var showsSummary = false
+    @State private var attempt = 0
+
+    /// До ответа ПК — последнее известное: иначе окно вырастало бы посреди выезда.
+    private var shown: CompactInfo? {
+        if let info { return info }
+        guard let id = model.activeChatID, !PhoneModelID.isPhone(model.activeModelID), let known = model.contextInfos[id],
+              known.branch == model.activeBranchID else { return nil }
+        return known
+    }
 
     var body: some View {
         let usage = model.activeContext
+        let info = shown
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let usage { usageSection(usage) }
                     if let info { compactSection(info) }
-                    if info == nil, let problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
-                    if let info, info.onServer {
-                        ContextNotes(info: info, locked: busy || info.busy || model.activeLive != nil) { action, values in
-                            act { try await model.changeNotes($0, action: action, values: values) }
+                    if info == nil, let problem {
+                        SettingsNote(text: problem, symbol: "exclamationmark.triangle")
+                        Button("Повторить") {
+                            self.problem = nil
+                            attempt += 1
                         }
+                        .buttonStyle(PillButtonStyle())
+                    }
+                    if let info, info.onServer {
+                        ContextNotes(info: info, locked: info.busy || model.activeLive != nil, busy: busy, change: { action, values in
+                            act({ if action == "suggest_notes", let on = values["value"] as? Bool { $0.suggest = on } }) {
+                                try await model.changeNotes($0, action: action, values: values)
+                            }
+                        }, save: save)
                     }
                 }
                 .padding(.horizontal, RowMetrics.cardInset)
@@ -88,7 +107,7 @@ struct ContextSheet: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $showsSummary) {
                 SummaryPage(info: info ?? CompactInfo(), busy: busy, onClear: { act { try await model.clearSummary($0) } }) { text in
-                    act { try await model.changeNotes($0, action: "edit_summary", values: ["text": text]) }
+                    await save("edit_summary", ["text": text])
                 }
             }
         }
@@ -97,12 +116,16 @@ struct ContextSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(Radius.panel)
-        .task(id: model.summaryRevision) {
+        .task(id: "\(model.summaryRevision)-\(attempt)") {
             let session = model.activeChatID
-            info = await model.compactInfo() ?? info
+            self.info = await model.compactInfo() ?? self.info
+            let failure = "Не удалось загрузить состояние контекста."
+            if shown != nil {
+                if problem == failure { problem = nil }
+            } else if model.canPin, session == model.activeChatID, !Task.isCancelled { problem = failure }
             guard requestCompact, !requested, session == model.activeChatID, !Task.isCancelled else { return }
             requested = true
-            guard let info, !info.busy, model.activeLive == nil, model.preview == nil else {
+            guard let info = self.info, !info.busy, model.activeLive == nil, model.preview == nil else {
                 problem = "Сжатие сейчас недоступно."
                 return
             }
@@ -112,7 +135,7 @@ struct ContextSheet: View {
 
     private func height(_ usage: ContextUsage?) -> CGFloat {
         let rows = usage?.instruction == nil ? 1 : usage?.summary == nil ? 3 : 4
-        return 234 + CGFloat(rows) * RowMetrics.height + (info == nil ? 0 : 66 + RowMetrics.height * 3)
+        return 234 + CGFloat(rows) * RowMetrics.height + (shown == nil ? 0 : 66 + RowMetrics.height * 3)
     }
 
     // MARK: - Занято
@@ -121,7 +144,7 @@ struct ContextSheet: View {
         let approx = usage.estimated ? "≈ " : ""
         let progress = model.activeChatID.flatMap { model.compacting[$0] }
         ContextMeter(used: usage.used, capacity: usage.capacity, estimated: usage.estimated,
-                     compacting: progress != nil || info?.busy == true, caption: progressTitle(progress))
+                     compacting: progress != nil || shown?.busy == true, caption: progressTitle(progress))
         if let share = usage.fraction {
             bar(usage, share)
                 .padding(.horizontal, 4)
@@ -188,8 +211,9 @@ struct ContextSheet: View {
         let progress = model.activeChatID.flatMap { model.compacting[$0] }
         SettingsCard {
             ToggleRow(title: "Сжимать старую переписку", isOn: info.auto) { on in
-                act { try await model.setAutoCompact(on, info: $0) }
+                act({ $0.auto = on }) { try await model.setAutoCompact(on, info: $0) }
             }
+            .allowsHitTesting(!busy)
             CardDivider()
             Button {
                 Haptics.tap()
@@ -248,22 +272,42 @@ struct ContextSheet: View {
         return "Сжимаю: \(progress.done + 1) из \(progress.total)"
     }
 
-    /// Действие со сжатием: новое состояние — в окно, ошибка — строкой под карточкой.
-    private func act(_ work: @escaping (CompactInfo) async throws -> CompactInfo) {
-        guard !busy, let info else { return }
+    /// Действие со сжатием: новое состояние — в окно, ошибка — строкой под карточкой. `change` — чего ждать от ПК:
+    /// без него переключатель до ответа отскакивал бы назад.
+    private func act(_ change: ((inout CompactInfo) -> Void)? = nil, _ work: @escaping (CompactInfo) async throws -> CompactInfo) {
+        guard !busy, let before = shown else { return }
         busy = true
         problem = nil
+        if let change {
+            var next = before
+            change(&next)
+            info = next
+        }
         Task {
-            do {
-                self.info = try await work(info)
-                await model.measureContext()
-            } catch is PhoneLoadCancelled {
-            } catch {
-                problem = (error as? PhoneEngineError)?.message ?? (error as? APIError)?.message ?? error.localizedDescription
-                self.info = await model.compactInfo() ?? info
-                Haptics.error()
-            }
+            problem = await finish(before, work)
             busy = false
+        }
+    }
+
+    /// Правка текста из редактора: причина отказа остаётся в нём.
+    private func save(_ action: String, _ values: [String: Any]) async -> String? {
+        guard !busy, let before = shown else { return "Идёт другое действие. Сохраните ещё раз." }
+        busy = true
+        defer { busy = false }
+        return await finish(before) { try await model.changeNotes($0, action: action, values: values) }
+    }
+
+    private func finish(_ before: CompactInfo, _ work: (CompactInfo) async throws -> CompactInfo) async -> String? {
+        do {
+            info = try await work(before)
+            await model.measureContext()
+            return nil
+        } catch is PhoneLoadCancelled {
+            return nil
+        } catch {
+            info = await model.compactInfo() ?? before
+            Haptics.error()
+            return (error as? PhoneEngineError)?.message ?? (error as? APIError)?.message ?? error.localizedDescription
         }
     }
 
@@ -289,7 +333,7 @@ private struct SummaryPage: View {
     let info: CompactInfo
     let busy: Bool
     let onClear: () -> Void
-    let onEdit: (String) -> Void
+    let onEdit: (String) async -> String?
     @State private var confirm = false
     @State private var editing = false
 

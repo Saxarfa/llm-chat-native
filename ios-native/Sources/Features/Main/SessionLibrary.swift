@@ -11,7 +11,8 @@ struct SessionOverlays: View {
         VStack(spacing: 0) {
             if let chat = model.undoDelete {
                 UndoDeleteBar(title: chat.title)
-                    .padding(.bottom, 84)
+                    // Выше строки-капсулы с панелью разделов и карточки над клавиатурой: поле ввода остаётся свободным.
+                    .padding(.bottom, 118)
                     .transition(.opacity.combined(with: .offset(y: 12)))
             }
             Color.clear.frame(height: 0)
@@ -289,6 +290,8 @@ struct TrashSheet: View {
                 items.removeAll { $0.id == item.id }
             } catch {
                 failed = (error as? APIError)?.message ?? "Не удалось удалить сессию."
+                // ПК не отвечает: каждая следующая ждала бы ещё 20 с.
+                if (error as? APIError)?.status == 0 { break }
             }
         }
         problem = failed

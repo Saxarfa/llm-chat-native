@@ -33,7 +33,8 @@ struct StudioHistoryPanel: View {
 
     var body: some View {
         let key = request
-        let current = received == key
+        // Сетка гаснет, только когда просят другую выдачу. Звезда, удаление и новый арт обновляют ту же молча.
+        let current = received?.filter == key.filter && received?.attempt == key.attempt
         let invalid = filter.invalidDates()
         VStack(spacing: 10) {
             header(current: current, invalid: invalid)
@@ -46,14 +47,15 @@ struct StudioHistoryPanel: View {
             } else if let failure {
                 SettingsNote(text: failure, symbol: "exclamationmark.circle")
                 Button("Повторить") { attempt += 1 }
-            } else if let error = studio.error {
-                SettingsNote(text: error, symbol: "exclamationmark.circle")
             } else if let flash = studio.flash {
                 SettingsNote(text: flash, symbol: "checkmark.circle")
+            } else if let error = studio.error {
+                SettingsNote(text: error, symbol: "exclamationmark.circle")
             }
             ScrollView {
                 if let page, !invalid {
-                    if current && page.jobs.isEmpty {
+                    // Удалили всю страницу — следующая ещё в пути, «не найдено» мелькнуло бы зря.
+                    if received == key && page.jobs.isEmpty {
                         SettingsNote(text: "Артов не найдено.")
                     } else {
                         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
@@ -66,7 +68,8 @@ struct StudioHistoryPanel: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
-            .id(filter.page)
+            // Другая страница начинается сверху вместе со своими артами, а не раньше их.
+            .id(received?.filter.page)
             if let undo = studio.undo { StudioUndoBar(undo: undo).transition(.opacity) }
             if let page, page.lastPage > 0 {
                 HStack {
@@ -85,6 +88,7 @@ struct StudioHistoryPanel: View {
         .animation(Theme.appear, value: studio.undo)
         .animation(Theme.appear, value: studio.flash)
         .animation(Theme.appear, value: current)
+        .animation(Theme.appear, value: studio.export == nil)
         .foregroundStyle(Theme.ink)
         .padding(.horizontal, 16)
         .task(id: key) { await load(key) }
@@ -105,7 +109,7 @@ struct StudioHistoryPanel: View {
     private var chosen: [StudioJob] { (page?.jobs ?? []).filter { picked.contains($0.id) } }
 
     private func header(current: Bool, invalid: Bool) -> some View {
-        SheetDismissBar(title: "История артов", subtitle: current ? page.map { "Найдено: \($0.total)" } : nil) {
+        SheetDismissBar(title: "История артов", subtitle: invalid || failure != nil ? nil : page.map { "Найдено: \($0.total)" }) {
             if !current && failure == nil && !invalid {
                 ProgressView().controlSize(.small).tint(Theme.muted)
                     .frame(width: Theme.headerButton, height: Theme.headerButton)
@@ -186,6 +190,7 @@ struct StudioHistoryPanel: View {
                     let arts = chosen
                     Task {
                         if await studio.delete(arts) {
+                            page?.drop(Set(arts.map(\.id)))
                             picked = []
                             picking = false
                         }
@@ -212,14 +217,13 @@ struct StudioHistoryPanel: View {
             .contentShape(Rectangle())
     }
 
-    /// После удачи выбор снят; при отказе он остаётся, чтобы повторить.
-    private func start(_ action: @escaping ([StudioJob]) async -> Bool) {
+    /// Готовое снимается с выбора; не вышедшее остаётся отмеченным, чтобы повторить.
+    private func start(_ action: @escaping ([StudioJob]) async -> Set<String>) {
         let arts = chosen
         work = Task {
-            if await action(arts) {
-                picked = []
-                picking = false
-            }
+            let left = await action(arts)
+            picked.formIntersection(left)
+            if left.isEmpty { picking = false }
         }
     }
 
@@ -246,7 +250,7 @@ struct StudioHistoryPanel: View {
                 studio.historyFilter.favorites.toggle()
                 studio.historyFilter.page = 0
             } label: {
-                LineIcon(filter.favorites ? "star.fill" : "star", size: IconSize.row).frame(width: 42, height: 44)
+                IconSwap(filter.favorites ? "star.fill" : "star", size: IconSize.row).frame(width: 42, height: 44)
             }
             Menu {
                 Picker("Модель", selection: binding(\.model)) {
@@ -284,7 +288,8 @@ struct StudioHistoryPanel: View {
         failure = nil
         guard !key.filter.invalidDates() else { return }
         do {
-            if model.preview == nil { try await Task.sleep(for: .milliseconds(250)) }
+            // Пауза — для набора запроса (и пока выезжает само окно). Страница, фильтр и новая ревизия её не ждут.
+            if model.preview == nil, received?.filter.query != key.filter.query { try await Task.sleep(for: .milliseconds(250)) }
             let result = try await studio.history(key.filter)
             guard !Task.isCancelled, request == key else { return }
             if key.filter.page > result.lastPage {
@@ -363,7 +368,7 @@ struct StudioHistoryPanel: View {
                 .disabled(!studio.canReuse)
             }
             Button("Удалить", icon: "trash", role: .destructive) {
-                Task { await studio.delete(job) }
+                Task { if await studio.delete(job) { page?.drop([job.id]) } }
             }
         }
     }

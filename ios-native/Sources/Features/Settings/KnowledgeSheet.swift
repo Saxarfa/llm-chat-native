@@ -7,6 +7,8 @@ struct KnowledgeSheet: View {
     @Environment(AppModel.self) private var model
     /// Открытые базы по `id`: страница берёт базу из свежего списка, имя и число документов не устаревают.
     @State private var path: [String] = []
+    /// Открытые базы, какими они были в списке: удалённая уезжает со своей страницей, а не с пустой.
+    @State private var opened: [String: KnowledgeLibrary] = [:]
     @State private var loaded = false
     @State private var failed = false
     @State private var creating = false
@@ -20,7 +22,7 @@ struct KnowledgeSheet: View {
                 .background(Theme.sheet)
                 .toolbar(.hidden, for: .navigationBar)
                 .navigationDestination(for: String.self) { id in
-                    if let library = model.knowledgeLibraries.first(where: { $0.id == id }) {
+                    if let library = model.knowledgeLibraries.first(where: { $0.id == id }) ?? opened[id] {
                         LibraryView(library: library, onRemoved: { path.removeAll() })
                     }
                 }
@@ -30,8 +32,11 @@ struct KnowledgeSheet: View {
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(Radius.panel)
         .task(id: model.knowledgeRevision) {
-            failed = !(await model.loadLibraries())
+            let done = await model.loadLibraries()
+            guard !Task.isCancelled else { return }
+            failed = !done
             loaded = true
+            for library in model.knowledgeLibraries where opened[library.id] != nil { opened[library.id] = library }
             // Открытую базу удалили в другом месте — страница закрывается, а не остаётся пустой.
             if !failed, let id = path.last, !model.knowledgeLibraries.contains(where: { $0.id == id }) {
                 path.removeAll()
@@ -70,6 +75,7 @@ struct KnowledgeSheet: View {
                                 if index > 0 { CardDivider() }
                                 Button {
                                     Haptics.tap()
+                                    opened[library.id] = library
                                     path.append(library.id)
                                 } label: {
                                     HStack(spacing: 12) {
@@ -146,6 +152,8 @@ private struct LibraryView: View {
     let onRemoved: () -> Void
 
     @State private var documents: [KnowledgeDocument]?
+    /// Список не загрузился ни разу. Сбой повторной сверки не показывается: она идёт сама раз в три секунды.
+    @State private var failure: String?
     @State private var loadID = UUID()
     @State private var busy = false
     @State private var notice: String?
@@ -220,6 +228,13 @@ private struct LibraryView: View {
                                 }
                             }
                         }
+                    } else if let failure {
+                        SettingsNote(text: failure, symbol: "exclamationmark.circle")
+                        Button("Повторить") {
+                            self.failure = nil
+                            Task { await load() }
+                        }
+                        .buttonStyle(PillButtonStyle(fill: Theme.fill))
                     } else {
                         ProgressView()
                             .tint(Theme.muted)
@@ -263,7 +278,7 @@ private struct LibraryView: View {
         .confirmationDialog("Удалить базу «\(library.name)»?", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("Удалить", role: .destructive) {
                 Task {
-                    if await perform({ try await model.deleteLibrary(library) }) { onRemoved() }
+                    if await perform(reload: false, { try await model.deleteLibrary(library) }) { onRemoved() }
                 }
             }
             Button("Отмена", role: .cancel) {}
@@ -353,22 +368,22 @@ private struct LibraryView: View {
             let items = try await model.documents(in: library)
             guard !Task.isCancelled, loadID == request else { return }
             documents = items
+            failure = nil
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled, loadID == request else { return }
-            if documents == nil { documents = [] }
-            notice = (error as? APIError)?.message ?? "Не удалось загрузить документы."
+            failure = (error as? APIError)?.message ?? "Не удалось загрузить документы."
         }
     }
 
     @discardableResult
-    private func perform(_ work: () async throws -> Void) async -> Bool {
+    private func perform(reload: Bool = true, _ work: () async throws -> Void) async -> Bool {
         busy = true
         defer { busy = false }
         do {
             try await work()
             Haptics.success()
-            await load()
+            if reload { await load() }
             return true
         } catch {
             Haptics.error()
@@ -381,19 +396,22 @@ private struct LibraryView: View {
         busy = true
         defer { busy = false }
         var duplicates = 0
-        for url in urls {
+        var lines: [String] = []
+        for (index, url) in urls.enumerated() {
             do {
                 if try await model.uploadDocument(url, to: library) { duplicates += 1 }
             } catch {
-                Haptics.error()
-                notice = "\(url.lastPathComponent): " + ((error as? APIError)?.message ?? "не удалось загрузить.")
+                let reason = (error as? APIError)?.message ?? "не удалось загрузить."
+                lines.append("\(url.lastPathComponent): \(reason)")
+                // Негодный файл не мешает остальным, а без связи не уйдут и они.
+                guard reason == APIError.unreachable.message else { continue }
+                lines += urls[(index + 1)...].map { "\($0.lastPathComponent): не загружен." }
                 break
             }
         }
-        if notice == nil {
-            Haptics.success()
-            if duplicates > 0 { notice = duplicates == urls.count ? "Этот файл уже есть в базе." : "Часть файлов уже была в базе." }
-        }
+        if lines.isEmpty { Haptics.success() } else { Haptics.error() }
+        if duplicates > 0 { lines.append(duplicates == urls.count ? "Этот файл уже есть в базе." : "Часть файлов уже была в базе.") }
+        if !lines.isEmpty { notice = lines.joined(separator: "\n") }
         await load()
     }
 }

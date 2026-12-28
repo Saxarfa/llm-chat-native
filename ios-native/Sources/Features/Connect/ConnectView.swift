@@ -82,6 +82,7 @@ struct ConnectView: View {
             .disabled(busy || address.trimmingCharacters(in: .whitespaces).isEmpty)
             .padding(.top, 8)
         }
+        .animation(Theme.appear, value: error)
         .onAppear {
             if address.isEmpty, let url = model.serverURL {
                 address = url.absoluteString

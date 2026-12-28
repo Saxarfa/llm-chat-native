@@ -52,8 +52,56 @@ final class SiteCache: @unchecked Sendable {
         return try? Data(contentsOf: folder.appendingPathComponent(name))
     }
 
+    /// Прочитанное до того, как открылась папка.
+    private final class Warmed {
+        let place: URL
+        let group = DispatchGroup()
+        var values: [String: Any] = [:]
+        init(_ place: URL) { self.place = place }
+    }
+    private var warmed: Warmed?
+
+    /// Читает и разбирает файлы аккаунта в стороне, пока запускается приложение: `early` и `json` берут их готовыми.
+    func warm(_ account: String, _ readers: [String: (Data) -> Any?]) {
+        guard let place = root?.appendingPathComponent(Self.safe(account), isDirectory: true) else { return }
+        let next = Warmed(place)
+        lock.lock()
+        warmed = next
+        lock.unlock()
+        for (name, read) in readers {
+            DispatchQueue.global(qos: .userInteractive).async(group: next.group) {
+                guard let data = try? Data(contentsOf: place.appendingPathComponent(name)), let value = read(data) else { return }
+                self.lock.lock()
+                next.values[name] = value
+                self.lock.unlock()
+            }
+        }
+    }
+
+    /// Прочитанное заранее — один раз и только для открытой сейчас папки.
+    func early(_ name: String) -> Any? {
+        lock.lock()
+        let ready = warmed.flatMap { $0.place == place ? $0 : nil }
+        lock.unlock()
+        guard let ready else { return nil }
+        ready.group.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        return ready.values.removeValue(forKey: name)
+    }
+
+    /// Запуск закончен: лишнее в памяти не держится.
+    func cool() {
+        lock.lock()
+        warmed = nil
+        lock.unlock()
+    }
+
+    static func object(_ data: Data) -> [String: Any]? { try? JSONSerialization.jsonObject(with: data) as? [String: Any] }
+
     func json(_ name: String) -> [String: Any]? {
-        data(name).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        if let ready = early(name) as? [String: Any] { return ready }
+        return data(name).flatMap(Self.object)
     }
 
     /// Запись идёт в своей очереди: главный поток её не ждёт. Папка — та, что открыта сейчас, даже если к записи её сменили.
@@ -125,7 +173,8 @@ final class AgentArchive: @unchecked Sendable {
     private let queue = DispatchQueue(label: "llmchat.agent-archive", qos: .utility)
     private var items: [[String: Any]] = []
     private var status: [String: Any] = [:]
-    private var waiting = false
+    private var waiting: UUID?
+    private var working = false
 
     func take(_ update: [String: Any], into cache: SiteCache, after delay: TimeInterval = 3) {
         guard let kind = update["type"] as? String, ["snapshot", "items", "status"].contains(kind) else { return }
@@ -143,10 +192,15 @@ final class AgentArchive: @unchecked Sendable {
             default:
                 self.status = update["status"] as? [String: Any] ?? self.status
             }
-            guard !self.waiting else { return }
-            self.waiting = true
-            self.queue.asyncAfter(deadline: .now() + delay) {
-                self.waiting = false
+            // Пока идёт ход, копия пишется целиком и часто незачем — реже; ход кончился — в обычный срок.
+            let busy = self.status["busy"] as? Bool == true
+            guard self.waiting == nil || (self.working && !busy) else { return }
+            let turn = UUID()
+            self.waiting = turn
+            self.working = busy
+            self.queue.asyncAfter(deadline: .now() + (busy ? delay * 7 : delay)) {
+                guard self.waiting == turn else { return }
+                self.waiting = nil
                 guard !self.status.isEmpty else { return }
                 cache.put(self.saved, as: Self.name)
             }

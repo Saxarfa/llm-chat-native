@@ -191,23 +191,138 @@ struct SecretBox {
     static let keychain = SecretBox(get: { Keychain.get("settings." + $0) }, set: { Keychain.set($0, for: "settings." + $1) })
 }
 
+/// Диск хранилища: запись и удаление идут по порядку в своей очереди, главный поток их не ждёт — сессия с фото собирается в JSON
+/// десятки миллисекунд. Очередь одна на все хранилища: открытая заново папка читается после того, что в неё ещё дописывалось.
+final class PhoneDisk: @unchecked Sendable {
+    static let shared = PhoneDisk()
+
+    private let queue = DispatchQueue(label: "llmchat.phone-store", qos: .userInitiated)
+    private let lock = NSLock()
+    /// Номер последней правки каждого файла: пока запись ждала очереди, могла прийти новая — тогда пишется только она.
+    private var turns: [URL: Int] = [:]
+
+    private func next(_ url: URL) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let turn = (turns[url] ?? 0) + 1
+        turns[url] = turn
+        return turn
+    }
+
+    private func isLast(_ turn: Int, _ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return turns[url] == turn
+    }
+
+    /// Прежний файл `old` уходит только после удачной записи нового.
+    func write(_ url: URL, replacing old: URL? = nil, _ make: @escaping () -> [String: Any]) {
+        let turn = next(url)
+        queue.async {
+            guard self.isLast(turn, url), let data = try? JSONSerialization.data(withJSONObject: make()) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard (try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil else { return }
+            if let old { try? FileManager.default.removeItem(at: old) }
+        }
+    }
+
+    func remove(_ urls: [URL]) {
+        for url in urls { _ = next(url) }
+        queue.async { for url in urls { try? FileManager.default.removeItem(at: url) } }
+    }
+
+    /// Папка уходит сразу: выход из аккаунта не оставляет за собой ничего, даже если приложение тут же закроют.
+    func wipe(_ folder: URL) {
+        lock.lock()
+        for url in turns.keys where url.path.hasPrefix(folder.path + "/") { turns[url, default: 0] += 1 }
+        lock.unlock()
+        queue.sync { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    /// Дождаться записанного.
+    func flush() { queue.sync {} }
+
+    func settled() async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in queue.async { done.resume() } }
+    }
+}
+
+/// Сессии с диска. Читаются и разбираются в стороне, по файлу на ядро, пока строится первый экран: с фото их десятки мегабайт.
+private final class SavedChats: @unchecked Sendable {
+    private let group = DispatchGroup()
+    private var chats: [String: LocalChat] = [:]
+    private var legacy: [String: URL] = [:]
+
+    init(_ folder: URL?) {
+        guard let folder else { return }
+        DispatchQueue.global(qos: .userInteractive).async(group: group) { self.read(folder) }
+    }
+
+    /// Прочитанное; ещё не всё — ждёт. Отдаётся один раз: оставшаяся тут копия держала бы в памяти прежние переписки с фото.
+    func take() -> (chats: [String: LocalChat], legacy: [String: URL]) {
+        group.wait()
+        defer {
+            chats = [:]
+            legacy = [:]
+        }
+        return (chats, legacy)
+    }
+
+    private func read(_ folder: URL) {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".json") }
+        var found = [LocalChat?](repeating: nil, count: names.count)
+        found.withUnsafeMutableBufferPointer { buffer in
+            let places = buffer
+            DispatchQueue.concurrentPerform(iterations: names.count) { index in
+                guard let data = try? Data(contentsOf: folder.appendingPathComponent(names[index])),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                places[index] = LocalChat(json: json)
+            }
+        }
+        for (name, chat) in zip(names, found) {
+            guard let chat, !chat.isTemporary else { continue }
+            if name != PhoneStore.fileName(chat.id) {
+                guard !name.hasPrefix("~") else { continue }
+                legacy[chat.id] = folder.appendingPathComponent(name)
+                // После прерванного переноса на диске могут остаться обе записи.
+                if chats[chat.id] != nil { continue }
+            }
+            chats[chat.id] = chat
+        }
+    }
+}
+
 /// Хранилище чатов телефона и снимка входа: папка `Application Support/PhoneChats`,
 /// по файлу на чат плюс `session.json` (пользователь и настройки аккаунта для запуска без ПК).
 @MainActor
 final class PhoneStore {
-    private(set) var chats: [String: LocalChat] = [:]
+    private(set) lazy var chats: [String: LocalChat] = takeSaved()
     /// Копия памяти аккаунта: модель телефона знает факты и без ПК.
     private(set) var memory = MemorySnapshot()
     private(set) var pendingFacts: [PendingFact] = []
     private let folder: URL?
     private let secrets: SecretBox
     private var serverScope: String?
+    private let saved: SavedChats
+    /// Снимок входа, каким он уйдёт на диск, и ключи, какими они лежат в связке.
+    private var session: Session?
+    private var keys: [String: String?] = [:]
+    /// Когда ПК последний раз спрашивали, на месте ли он, и что вышло (`AppModel.liveComputer`).
+    var computerSeen: (date: Date, alive: Bool)?
 
     /// На первом ПК оставляем прежние пути черновиков и кеша. У нового ПК даже длинный адрес
     /// с общим именем узла и другим путём занимает ровно один короткий компонент пути.
     func accountFolder(_ legacy: String, userID: Int) -> String {
         if let serverScope { return "site-\(serverScope)-\(userID)" }
         return legacy.utf8.count <= 255 ? legacy : "site-" + PhoneContext.sha(legacy)
+    }
+
+    /// Выгрузка движка сохраняет память диалога даже при смене ПК.
+    /// Метки служебных запросов и инкогнито должны остаться видны PhoneService.keeps.
+    func engineSession(_ id: String) -> String {
+        guard PhoneService.keeps(id) else { return id }
+        if let serverScope { return "pc:\(serverScope):\(id)" }
+        return id.hasPrefix("pc:") ? "pc::" + id : id
     }
 
     /// До разделения по ПК папка и записи связки были одни. Закрепляем их за сохранённым
@@ -234,7 +349,9 @@ final class PhoneStore {
     init(folder: URL? = PhoneStore.defaultFolder, secrets: SecretBox = .keychain) {
         self.folder = folder
         self.secrets = secrets
-        load()
+        PhoneDisk.shared.flush()
+        saved = SavedChats(folder?.appendingPathComponent("chats", isDirectory: true))
+        loadMemory()
     }
 
     nonisolated static var defaultFolder: URL {
@@ -242,26 +359,15 @@ final class PhoneStore {
             .appendingPathComponent("PhoneChats", isDirectory: true)
     }
 
+    /// Сессии пишутся на диск.
+    var saves: Bool { folder != nil }
     private var chatsFolder: URL? { folder?.appendingPathComponent("chats", isDirectory: true) }
     private var legacyFiles: [String: URL] = [:]
 
-    private func load() {
-        loadMemory()
-        guard let chatsFolder else { return }
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: chatsFolder.path)) ?? []
-        for name in names where name.hasSuffix(".json") {
-            let url = chatsFolder.appendingPathComponent(name)
-            guard let data = try? Data(contentsOf: url),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let chat = LocalChat(json: json), !chat.isTemporary else { continue }
-            if name != Self.fileName(chat.id) {
-                guard !name.hasPrefix("~") else { continue }
-                legacyFiles[chat.id] = url
-                // После прерванного переноса на диске могут остаться обе записи.
-                if chats[chat.id] != nil { continue }
-            }
-            chats[chat.id] = chat
-        }
+    private func takeSaved() -> [String: LocalChat] {
+        let found = saved.take()
+        legacyFiles = found.legacy
+        return found.chats
     }
 
     /// Чаты для шторки — новые сверху.
@@ -273,16 +379,12 @@ final class PhoneStore {
         chats.values.filter { $0.dirty && !$0.isTemporary }.sorted { $0.changed < $1.changed }
     }
 
-    func put(_ chat: LocalChat) {
+    /// `written` — на диске уже лежит то же самое.
+    func put(_ chat: LocalChat, written: Bool = false) {
         chats[chat.id] = chat
         // «Инкогнито» на диск не пишется.
-        guard let chatsFolder, !chat.isTemporary else { return }
-        try? FileManager.default.createDirectory(at: chatsFolder, withIntermediateDirectories: true)
-        guard let data = try? JSONSerialization.data(withJSONObject: chat.json) else { return }
-        do {
-            try data.write(to: chatsFolder.appendingPathComponent(Self.fileName(chat.id)), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            try removeLegacy(chat.id)
-        } catch { return }
+        guard let chatsFolder, !chat.isTemporary, !written else { return }
+        PhoneDisk.shared.write(chatsFolder.appendingPathComponent(Self.fileName(chat.id)), replacing: legacyFiles[chat.id]) { chat.json }
     }
 
     /// Меняет запись, если она ещё есть: за время запроса сессию могли удалить или дописать.
@@ -295,15 +397,13 @@ final class PhoneStore {
     func remove(_ id: String) {
         chats[id] = nil
         guard let chatsFolder else { return }
-        try? removeLegacy(id)
-        try? FileManager.default.removeItem(at: chatsFolder.appendingPathComponent(Self.fileName(id)))
+        PhoneDisk.shared.remove([legacyFiles.removeValue(forKey: id), chatsFolder.appendingPathComponent(Self.fileName(id))].compactMap { $0 })
     }
 
-    private func removeLegacy(_ id: String) throws {
-        guard let url = legacyFiles[id] else { return }
-        try FileManager.default.removeItem(at: url)
-        legacyFiles[id] = nil
-    }
+    /// Дождаться записи на диск: приложение уходит в фон и может закрыться (и тесты).
+    func flush() { PhoneDisk.shared.flush() }
+
+    func settled() async { await PhoneDisk.shared.settled() }
 
     /// Прежняя замена символов на «_» давала одно имя разным сессиям. «~» в старых именах не было.
     nonisolated static func fileName(_ id: String) -> String {
@@ -319,24 +419,33 @@ final class PhoneStore {
 
     func saveSession(user: User, settings: [String: Any]?) {
         guard let folder else { return }
-        var json: [String: Any] = [:]
-        if let data = try? JSONEncoder().encode(user),
-           let object = try? JSONSerialization.jsonObject(with: data) { json["user"] = object }
-        if var settings = settings ?? loadSession()?.settings {
-            var shared = ChatConfig.dict(settings["settings"])
+        var kept = settings ?? loadSession()?.settings
+        var shared = ChatConfig.dict(kept?["settings"])
+        if kept != nil {
             for key in ChatArchive.secrets {
-                let value = shared.removeValue(forKey: key) as? String
-                secrets.set(value?.isEmpty == false ? value : nil, key)
+                let value = (shared.removeValue(forKey: key) as? String).flatMap { $0.isEmpty ? nil : $0 }
+                // Связка отвечает долго: не изменившийся ключ второй раз не пишется.
+                if let known = keys[key], known == value { continue }
+                secrets.set(value, key)
+                keys.updateValue(value, forKey: key)
             }
-            settings["settings"] = shared
-            json["settings"] = settings
+            kept?["settings"] = shared
         }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        guard let data = try? JSONSerialization.data(withJSONObject: json) else { return }
-        try? data.write(to: folder.appendingPathComponent("session.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let plain = kept
+        for case let (key, value?) in keys { shared[key] = value }
+        if !shared.isEmpty { kept?["settings"] = shared }
+        session = Session(user: user, settings: kept ?? [:])
+        PhoneDisk.shared.write(folder.appendingPathComponent("session.json")) {
+            var json: [String: Any] = [:]
+            if let data = try? JSONEncoder().encode(user),
+               let object = try? JSONSerialization.jsonObject(with: data) { json["user"] = object }
+            if let plain { json["settings"] = plain }
+            return json
+        }
     }
 
     func loadSession() -> Session? {
+        if let session { return session }
         guard let folder,
               let data = try? Data(contentsOf: folder.appendingPathComponent("session.json")),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -346,10 +455,18 @@ final class PhoneStore {
         var settings = (json["settings"] as? [String: Any]) ?? [:]
         var shared = ChatConfig.dict(settings["settings"])
         // Прежние версии писали ключи прямо в файл: они уходят в связку, файл переписывается без них.
-        if ChatArchive.secrets.contains(where: { shared[$0] != nil }) { saveSession(user: user, settings: settings) }
-        for key in ChatArchive.secrets { shared[key] = secrets.get(key) }
+        if ChatArchive.secrets.contains(where: { shared[$0] != nil }) {
+            saveSession(user: user, settings: settings)
+            return session
+        }
+        for key in ChatArchive.secrets {
+            let value = secrets.get(key)
+            keys.updateValue(value, forKey: key)
+            shared[key] = value
+        }
         if !shared.isEmpty { settings["settings"] = shared }
-        return Session(user: user, settings: settings)
+        session = Session(user: user, settings: settings)
+        return session
     }
 
     // MARK: - Память аккаунта
@@ -364,14 +481,14 @@ final class PhoneStore {
     }
 
     private func writeMemory() {
-        guard let folder, let memoryURL else { return }
-        let facts = memory.facts.map { ["id": $0.id, "scope": $0.scope, "text": $0.text, "version": $0.version, "origin": $0.origin] as [String: Any] }
-        let json: [String: Any] = ["memory": ["enabled": memory.enabled, "auto_save": memory.autoSave, "version": memory.version,
-                                              "memories": facts] as [String: Any],
-                                   "pending": pendingFacts.map(\.json)]
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        guard let data = try? JSONSerialization.data(withJSONObject: json) else { return }
-        try? data.write(to: memoryURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        guard let memoryURL else { return }
+        let memory = memory, pending = pendingFacts
+        PhoneDisk.shared.write(memoryURL) {
+            let facts = memory.facts.map { ["id": $0.id, "scope": $0.scope, "text": $0.text, "version": $0.version, "origin": $0.origin] as [String: Any] }
+            return ["memory": ["enabled": memory.enabled, "auto_save": memory.autoSave, "version": memory.version,
+                               "memories": facts] as [String: Any],
+                    "pending": pending.map(\.json)]
+        }
     }
 
     /// Свежая память с ПК. То, что туда ещё не ушло, остаётся в силе.
@@ -422,9 +539,11 @@ final class PhoneStore {
         legacyFiles = [:]
         memory = MemorySnapshot()
         pendingFacts = []
+        session = nil
+        keys = [:]
         guard let folder else { return }
         for key in ChatArchive.secrets { secrets.set(nil, key) }
-        try? FileManager.default.removeItem(at: folder)
+        PhoneDisk.shared.wipe(folder)
     }
 
     /// Для режима снимков.

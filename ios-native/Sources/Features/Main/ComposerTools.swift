@@ -246,32 +246,40 @@ private struct PhotoStrip: View {
     @Binding var chosen: [PHAsset]
     let onLibrary: () -> Void
     @State private var assets: [PHAsset] = []
+    /// Готовые картинки режима снимков.
     @State private var thumbs: [String: UIImage] = [:]
     @State private var allowed = true
+    /// Снимки уже выбраны из «Фото»: до этого вместо них стоят пустые плитки.
+    @State private var loaded = false
 
     /// Плитки ленты, как у Claude: ~102×105 pt почти без зазора (3 pt), скруглены только края ленты.
-    private static let width: CGFloat = 102
-    private static let height: CGFloat = 105
-    private static let manager = PHCachingImageManager()
+    fileprivate static let width: CGFloat = 102
+    fileprivate static let height: CGFloat = 105
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 3) {
-                if !allowed || (assets.isEmpty && thumbs.isEmpty) {
+            LazyHStack(spacing: 3) {
+                if !allowed || (loaded && assets.isEmpty && thumbs.isEmpty) {
                     tile("Фото", symbol: "photo.on.rectangle", action: onLibrary)
+                } else if !loaded {
+                    ForEach(0..<4, id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: Radius.tiny, style: .continuous)
+                            .fill(Theme.card)
+                            .frame(width: Self.width, height: Self.height)
+                    }
                 }
                 if model.preview != nil {
                     ForEach(Array(thumbs.keys.sorted()), id: \.self) { key in
-                        thumb(image: thumbs[key], number: nil) {}
+                        StripTile(image: thumbs[key], number: nil) {}
                     }
                 } else {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         let number = chosen.firstIndex { $0.localIdentifier == asset.localIdentifier }.map { $0 + 1 }
-                        thumb(image: thumbs[asset.localIdentifier], number: number) { toggle(asset) }
-                            .task { load(asset) }
+                        StripPhoto(asset: asset, number: number) { toggle(asset) }
                     }
                 }
             }
+            .frame(height: Self.height)
             .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .padding(.horizontal, RowMetrics.cardInset)
         }
@@ -298,19 +306,87 @@ private struct PhotoStrip: View {
         .buttonStyle(PressScaleStyle())
     }
 
-    /// Плитка снимка: справа сверху пустой кружок, у отмеченной — номер на синем; отмеченная чуть
-    /// притемнена. `full` — места под вложения больше нет: неотмеченные не нажимаются.
-    private func thumb(image: UIImage?, number: Int?, action: @escaping () -> Void) -> some View {
+    /// Отметить снимок или снять отметку (номера остальных сдвигаются).
+    private func toggle(_ asset: PHAsset) {
+        Haptics.selection()
+        if let index = chosen.firstIndex(where: { $0.localIdentifier == asset.localIdentifier }) {
+            chosen.remove(at: index)
+        } else {
+            chosen.append(asset)
+        }
+    }
+
+    private func fetch() async {
+        if model.preview != nil {
+            thumbs = PreviewScene.stripThumbs
+            loaded = true
+            return
+        }
+        var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .notDetermined {
+            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        }
+        allowed = status == .authorized || status == .limited
+        guard allowed else { return }
+        assets = await Task.detached(priority: .userInitiated) { Self.latest() }.value
+        loaded = true
+    }
+
+    /// Запрос к базе «Фото» синхронный: на главном потоке он приходился на выезд окна.
+    nonisolated private static func latest() -> [PHAsset] {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.fetchLimit = 24
+        let result = PHAsset.fetchAssets(with: .image, options: options)
+        var list: [PHAsset] = []
+        result.enumerateObjects { asset, _, _ in list.append(asset) }
+        return list
+    }
+}
+
+/// Снимок из «Фото» в ленте. Картинку держит сам: с приходом каждой не перестраивается вся лента.
+private struct StripPhoto: View {
+    let asset: PHAsset
+    let number: Int?
+    let action: () -> Void
+    @State private var image: UIImage?
+    private static let manager = PHCachingImageManager()
+
+    var body: some View {
+        StripTile(image: image, number: number, action: action)
+            .task(id: asset.localIdentifier) { load() }
+    }
+
+    private func load() {
+        guard image == nil else { return }
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .opportunistic
+        options.isNetworkAccessAllowed = true
+        let size = CGSize(width: PhotoStrip.width * 3, height: PhotoStrip.height * 3)
+        Self.manager.requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: options) { picture, _ in
+            guard let picture else { return }
+            DispatchQueue.main.async { image = picture }
+        }
+    }
+}
+
+/// Плитка снимка: справа сверху пустой кружок, у отмеченной — номер на синем; отмеченная чуть притемнена.
+private struct StripTile: View {
+    let image: UIImage?
+    let number: Int?
+    let action: () -> Void
+
+    var body: some View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
-                Group {
+                ZStack {
+                    Theme.card
                     if let image {
-                        Image(uiImage: image).resizable().scaledToFill()
-                    } else {
-                        Theme.card
+                        Image(uiImage: image).resizable().scaledToFill().transition(.opacity)
                     }
                 }
-                .frame(width: Self.width, height: Self.height)
+                .animation(.easeOut(duration: 0.15), value: image == nil)
+                .frame(width: PhotoStrip.width, height: PhotoStrip.height)
                 .overlay(Color.black.opacity(number == nil ? 0 : 0.22))
                 .clipShape(RoundedRectangle(cornerRadius: Radius.tiny, style: .continuous))
                 ZStack {
@@ -333,49 +409,6 @@ private struct PhotoStrip: View {
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel(number == nil ? "Отметить фото" : "Фото \(number ?? 0), снять отметку")
     }
-
-    /// Отметить снимок или снять отметку (номера остальных сдвигаются).
-    private func toggle(_ asset: PHAsset) {
-        Haptics.selection()
-        if let index = chosen.firstIndex(where: { $0.localIdentifier == asset.localIdentifier }) {
-            chosen.remove(at: index)
-        } else {
-            chosen.append(asset)
-        }
-    }
-
-    private func fetch() async {
-        if model.preview != nil {
-            thumbs = PreviewScene.stripThumbs
-            return
-        }
-        var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if status == .notDetermined {
-            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        }
-        allowed = status == .authorized || status == .limited
-        guard allowed else { return }
-        let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        options.fetchLimit = 24
-        let result = PHAsset.fetchAssets(with: .image, options: options)
-        var list: [PHAsset] = []
-        result.enumerateObjects { asset, _, _ in list.append(asset) }
-        assets = list
-    }
-
-    private func load(_ asset: PHAsset) {
-        guard thumbs[asset.localIdentifier] == nil else { return }
-        let options = PHImageRequestOptions()
-        options.deliveryMode = .opportunistic
-        options.isNetworkAccessAllowed = true
-        let size = CGSize(width: Self.width * 3, height: Self.height * 3)
-        Self.manager.requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: options) { image, _ in
-            guard let image else { return }
-            DispatchQueue.main.async { thumbs[asset.localIdentifier] = image }
-        }
-    }
-
 }
 
 /// Рассуждения модели ПК: выключатель или уровень.
@@ -455,82 +488,95 @@ struct KnowledgePicker: View {
     var body: some View {
         let selection = model.activeKnowledge
         let libraries = model.knowledgeLibraries
-        let missing = selection.collections.filter { id in !libraries.contains { $0.id == id } }
 
-        SettingsCard {
-            ToggleRow(title: "Использовать базу знаний",
-                      isOn: selection.enabled) { value in
-                var next = selection
-                next.enabled = value
-                save(next)
+        VStack(alignment: .leading, spacing: 12) {
+            SettingsCard {
+                ToggleRow(title: "Использовать базу знаний",
+                          isOn: selection.enabled) { value in
+                    var next = selection
+                    next.enabled = value
+                    save(next)
+                }
+                if selection.enabled {
+                    choices(selection, libraries: libraries).transition(.opacity)
+                }
             }
             if selection.enabled {
-                ForEach(libraries) { library in
-                    CardDivider()
-                    let chosen = selection.collections.contains(library.id)
-                    Button {
-                        Haptics.tap()
-                        var next = selection
-                        if chosen {
-                            next.collections.removeAll { $0 == library.id }
-                        } else {
-                            next.collections.append(library.id)
-                        }
-                        save(next)
-                    } label: {
-                        HStack(spacing: 12) {
-                            LineIcon(chosen ? "checkmark.circle.fill" : "circle", size: IconSize.large)
-                                .foregroundStyle(chosen ? Theme.buttonPrimary : Theme.subtle)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(library.name)
-                                    .font(.system(size: RowMetrics.text))
-                                    .foregroundStyle(Theme.ink)
-                                    .lineLimit(1)
-                                Text(Plural.knowledge(library.documents, .document))
-                                    .font(.system(size: TextSize.caption))
-                                    .foregroundStyle(Theme.subtle)
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, RowMetrics.plainLeading)
-                        .frame(minHeight: 60)
-                        .contentShape(Rectangle())
+                notes(selection, libraries: libraries).transition(.opacity)
+            }
+            WideButton(title: "Управлять базами", symbol: "books.vertical") { manage = true }
+                .task(id: model.knowledgeRevision) {
+                    loaded = await model.loadLibraries() || loaded
+                }
+                .sheet(isPresented: $manage) { KnowledgeSheet() }
+        }
+        .animation(Theme.appear, value: selection.enabled)
+    }
+
+    @ViewBuilder
+    private func choices(_ selection: KnowledgeSelection, libraries: [KnowledgeLibrary]) -> some View {
+        ForEach(libraries) { library in
+            CardDivider()
+            let chosen = selection.collections.contains(library.id)
+            Button {
+                Haptics.tap()
+                var next = selection
+                if chosen {
+                    next.collections.removeAll { $0 == library.id }
+                } else {
+                    next.collections.append(library.id)
+                }
+                save(next)
+            } label: {
+                HStack(spacing: 12) {
+                    LineIcon(chosen ? "checkmark.circle.fill" : "circle", size: IconSize.large)
+                        .foregroundStyle(chosen ? Theme.buttonPrimary : Theme.subtle)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(library.name)
+                            .font(.system(size: RowMetrics.text))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        Text(Plural.knowledge(library.documents, .document))
+                            .font(.system(size: TextSize.caption))
+                            .foregroundStyle(Theme.subtle)
                     }
-                    .buttonStyle(RowPressStyle())
-                    .accessibilityAddTraits(chosen ? .isSelected : [])
+                    Spacer()
                 }
-                CardDivider()
-                ToggleRow(title: "Отвечать только по базе",
-                          isOn: selection.strict) { value in
-                    var next = selection
-                    next.strict = value
-                    save(next)
-                }
+                .padding(.horizontal, RowMetrics.plainLeading)
+                .frame(minHeight: 60)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(RowPressStyle())
+            .accessibilityAddTraits(chosen ? .isSelected : [])
         }
-        if selection.enabled {
-            if loaded && libraries.isEmpty {
-                SettingsNote(text: "Баз пока нет.")
-            } else if selection.collections.isEmpty {
-                SettingsNote(text: "Выберите хотя бы одну базу.", symbol: "exclamationmark.circle")
-            }
-            if loaded && !missing.isEmpty {
-                Button {
-                    var next = selection
-                    next.collections.removeAll { missing.contains($0) }
-                    save(next)
-                } label: {
-                    SettingsNote(text: "Одна из выбранных баз недоступна. Убрать из выбора",
-                                 symbol: "exclamationmark.triangle")
-                }
-                .buttonStyle(.plain)
-            }
+        CardDivider()
+        ToggleRow(title: "Отвечать только по базе",
+                  isOn: selection.strict) { value in
+            var next = selection
+            next.strict = value
+            save(next)
         }
-        WideButton(title: "Управлять базами", symbol: "books.vertical") { manage = true }
-            .task(id: model.knowledgeRevision) {
-                loaded = await model.loadLibraries() || loaded
+    }
+
+    @ViewBuilder
+    private func notes(_ selection: KnowledgeSelection, libraries: [KnowledgeLibrary]) -> some View {
+        let missing = selection.collections.filter { id in !libraries.contains { $0.id == id } }
+        if loaded && libraries.isEmpty {
+            SettingsNote(text: "Баз пока нет.")
+        } else if selection.collections.isEmpty {
+            SettingsNote(text: "Выберите хотя бы одну базу.", symbol: "exclamationmark.circle")
+        }
+        if loaded && !missing.isEmpty {
+            Button {
+                var next = selection
+                next.collections.removeAll { missing.contains($0) }
+                save(next)
+            } label: {
+                SettingsNote(text: "Одна из выбранных баз недоступна. Убрать из выбора",
+                             symbol: "exclamationmark.triangle")
             }
-            .sheet(isPresented: $manage) { KnowledgeSheet() }
+            .buttonStyle(.plain)
+        }
     }
 
     private func save(_ selection: KnowledgeSelection) {

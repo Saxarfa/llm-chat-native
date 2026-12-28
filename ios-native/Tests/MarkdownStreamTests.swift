@@ -14,6 +14,8 @@ final class MarkdownStreamTests: XCTestCase {
         "Ставим:\n\n```npm install```\n\nи дальше\n```x``` в абзаце\n\n````markdown\n# Файл\n\n```bash\nnpm ci\n```\n\nКонец\n````\n\nГотово.",
         "1. раз\n2. ```bash\n   npm i\n   ```\n3. ```три``` кавычки\n- а\n  - ```js\n    x()\n    ```\n- б\n\n## Введение в C#\n\nхвост",
         "- один\n- ```js\n  a\n\nабзац\n```\n\n- два\n- ```код```\n- три",
+        "- Сравнение:\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n  | 3 | $x|y$ |\n- дальше\n\n|a|b|\n|-|-|\n|1|\nабзац\n|a|b|\n|-|-|\n| \\| |2|\n```\nкод\n```\nхвост",
+        "```\n\n\nкод\n``\n`````\n```py\n  a\n\n~~~\n```\n| a |\n|---|\n- пункт\n~~~\nещё\n~~~\nконец",
     ]
 
     /// Каждый символ — новый шаг вывода.
@@ -85,6 +87,58 @@ final class MarkdownStreamTests: XCTestCase {
         }
     }
 
+    /// Таблица с отступом под пунктом списка — таблица, а не продолжение пункта.
+    func testTableInsideList() {
+        XCTAssertEqual(kinds("- Раз:\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n- Два"),
+                       [.list([.init(id: 0, indent: 0, marker: "•", text: "Раз:")]), .table(header: ["a", "b"], rows: [["1", "2"]]),
+                        .list([.init(id: 0, indent: 0, marker: "•", text: "Два")])])
+    }
+
+    /// Конец растущего ответа без недописанной разметки — случаи `tidyTail` сайта (`agentPace.test.ts`) и свои.
+    func testTailHidesUnfinishedMarkup() {
+        let cases: [(String, String)] = [
+            ("жирный **на", "жирный **на**"), ("жирный **на ", "жирный **на** "), ("жирный **", "жирный "), ("жирный **на*", "жирный **на**"),
+            ("жирный **на** и", "жирный **на** и"), ("курсив *на", "курсив *на*"), ("***оба", "***оба***"), ("~~нет", "~~нет~~"), ("**а *б", "**а *б***"),
+            ("2 * 2", "2 * 2"), ("5*", "5*"), ("snake_case", "snake_case"), ("\\*не курсив", "\\*не курсив"), ("цена $a*b$ и", "цена $a*b$ и"),
+            ("код `a.b", "код `a.b`"), ("код `", "код "), ("код `a*b` и", "код `a*b` и"),
+            ("см. [журнал](https:", "см. журнал"), ("см. [жур", "см. жур"), ("см. [журнал](https://a.b) и", "см. [журнал](https://a.b) и"),
+            ("list[1]", "list[1]"), ("факт [1", "факт "), ("факт [1]", "факт [1]"), ("вот ![схема](a.p", "вот "),
+        ]
+        for (raw, shown) in cases { XCTAssertEqual(MarkdownTail.inline(raw), shown, raw) }
+
+        func tidy(_ text: String) -> [MarkdownBlock.Kind] { MarkdownTail.tidy(MarkdownParser.parse(text)).map(\.kind) }
+        XCTAssertEqual(tidy("- раз\n-"), kinds("- раз"))
+        XCTAssertEqual(tidy("- раз\n- "), kinds("- раз"))
+        XCTAssertEqual(tidy("- раз\n- [ ]"), kinds("- раз"))
+        XCTAssertEqual(tidy("текст\n\n##"), kinds("текст"))
+        XCTAssertEqual(tidy("текст\n\n2."), kinds("текст"))
+        XCTAssertEqual(tidy("| a | b |"), [])
+        XCTAssertEqual(tidy("текст\n| a | b |\n|"), kinds("текст"))
+        XCTAssertEqual(tidy("текст\n| a | b |\n| -"), [.paragraph("текст"), .table(header: ["a", "b"], rows: [])])
+        XCTAssertEqual(tidy("| a | b |\n| - | - |\n| **x"), [.table(header: ["a", "b"], rows: [["**x**", ""]])])
+        XCTAssertEqual(tidy("```ts\nconst a=`x"), kinds("```ts\nconst a=`x"))
+        XCTAssertEqual(tidy("```ts\nconst a\n\n``"), [.code(language: "ts", text: "const a\n")])
+        XCTAssertEqual(tidy("```ts\nconst a\n"), [.code(language: "ts", text: "const a")])
+        XCTAssertEqual(tidy("**раз\n\nдва"), kinds("**раз\n\nдва"))
+        // Дописанный ответ не меняется.
+        for sample in samples where !sample.hasSuffix("|") { XCTAssertEqual(tidy(sample + "\n\nКонец."), kinds(sample + "\n\nКонец."), sample) }
+    }
+
+    /// Куски длинного текста не меняются, когда он растёт, и складываются обратно.
+    func testTextPieces() {
+        let text = (0..<80).map { $0 % 7 == 0 ? "" : "строка \($0) 🙂" }.joined(separator: "\n")
+        var last: [String] = []
+        var shown = ""
+        for character in text {
+            shown.append(character)
+            let pieces = TextPieces.split(shown, size: 100)
+            XCTAssertEqual(pieces.joined(separator: "\n"), shown)
+            XCTAssertEqual(Array(pieces.prefix(max(0, last.count - 1))), Array(last.dropLast()))
+            last = pieces
+        }
+        XCTAssertGreaterThan(last.count, 5)
+    }
+
     /// Сервер переписал ответ заново (вызов инструмента, проверка языка) — разбор с нуля.
     func testRewrittenTextIsParsedFromScratch() {
         var stream = MarkdownStream()
@@ -94,11 +148,19 @@ final class MarkdownStreamTests: XCTestCase {
         XCTAssertEqual(stream.update(""), [])
     }
 
-    /// Переводы строк Windows разбираются целиком, как и раньше.
-    func testCarriageReturnsFallBackToFullParse() {
+    /// Переводы строк Windows — как обычные, в том числе посреди растущего кода и таблицы.
+    func testCarriageReturns() {
         var stream = MarkdownStream()
         let text = "Абзац\r\n\r\n- пункт\r\n- ещё"
         XCTAssertEqual(stream.update(text), MarkdownParser.parse(text))
         XCTAssertEqual(stream.update(text + "\r\n\r\nКонец"), MarkdownParser.parse(text + "\r\n\r\nКонец"))
+        for sample in samples {
+            var shown = ""
+            stream.reset()
+            for scalar in sample.replacingOccurrences(of: "\n", with: "\r\n").unicodeScalars {
+                shown.unicodeScalars.append(scalar)
+                XCTAssertEqual(stream.update(shown), MarkdownParser.parse(shown), shown.debugDescription)
+            }
+        }
     }
 }

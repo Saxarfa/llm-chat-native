@@ -32,6 +32,62 @@ struct PhoneSummary: Codable, Equatable, Sendable {
     }
 }
 
+/// Слово для поиска по байтам UTF-8 со сдвигом (Хорспул). Готовится один раз на весь текст: обычный поиск строки в длинных
+/// файлах и переписке останавливал экран.
+struct Needle {
+    let bytes: [UInt8]
+    private let shift: [Int]
+
+    init(_ word: String) {
+        let bytes = Array(word.utf8)
+        var shift = [Int](repeating: max(1, bytes.count), count: 256)
+        for index in 0..<max(0, bytes.count - 1) { shift[Int(bytes[index])] = bytes.count - 1 - index }
+        self.bytes = bytes
+        self.shift = shift
+    }
+
+    /// Где начинается первое вхождение не раньше `from` (в байтах).
+    func first(in text: UnsafeBufferPointer<UInt8>, from: Int = 0) -> Int? {
+        let size = bytes.count
+        guard size > 0, text.count - from >= size else { return nil }
+        return bytes.withUnsafeBufferPointer { word in
+            shift.withUnsafeBufferPointer { shift in
+                var place = from
+                let end = text.count - size, last = word[size - 1]
+                while place <= end {
+                    let tail = text[place + size - 1]
+                    if tail == last {
+                        var index = 0
+                        while index < size - 1, text[place + index] == word[index] { index += 1 }
+                        if index == size - 1 { return place }
+                    }
+                    place += shift[Int(tail)]
+                }
+                return nil
+            }
+        }
+    }
+
+    /// Сколько раз встречается без наложений, но не больше `most`.
+    func count(in text: UnsafeBufferPointer<UInt8>, most: Int) -> Int {
+        var found = 0, from = 0
+        while found < most, let place = first(in: text, from: from) {
+            found += 1
+            from = place + bytes.count
+        }
+        return found
+    }
+}
+
+extension String {
+    /// Начало первого вхождения.
+    func place(of needle: Needle) -> String.Index? {
+        var copy = self
+        guard let offset = copy.withUTF8({ needle.first(in: $0) }) else { return nil }
+        return utf8.index(startIndex, offsetBy: offset)
+    }
+}
+
 /// Сжатие переписки с моделью телефона: что сжимать, на какие куски делить, как вставить в запрос. Порядок — как у
 /// сервера (`chat_context.py`, `context_blocks.py`), но выжимка — обычный текст: маленькие модели путаются в JSON.
 enum PhoneContext {
@@ -285,6 +341,12 @@ enum PhoneContext {
         return list
     }
 
+    /// Строчные буквы для поиска по байтам. Разложенные «й» и «ё» (такими их отдают некоторые файлы) — в обычном виде.
+    static func folded(_ text: String) -> String {
+        let low = text.lowercased()
+        return low.utf8.contains(where: { $0 == 0xCC || $0 == 0xCD }) ? low.precomposedStringWithCanonicalMapping : low
+    }
+
     static func relevance(_ text: String, _ terms: [String]) -> Double {
         let folded = text.lowercased()
         return terms.reduce(0) { $0 + (folded.contains($1) ? min(3, Double($1.count) / 5) : 0) }
@@ -295,17 +357,19 @@ enum PhoneContext {
     static func recall(_ messages: ArraySlice<[String: Any]>, question: String, capacity: Int, limit: Int = 2, strict: Bool = true) -> String? {
         let words = terms(question)
         guard !words.isEmpty else { return nil }
+        let needles = words.map { Needle(folded($0)) }
+        let weights = words.map { min(3, Double($0.count) / 5) }
+        let long = words.indices.filter { words[$0].count >= (strict ? 5 : 4) }.sorted { words[$0].count > words[$1].count }
         var matches: [(score: Double, index: Int, text: String)] = []
         for (index, message) in messages.enumerated() {
             let body = text(message)
-            let score = relevance(body, words)
-            let folded = body.lowercased()
+            var low = folded(body)
+            let places = low.withUTF8 { text in needles.map { $0.first(in: text) } }
+            let score = places.indices.reduce(0.0) { $0 + (places[$1] == nil ? 0 : weights[$1]) }
             // Два значимых совпадения или одно длинное слово.
-            guard score >= (strict ? 2 : 0.8),
-                  let hit = words.sorted(by: { $0.count > $1.count }).first(where: { $0.count >= (strict ? 5 : 4) && folded.contains($0) }),
-                  let place = folded.range(of: hit) else { continue }
+            guard score >= (strict ? 2 : 0.8), let place = long.lazy.compactMap({ places[$0] }).first else { continue }
             let length = max(160, min(1200, capacity * 8 / 100))
-            let start = max(0, folded.distance(from: folded.startIndex, to: place.lowerBound) - 80)
+            let start = max(0, low.distance(from: low.startIndex, to: low.utf8.index(low.startIndex, offsetBy: place)) - 80)
             let excerpt = String(body.dropFirst(start).prefix(length)).trimmingCharacters(in: .whitespacesAndNewlines)
             let name = (message["role"] as? String) == "user" ? "Пользователь" : "Помощник"
             matches.append((score, index, "\(name): \(excerpt)"))

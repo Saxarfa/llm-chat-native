@@ -43,14 +43,14 @@ extension AppModel {
         guard phoneToolbox(id, model: model)?.tools.contains(where: { $0.name == call.name }) == true else {
             return "Инструмента «\(call.name)» нет. Ответь без него."
         }
-        let web = PhoneWeb(settings: PhoneWeb.Settings(api: offline ? nil : api, shared: settings.shared))
+        func web() async -> PhoneWeb { PhoneWeb(settings: PhoneWeb.Settings(api: await liveComputer(), shared: settings.shared)) }
         switch call.name {
         case "web_search":
             guard let query = call.arguments["query"].map(PhoneSearch.clean), !query.isEmpty else { return "Пустой запрос." }
-            return await toolSearch(query, id: id, web: web, budget: budget, findings: &findings)
+            return await toolSearch(query, id: id, web: web(), budget: budget, findings: &findings)
         case "fetch_url":
             guard let url = call.arguments["url"], let address = WebAddress.normalized(url) else { return "Некорректный адрес." }
-            return await toolRead(address, focus: call.arguments["focus"] ?? question, id: id, web: web, budget: budget, findings: &findings)
+            return await toolRead(address, focus: call.arguments["focus"] ?? question, id: id, web: web(), budget: budget, findings: &findings)
         case "calculate":
             let expression = call.arguments["expression"] ?? ""
             let event = PhoneToolEvent("calculate", initiator: "model", query: expression)
@@ -123,7 +123,7 @@ extension AppModel {
 
     private func toolKnowledge(_ query: String, id: String, budget: Int, findings: inout PhoneFindings) async -> String {
         let selection = KnowledgeSelection(chatMeta[id]?.overrides["knowledge"])
-        guard let api, !offline, !selection.collections.isEmpty else { return "Базы знаний сейчас недоступны." }
+        guard !selection.collections.isEmpty, let api = await liveComputer() else { return "Базы знаний сейчас недоступны." }
         setPhase(id, "Поиск в базе знаний…")
         let event = PhoneToolEvent("search_knowledge", initiator: "model", query: query)
         do {

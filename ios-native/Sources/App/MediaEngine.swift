@@ -4,37 +4,77 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
+/// Сколько загрузок вложений идёт у каждого черновика. Один признак на всё снимала первая же готовая загрузка, и вопрос
+/// уходил без фото, которое ещё качалось из iCloud.
+@MainActor
+@Observable
+final class AttachmentLoads {
+    static let shared = AttachmentLoads()
+    private var running: [String: Int] = [:]
+
+    func busy(_ place: String) -> Bool { running[place] != nil }
+    func begin(_ place: String) { running[place, default: 0] += 1 }
+
+    func end(_ place: String) {
+        let left = (running[place] ?? 1) - 1
+        running[place] = left > 0 ? left : nil
+    }
+}
+
+/// Проявка только что докачанного арта. Плитку живого ответа в его конце сменяет сохранённая: она доигрывает остаток, а не
+/// встаёт резкой посреди наводки.
+@MainActor
+enum ArtReveal {
+    static let length = 0.8
+    /// Пришли с ПК, а не с диска, и ещё не показаны.
+    static var fresh: Set<String> = []
+    private static var started: [String: Date] = [:]
+
+    static func begin(_ id: String) { started[id] = Date() }
+
+    /// Сколько размытия осталось (1 — всё, 0 — картинка резкая) и сколько секунд ему идти.
+    static func rest(_ id: String) -> (haze: Double, time: Double) {
+        guard let start = started[id] else { return (0, 0) }
+        let left = 1 - Date().timeIntervalSince(start) / length
+        guard left > 0 else {
+            started[id] = nil
+            return (0, 0)
+        }
+        return (left * left, left * length)
+    }
+}
+
 /// Вложения нового сообщения, картинки с сервера и действия над чатом из шторки.
 extension AppModel {
     // MARK: - Вложения
 
     /// Фото, выбранные в галерее.
     func addPhotos(_ items: [PhotosPickerItem]) async {
-        attachmentsBusy = true
-        defer { attachmentsBusy = false }
-        let place = draftKey
-        for item in items {
-            guard let data = try? await item.loadTransferable(type: Data.self) else {
-                sendError = "Не удалось загрузить фото из галереи."
-                continue
-            }
-            await addPrepared(to: place) { try AttachmentPrep.image(data: data, name: "Фото") }
-        }
+        await addPictures(items) { try? await $0.loadTransferable(type: Data.self) }
     }
 
     /// Снимки, отмеченные в ленте последних фото меню «+» и подтверждённые кнопкой «Добавить»
     /// (просьба пользователя 18.11.2026: раньше снимок прикреплялся сразу по нажатию).
     func addLibraryPhotos(_ assets: [PHAsset]) async {
-        attachmentsBusy = true
-        defer { attachmentsBusy = false }
+        await addPictures(assets) { await Self.photoData($0) }
+    }
+
+    private func addPictures<Source>(_ sources: [Source], load: @escaping @MainActor (Source) async -> Data?) async {
         let place = draftKey
-        for asset in assets {
-            guard let data = await Self.photoData(asset) else {
-                sendError = "Не удалось загрузить фото из галереи."
-                continue
+        loading(place, true)
+        defer { loading(place, false) }
+        await AttachmentPrep.inOrder(sources) { source -> Result<DraftAttachment, AttachmentError> in
+            guard let data = await load(source) else {
+                return .failure(AttachmentError(message: "Не удалось загрузить фото из галереи."))
             }
-            await addPrepared(to: place) { try AttachmentPrep.image(data: data, name: "Фото") }
+            return await Self.prepare { try AttachmentPrep.image(data: data, name: "Фото") }
+        } take: { made in
+            add(made, to: place)
         }
+    }
+
+    private func loading(_ place: String, _ on: Bool) {
+        if on { AttachmentLoads.shared.begin(place) } else { AttachmentLoads.shared.end(place) }
     }
 
     /// Байты снимка из «Фото» (с iCloud, если оригинала на телефоне нет).
@@ -51,20 +91,21 @@ extension AppModel {
 
     /// Снимок с камеры.
     func addCamera(_ image: UIImage) async {
-        attachmentsBusy = true
-        defer { attachmentsBusy = false }
-        await addPrepared(to: draftKey) { try AttachmentPrep.image(image, name: "Снимок") }
+        let place = draftKey
+        loading(place, true)
+        defer { loading(place, false) }
+        add(await Self.prepare { try AttachmentPrep.image(image, name: "Снимок") }, to: place)
     }
 
     /// Файлы из приложения «Файлы».
     func addFiles(_ urls: [URL]) async {
-        attachmentsBusy = true
-        defer { attachmentsBusy = false }
         let place = draftKey
+        loading(place, true)
+        defer { loading(place, false) }
         let chosen = activeModelID
         var failures: [String] = []
         for url in urls {
-            if let error = await addPrepared(to: place, { try AttachmentPrep.file(at: url, model: chosen) }) {
+            if let error = add(await Self.prepare { try AttachmentPrep.file(at: url, model: chosen) }, to: place) {
                 failures.append(urls.count == 1 ? error : "«\(url.lastPathComponent)»: \(error)")
             }
         }
@@ -76,17 +117,26 @@ extension AppModel {
     }
 
     /// Чтение и сжатие — вне главного потока.
+    private static func prepare(_ make: @escaping @Sendable () throws -> DraftAttachment) async -> Result<DraftAttachment, AttachmentError> {
+        await Task.detached(priority: .userInitiated) { () -> Result<DraftAttachment, AttachmentError> in
+            do { return .success(try make()) } catch {
+                return .failure(error as? AttachmentError ?? AttachmentError(message: "Не удалось добавить вложение."))
+            }
+        }.value
+    }
+
+    /// Готовое — в черновик той сессии, где его выбрали. Возвращает причину отказа.
     @discardableResult
-    private func addPrepared(to place: String, _ make: @escaping @Sendable () throws -> DraftAttachment) async -> String? {
-        do {
-            let item = try await Task.detached(priority: .userInitiated) { try make() }.value
+    private func add(_ made: Result<DraftAttachment, AttachmentError>, to place: String) -> String? {
+        switch made {
+        case .success(let item):
             drafts.setAttachments(drafts.attachments(place) + [item], for: place)
             Haptics.tap()
             return nil
-        } catch {
-            sendError = (error as? AttachmentError)?.message ?? "Не удалось добавить вложение."
+        case .failure(let error):
+            sendError = error.message
             Haptics.error()
-            return sendError
+            return error.message
         }
     }
 
@@ -99,13 +149,23 @@ extension AppModel {
         }.value
     }
 
+    /// Исходные байты вложения-картинки: в «Фото» уходит файл, а не то, что нарисовано на экране.
+    func attachmentBytes(_ key: String) async -> Data? {
+        let source = attachmentSource(key)
+        return await Task.detached(priority: .userInitiated) {
+            (ImageStore.data(key) ?? source.flatMap(ImageStore.decode(dataURL:))).flatMap { ImageStore.fileExtension($0) == nil ? nil : $0 }
+        }.value
+    }
+
     private func attachmentSource(_ key: String) -> String? {
         guard let id = activeChatID else { return nil }
         if let found = ChatMessage.attachment(key, in: rawChats[id]?.messages ?? []) { return found.dataURL }
-        guard let item = outgoing[id] else { return nil }
-        return item.attachments.enumerated().first {
-            ChatMessage.attachmentKey(message: item.messageID, index: $0.offset) == key
-        }?.element.dataURL
+        for item in [outgoing[id], delivered[id]].compactMap({ $0 }) {
+            for (index, file) in item.attachments.enumerated() where ChatMessage.attachmentKey(message: item.messageID, index: index) == key {
+                return file.dataURL
+            }
+        }
+        return nil
     }
 
     /// Файл из отправленного вопроса — для просмотра: под своим именем, во временной папке.
@@ -113,24 +173,14 @@ extension AppModel {
         guard let id = activeChatID, let found = ChatMessage.attachment(key, in: rawChats[id]?.messages ?? []) else { return nil }
         return await Task.detached(priority: .userInitiated) { () -> URL? in
             guard let bytes = ImageStore.decode(dataURL: found.dataURL) else { return nil }
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            let url = folder.appendingPathComponent(found.name)
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try bytes.write(to: url, options: .atomic)
-                return url
-            } catch {
-                return nil
-            }
+            return try? SharedFiles.write(bytes, as: UUID().uuidString + "/" + found.name)
         }.value
     }
 
     func svgFile(_ id: String) async throws -> URL {
         guard let api else { throw URLError(.userAuthenticationRequired) }
         let data = try await api.data("/api/images/\(APIClient.pathSafe(id))/image/0")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".svg")
-        try data.write(to: url, options: .atomic)
-        return url
+        return try await Task.detached(priority: .userInitiated) { try SharedFiles.write(data, as: UUID().uuidString + ".svg") }.value
     }
 
     // MARK: - Картинки модели
@@ -162,7 +212,11 @@ extension AppModel {
             try Task.checkCancellation()
             let data: Data
             if small {
-                data = try await storedPicture("art-\(id)-p") { try await $0.data(path) }
+                data = try await storedPicture("art-\(id)-p") {
+                    let bytes = try await $0.data(path)
+                    ArtReveal.fresh.insert(id)
+                    return bytes
+                }
             } else if let api {
                 data = try await api.data(path)
             } else {
@@ -174,6 +228,8 @@ extension AppModel {
             }.value
             try Task.checkCancellation()
             guard let image else { throw APIError(status: 415, message: "Файл арта не читается.") }
+            // «Сохранить» и «Поделиться» берут этот же файл, а не качают его заново.
+            if !small { ImageStore.put(data, key: "art:\(id):file") }
             ImageStore.put(image, key: key)
             return image
         }
@@ -184,8 +240,11 @@ extension AppModel {
 
     /// Исходный файл арта, байт в байт.
     func artFile(_ id: String) async -> Data? {
+        let key = "art:\(id):file"
+        if let ready = ImageStore.data(key) { return ready }
         guard let api, let data = try? await api.data("/api/images/\(APIClient.pathSafe(id))/image/0"),
-              ImageStore.fileExtension(data) != nil else { return nil }
+              self.api === api, ImageStore.fileExtension(data) != nil else { return nil }
+        ImageStore.put(data, key: key)
         return data
     }
 
@@ -193,9 +252,7 @@ extension AppModel {
     func artFileURL(_ id: String) async -> URL? {
         guard let data = await artFile(id), let kind = ImageStore.fileExtension(data) else { return nil }
         let name = "llm-chat-" + id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + "." + kind)
-        do { try data.write(to: url, options: .atomic) } catch { return nil }
-        return url
+        return await Task.detached(priority: .userInitiated) { try? SharedFiles.write(data, as: name + "." + kind) }.value
     }
 
     // MARK: - Видео прежних ответов

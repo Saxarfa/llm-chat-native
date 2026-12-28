@@ -14,7 +14,9 @@ struct APIError: LocalizedError, Equatable {
         guard let code = (error as? URLError)?.code else { return unreachable }
         let reason: String
         switch code {
-        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+        case .networkConnectionLost:
+            reason = "Соединение с компьютером прервалось."
+        case .notConnectedToInternet, .dataNotAllowed:
             reason = "Телефон не в сети. Если подключаетесь через Tailscale — проверьте, что он включён."
         case .timedOut:
             reason = "Компьютер не ответил вовремя. Проверьте, что сервер запущен, а Tailscale включён на обоих устройствах."
@@ -101,8 +103,9 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// Возвращает тело и код ответа; сетевые сбои превращает в понятную ошибку.
-    private func raw(_ path: String, method: String, json: [String: Any]?) async throws -> (Data, Int) {
-        let request = try makeRequest(path, method: method, json: json)
+    private func raw(_ path: String, method: String, json: [String: Any]?, timeout: TimeInterval? = nil) async throws -> (Data, Int) {
+        var request = try makeRequest(path, method: method, json: json)
+        if let timeout { request.timeoutInterval = timeout }
         do {
             let (data, response) = try await session.data(for: request)
             return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
@@ -123,8 +126,8 @@ final class APIClient: @unchecked Sendable {
         return nil
     }
 
-    func send<T: Decodable>(_ path: String, method: String = "GET", json: [String: Any]? = nil) async throws -> T {
-        let (data, status) = try await raw(path, method: method, json: json)
+    func send<T: Decodable>(_ path: String, method: String = "GET", json: [String: Any]? = nil, timeout: TimeInterval? = nil) async throws -> T {
+        let (data, status) = try await raw(path, method: method, json: json, timeout: timeout)
         guard (200..<300).contains(status) else {
             throw APIError(status: status, message: Self.detail(from: data) ?? "Сервер ответил ошибкой \(status).")
         }
@@ -147,14 +150,17 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// `known` — пользователь с прошлого раза: его фото второй раз не едет.
-    func me(known: User? = nil) async throws -> AuthResponse {
-        var auth: AuthResponse = try await send("/api/auth/me?avatar=" + Self.pathSafe(known?.avatarTag ?? ""))
+    func me(known: User? = nil, timeout: TimeInterval? = nil) async throws -> AuthResponse {
+        var auth: AuthResponse = try await send("/api/auth/me?avatar=" + Self.pathSafe(known?.avatarTag ?? ""), timeout: timeout)
         auth.keepAvatar(of: known)
         return auth
     }
 
-    func logout() async {
-        _ = try? await raw("/api/auth/logout", method: "POST", json: nil)
+    /// Закрывает вход на ПК. Запрос собирается сразу, с нынешним токеном, и ответа никто не ждёт.
+    func leave() {
+        URLCache.shared.removeAllCachedResponses()
+        guard let request = try? makeRequest("/api/auth/logout", method: "POST", json: nil) else { return }
+        Task { _ = try? await session.data(for: request) }
     }
 
     /// Список без переписки (`summary=1`): строке нужны только название, дата, модель и закрепление.

@@ -49,12 +49,7 @@ struct AgentScreen: View {
                 .modifier(KeyboardClearance(active: focused))
         }
         // Схема из ответа — на весь экран, как в чате.
-        .overlay {
-            if let item = model.viewer, !item.isVideo {
-                ImageViewer(item: item) { model.viewer = nil }
-                    .id(item.id)
-            }
-        }
+        .overlay { ViewerLayer() }
         // Сам поток держит `AgentLink`: он живёт и после ухода с раздела.
         .onAppear { agent.show() }
         .onDisappear { agent.hide() }
@@ -104,7 +99,8 @@ struct AgentScreen: View {
         .onChange(of: agent.showFolders, initial: true) { _, show in
             if show { agent.showFolders = false; panel = .folders }
         }
-        .onChange(of: agent.question) { _, question in
+        // Вопрос мог прийти, пока раздел был закрыт.
+        .onChange(of: agent.question, initial: true) { _, question in
             if question == nil { asked = nil } else if panel == nil { asked = question } else { panel = nil }
         }
         .sheet(item: $asked, onDismiss: { agent.question = nil }) { question in
@@ -165,7 +161,7 @@ struct AgentScreen: View {
         return HStack(spacing: 8) {
             CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
             if agent.folder != nil, agent.started || agent.loading {
-                Button { onMenu() } label: {
+                Button { if !DrawerSwipe.blocksTaps { onMenu() } } label: {
                     Text(agent.title)
                         .font(.system(size: TextSize.body, weight: .semibold))
                         .foregroundStyle(Theme.ink)
@@ -196,6 +192,7 @@ struct AgentScreen: View {
                 }
                 .accessibilityLabel("Действия агента")
                 .disabled(model.offline || agent.opening)
+                .modifier(DrawerLock())
             }
         }
         .padding(.horizontal, Theme.headerInset)
@@ -239,6 +236,7 @@ struct AgentScreen: View {
                     .frame(width: 48, height: Theme.headerButton)
                     .contentShape(Rectangle())
             }
+            .modifier(DrawerLock())
             .accessibilityLabel("Ещё")
             .accessibilityIdentifier("agent.more")
         }
@@ -329,7 +327,7 @@ struct AgentScreen: View {
                         .foregroundStyle(Theme.ink)
                         .accessibilityAddTraits(.isHeader)
                     sectionHeading("Рабочая папка")
-                    Button { open(.sessions) } label: {
+                    Button { if !DrawerSwipe.blocksTaps { open(.sessions) } } label: {
                         HStack(spacing: 14) {
                             LineIcon("folder", size: IconSize.tab).foregroundStyle(Theme.muted)
                             Text(agent.folder.map(AgentText.folderName) ?? "Выбрать папку").lineLimit(1)
@@ -389,6 +387,7 @@ struct AgentScreen: View {
     private func recentSession(_ item: Recent) -> some View {
         let agent = model.agent
         return Button {
+            guard !DrawerSwipe.blocksTaps else { return }
             Haptics.tap()
             Task { await agent.open(item.folder, session: item.session.id) }
         } label: {
@@ -585,6 +584,7 @@ private struct AgentComposer: View {
     private var composer: some View {
         let agent = model.agent
         let expanded = self.expanded
+        let choices = agent.draft.first == "/" && focused ? SlashCommand.suggestions(agent.draft, from: commands) : []
         return VStack(spacing: 8) {
             if let problem = agent.problem { AgentProblem(text: problem) }
             if let problem = dictation.problem {
@@ -599,10 +599,7 @@ private struct AgentComposer: View {
             }
             if !agent.connected, agent.known, model.preview == nil { AgentLost() }
             AgentWaiting()
-            if agent.draft.first == "/", focused {
-                let choices = SlashCommand.suggestions(agent.draft, from: commands)
-                if !choices.isEmpty { CommandMenu(commands: choices, choose: onCommand) }
-            }
+            if !choices.isEmpty { CommandMenu(commands: choices, choose: onCommand) }
             card(expanded: expanded)
         }
         .padding(.horizontal, expanded ? 7 : 16)
@@ -610,7 +607,7 @@ private struct AgentComposer: View {
         .padding(.bottom, focused ? 8 : 0)
         .animation(.easeOut(duration: 0.18), value: agent.problem)
         .animation(AgentMotion.appear, value: agent.pictures)
-        .animation(Theme.appear, value: agent.draft.first == "/")
+        .animation(Theme.appear, value: choices.isEmpty)
     }
 
     var body: some View {
@@ -626,7 +623,7 @@ private struct AgentComposer: View {
         .animation(Theme.keyboardMorph, value: self.expanded)
         .animation(Theme.keyboardMorph, value: focused)
         .onChange(of: agent.session) { _, _ in dictation.stop() }
-        .onDisappear { dictation.stop() }
+        .onDisappear { dictation.cancel() }
         .photosPicker(isPresented: $choosing, selection: $picked, maxSelectionCount: max(1, AgentModel.pictureLimit - agent.pictures.count),
                       matching: .images, preferredItemEncoding: .compatible)
         .onChange(of: picked) { _, items in
@@ -675,6 +672,8 @@ private struct AgentComposer: View {
                         }
                     }
                     .allowsHitTesting(focused)
+                    // Палец в тексте ведёт курсор, а не шторку.
+                    .background { if focused, !agent.draft.isEmpty { TouchMarker() } }
                     .padding(.leading, expanded ? 13 : 58)
                     .padding(.trailing, expanded ? 13 : 96)
                     .padding(.top, expanded ? 16 : 17.5)
@@ -701,6 +700,7 @@ private struct AgentComposer: View {
                 LineIcon("plus", size: IconSize.action).foregroundStyle(Theme.ink)
                     .frame(width: 36, height: 36).background(Theme.capsuleControl, in: Circle())
             }
+            .modifier(DrawerLock())
             .accessibilityLabel("Добавить")
             if expanded { AgentModelChip(action: onModel).transition(.opacity) }
             Spacer(minLength: 0)
@@ -735,9 +735,7 @@ private struct AgentComposer: View {
         // Продиктованное остаётся в той сессии, где начали говорить.
         let place = agent.session
         Task {
-            await dictation.toggle(current: agent.draft) { value in
-                if agent.session == place { agent.draft = value }
-            }
+            await dictation.toggle(read: { agent.session == place ? agent.draft : nil }, write: { agent.draft = $0 })
         }
     }
 
@@ -757,6 +755,7 @@ private struct AgentComposer: View {
 
     private func round(_ symbol: String, label: String, ink: Color, face: Color, size: CGFloat = IconSize.action, action: @escaping () -> Void) -> some View {
         Button {
+            guard !DrawerSwipe.blocksTaps else { return }
             Haptics.tap()
             action()
         } label: {
@@ -785,13 +784,24 @@ private struct AgentComposer: View {
         Task { await model.agent.send() }
     }
 
+    /// Что тяжелее 4 МБ или шире 3000 px, сервер всё равно уменьшает до 2576 px (`agent.rs`): по сети едет сразу уменьшенное.
+    nonisolated private static func prepared(_ raw: Data) throws -> Data {
+        let data = try StudioFile.picture(raw).data
+        let heavy = 4 << 20
+        guard let size = UIImage(data: data)?.size, data.count > heavy || max(size.width, size.height) > 3000,
+              let small = ImageStore.downsample(data, maxPixel: 2576) else { return data }
+        // Снимок экрана остаётся PNG: текст на нём чёткий.
+        if ImageStore.fileExtension(data) != "jpg", let png = small.pngData(), png.count <= heavy { return png }
+        return small.jpegData(compressionQuality: 0.9) ?? data
+    }
+
     private func add(_ items: [PhotosPickerItem]) async {
         let agent = model.agent
         let session = agent.session
         for item in items {
             do {
                 guard let raw = try await item.loadTransferable(type: Data.self) else { continue }
-                let data = try StudioFile.picture(raw).data
+                let data = try await Task.detached(priority: .userInitiated) { try Self.prepared(raw) }.value
                 guard agent.session == session, agent.pictures.count < AgentModel.pictureLimit else { return }
                 agent.pictures.append(AgentModel.AgentPicture(data: data))
             } catch {

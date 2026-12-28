@@ -133,6 +133,9 @@ final class PhoneContextTests: XCTestCase {
         XCTAssertFalse(recall?.contains("Пожалуйста") == true)
         XCTAssertNil(PhoneContext.recall(messages[...], question: "а погода?", capacity: 8192))
         XCTAssertEqual(PhoneContext.terms("Как выбрать рюкзак Deuter и рюкзак?"), ["выбрать", "рюкзак", "deuter"])
+        // Файлы и страницы бывают с разложенными «й» и «ё».
+        let apart = [message("user", "Районный тёплый договор".decomposedStringWithCanonicalMapping, "m0")]
+        XCTAssertNotNil(PhoneContext.recall(apart[...], question: "районный договор", capacity: 8192))
     }
 
     /// Сведения идут вместе с вопросом, а начало запроса не меняется.

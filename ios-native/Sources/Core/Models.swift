@@ -136,11 +136,8 @@ struct ChatMessage {
             let name = (file["name"] as? String) ?? ""
             let url = (file["dataUrl"] as? String) ?? ""
             let key = ChatMessage.attachmentKey(message: messageID, index: index)
-            let kind = FeedAttachment.kind(ofDataURL: url)
-            if kind == .image, ImageStore.data(key) == nil, let bytes = ImageStore.decode(dataURL: url) {
-                ImageStore.put(bytes, key: key)
-            }
-            return FeedAttachment(id: key, name: name.isEmpty ? "Файл" : name, kind: kind)
+            // Картинку раскодирует показ (`ImageStore.attachmentImage`), а не разбор всей переписки.
+            return FeedAttachment(id: key, name: name.isEmpty ? "Файл" : name, kind: FeedAttachment.kind(ofDataURL: url))
         }
         arts = FeedArt.list(json["generated_images"])
         let variants = (json["variants"] as? [Any])?.count ?? 0
@@ -197,7 +194,7 @@ struct ChatMessage {
 /// Сообщение, подготовленное для ленты: Markdown разобран один раз при загрузке.
 struct FeedMessage: Identifiable, Equatable {
     let id: String
-    /// Идентификатор сообщения на сервере (в `id` к нему добавлен номер в ленте).
+    /// Идентификатор сообщения на сервере (в `id` к повтору добавлен номер).
     let rawID: String
     let isUser: Bool
     let text: String
@@ -220,18 +217,22 @@ struct FeedMessage: Identifiable, Equatable {
     /// Текст для «Скопировать» и «Поделиться»: без внутренних ссылок на картинки.
     var copyText: String { WebPicture.copyText(text, webPictures) }
 
-    static func build(from messages: [ChatMessage]) -> [FeedMessage] {
+    /// `reusing` — прежняя лента: разметка ответа, текст которого не изменился, берётся из неё.
+    static func build(from messages: [ChatMessage], reusing old: [FeedMessage] = []) -> [FeedMessage] {
         var result: [FeedMessage] = []
+        var seen = Set<String>()
+        let known = Dictionary(old.map { ($0.rawID, $0) }, uniquingKeysWith: { first, _ in first })
         for message in messages where message.role == "user" || message.role == "assistant" {
             let isUser = message.role == "user"
             let text = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            let same = known[message.id].flatMap { $0.isUser == isUser && $0.text == text ? $0.blocks : nil }
             result.append(FeedMessage(
-                // Номер в начале защищает ленту от повторяющихся id в старых чатах.
-                id: "\(result.count)-\(message.id)",
+                // В старых чатах id повторяются: номер — только у повтора, иначе удаление сообщения пересоздавало бы все следующие.
+                id: seen.insert(message.id).inserted ? message.id : "\(result.count)-\(message.id)",
                 rawID: message.id,
                 isUser: isUser,
                 text: text,
-                blocks: isUser ? [] : MarkdownParser.parse(text),
+                blocks: isUser ? [] : same ?? MarkdownParser.parse(text),
                 reasoning: (message.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
                 model: message.model ?? "",
                 attachments: message.attachments,

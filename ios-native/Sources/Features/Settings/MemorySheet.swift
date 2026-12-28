@@ -252,7 +252,13 @@ struct MemorySheet: View {
         snapshot?.enabled = enabled
         snapshot?.autoSave = autoSave
         await run {
-            snapshot = try await model.saveMemorySettings(enabled: enabled, autoSave: autoSave, version: current.version)
+            do {
+                snapshot = try await model.saveMemorySettings(enabled: enabled, autoSave: autoSave, version: current.version)
+            } catch {
+                // Без связи свежего состояния не будет: переключатель возвращается сам.
+                snapshot = current
+                throw error
+            }
         }
     }
 

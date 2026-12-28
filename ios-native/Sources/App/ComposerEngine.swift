@@ -48,6 +48,8 @@ extension AppModel {
         if PhoneModelID.isPhone(model) {
             let file = PhoneModelID.file(of: model)
             await phone.loadInfo(file)
+            await PhoneFiles.prepare(rawChats[id]?.messages ?? [], capacity: phone.plan(file).context)
+            guard current() else { return }
             let request = phonePrompt(id, model: model)
             let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
             // Модель в памяти — считает её словарь, нет — по длине текста.

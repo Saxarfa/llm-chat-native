@@ -87,8 +87,34 @@ struct AnswerStyle: Equatable {
 
 /// Выбор шрифта ответов: четыре плитки «Аа» и размер, ниже — образец ответа.
 struct AnswerFontPicker: View {
-    @AppStorage(AnswerFont.key) private var font = AnswerFont.serif
-    @AppStorage(AnswerSize.key) private var size = AnswerSize.regular
+    @Environment(AppModel.self) private var model
+    @AppStorage(AnswerFont.key) private var savedFont = AnswerFont.serif
+    @AppStorage(AnswerSize.key) private var savedSize = AnswerSize.regular
+    /// Выбранное на экране. В настройки уходит чуть позже: от записи переверстывается вся лента под окном, и плитка отвечала
+    /// на нажатие с задержкой.
+    @State private var font: AnswerFont
+    @State private var size: AnswerSize
+
+    init() {
+        let defaults = UserDefaults.standard
+        _font = State(initialValue: AnswerFont(rawValue: defaults.string(forKey: AnswerFont.key) ?? "") ?? .serif)
+        _size = State(initialValue: AnswerSize(rawValue: defaults.string(forKey: AnswerSize.key) ?? "") ?? .regular)
+    }
+
+    private func save() {
+        if savedFont != font { savedFont = font }
+        if savedSize != size { savedSize = size }
+    }
+
+    /// Разметка открытой ленты готовится под новый шрифт заранее: главному потоку остаётся раскладка.
+    private func apply() async {
+        guard savedFont != font || savedSize != size else { return }
+        let items = model.thread.suffix(30), style = AnswerStyle(font: font, size: size)
+        try? await Task.sleep(for: .milliseconds(300))
+        guard !Task.isCancelled else { return }
+        await Task.detached(priority: .userInitiated) { InlineMarkdown.warm(items, style: style) }.value
+        if !Task.isCancelled { save() }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -144,5 +170,7 @@ struct AnswerFontPicker: View {
         }
         .padding(16)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: RowMetrics.cardRadius, style: .continuous))
+        .task(id: [font.rawValue, size.rawValue]) { await apply() }
+        .onDisappear { save() }
     }
 }

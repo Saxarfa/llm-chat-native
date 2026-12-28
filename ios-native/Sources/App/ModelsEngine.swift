@@ -25,10 +25,12 @@ extension AppModel {
         return ModelRuntime.operation(json["operation"])
     }
 
-    /// Чекпоинты ComfyUI — для «Генератора изображений».
+    /// Чекпоинты ComfyUI — для «Генератора изображений». Первый — выбранный на ПК: он и встаёт на пустое место.
     func imageCheckpoints() async -> [String] {
         guard preview == nil, !offline, let api, let json = try? await api.json("/api/images/config?source=local", timeout: 15) else { return [] }
-        return json["models"] as? [String] ?? []
+        let list = json["models"] as? [String] ?? []
+        guard let chosen = json["model"] as? String, list.contains(chosen) else { return list }
+        return [chosen] + list.filter { $0 != chosen }
     }
 
     // MARK: - Меню моделей
@@ -62,10 +64,14 @@ extension AppModel {
     func exportArchive() async throws -> URL {
         guard !offline, let api else { throw APIError.unreachable }
         let json = try await api.json("/api/chats/export", timeout: 180)
-        let data = try ChatArchive.make(chats: json["chats"] ?? [Any](), settings: settings)
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("llm-chat-backup.json")
-        try data.write(to: url, options: .atomic)
-        return url
+        let chats = json["chats"] ?? [Any](), settings = settings
+        // Вся переписка — десятки мегабайт: копия собирается и пишется вне главного потока.
+        return try await Task.detached(priority: .userInitiated) {
+            let data = try ChatArchive.make(chats: chats, settings: settings)
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("llm-chat-backup.json")
+            try data.write(to: url, options: .atomic)
+            return url
+        }.value
     }
 
     /// Восстанавливает копию. Возвращает, сколько сессий добавлено.

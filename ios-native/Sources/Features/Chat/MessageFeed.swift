@@ -24,6 +24,8 @@ struct MessageFeed: View {
     @State private var pinBase: CGFloat?
     /// Вопрос ещё надо поднять к верху — как только посчитано место под ним.
     @State private var pinPending = false
+    /// Сам поднятый вопрос: пропал из переписки (не ушёл, удалён) — место под ним больше не нужно.
+    @State private var pinnedID: String?
     /// Низ последнего сообщения в координатах ленты.
     @State private var bottomEdge: CGFloat = 0
     /// Пустое место под ответом: без него короткий ответ не дал бы вопросу встать к верху. Отдельный объект: место меняется
@@ -36,6 +38,7 @@ struct MessageFeed: View {
     @State private var earlier = EarlierLoad()
     @State private var touch = TouchClock()
     @State private var scroll = ScrollHolder()
+    @State private var rows = FeedRows()
     /// Вход в готовый чат («Проявление ленты», `FeedEntrance`). `entered` — вход начат, `enterAnimated` — с
     /// движением (без него, если чат открылся прямо с идущим ответом: там вопрос поднимается от поля ввода).
     @State private var entered = false
@@ -65,26 +68,88 @@ struct MessageFeed: View {
         view.isTracking || view.isDecelerating || Date().timeIntervalSince(touch.last) < 0.3
     }
 
-    /// Свой вопрос отправлен: он поднимется к верху экрана, лента за ответом не пойдёт.
-    private func pin(_ question: FeedMessage, in visible: [FeedMessage]) {
+    /// Ход, начатый отсюда: вопрос отправлен или исправлен, ответ запрошен заново. Узнаётся по самой живой строке, а не по
+    /// числу сообщений: оно меняется и когда лента подставилась при входе в сессию, и лента сама уезжала к вопросу от
+    /// ответа, который ещё пишется. Каждый ход поднимает свой вопрос один раз.
+    private func beginTurn(_ items: [FeedMessage]) {
+        guard let id = model.activeChatID, model.threadChatID == id, let live = model.lives[id],
+              live.sending || model.phoneRuns.contains(id), !FeedEntry.turns.contains(live.content) else { return }
+        if let target = live.replacingID {
+            // «Продолжить» дописывает тот же ответ: читают его конец.
+            if case .more? = model.phoneTasks[id] { return }
+            if let spoken = items.first(where: { $0.rawID == target })?.id, ReadAloud.shared.speakingID == spoken { ReadAloud.shared.stop() }
+            let place = items.firstIndex { $0.rawID == target } ?? items.endIndex
+            guard let question = items[..<place].last(where: \.isUser) else { return }
+            // Прежний ответ пропадает в этом же кадре: пустое место держит ленту, пока вопрос встаёт к верху.
+            if let view = scroll.view { room.set(max(room.height, visibleBottom(view))) }
+            pin(question, in: items)
+        } else {
+            guard let question = items.last, question.isUser else { return }
+            pin(question, in: items)
+        }
+        FeedEntry.turns.add(live.content)
+    }
+
+    /// Вопрос поднимется к верху экрана, лента за ответом не пойдёт.
+    private func pin(_ question: FeedMessage, in items: [FeedMessage]) {
         following = false
-        guard let index = visible.firstIndex(where: { $0.id == question.id }), index > 0 else {
+        pinnedID = question.rawID
+        guard let index = items.firstIndex(where: { $0.id == question.id }), index > 0 else {
             // Первый вопрос сессии и так стоит наверху.
             pinBaseID = nil
             pinBase = nil
             room.set(0)
             return
         }
-        pinBaseID = visible[index - 1].id
-        pinBase = nil
+        // Место считается по сообщению над вопросом: оно должно быть построено.
+        if index - 1 < Self.skip(hidden, items: items) {
+            hidden = index - 1
+            earlier.notBefore = .now.addingTimeInterval(0.6)
+        }
+        // У того же сообщения место уже измерено, и второй раз оно не придёт.
+        if pinBaseID != items[index - 1].id {
+            pinBaseID = items[index - 1].id
+            pinBase = nil
+        }
         pinPending = true
+    }
+
+    /// Поднятого вопроса больше нет: не ушёл или удалён. Лента возвращается к концу переписки, а пустое место под ним уходит —
+    /// раньше оно оставалось во весь экран, и переписки не было видно.
+    private func releasePin() {
+        pinnedID = nil
+        pinPending = false
+        // Следующим тактом: разметка уже без вопроса, и конец переписки известен.
+        DispatchQueue.main.async {
+            guard pinnedID == nil else { return }
+            if let view = scroll.view, let end = contentEnd(view) {
+                let target = max(-view.adjustedContentInset.top, end - visibleBottom(view))
+                let shift = target - view.contentOffset.y
+                if shift < -0.5 {
+                    FeedMotion.ownShift += shift
+                    UIView.animate(withDuration: 0.3, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
+                        view.contentOffset = CGPoint(x: view.contentOffset.x, y: target)
+                    }
+                }
+            }
+            pinBaseID = nil
+            pinBase = nil
+            room.set(0)
+        }
     }
 
     /// Место под ответом: сколько не хватает, чтобы вопрос мог стоять у верха экрана.
     /// Пока ответ растёт, место убывает на столько же — высота ленты не меняется и ничего не едет.
     private func layoutPin() {
-        guard pinBaseID != nil, let base = pinBase, let view = scroll.view else {
+        guard pinBaseID != nil, let view = scroll.view else {
             room.set(0)
+            return
+        }
+        // Вопроса уже нет: место уходит вместе со сдвигом ленты (`releasePin`).
+        guard pinnedID != nil else { return }
+        guard let base = pinBase else {
+            // Место вопроса ещё не измерено: пустое место под прежним пока остаётся, иначе ленту прижало бы к концу.
+            if !pinPending { room.set(0) }
             return
         }
         let top = view.adjustedContentInset.top + Self.topPad
@@ -93,6 +158,8 @@ struct MessageFeed: View {
         room.set(need)
         if pinPending {
             pinPending = false
+            // Вопрос из очереди отправился сам: читающего выше лента к нему не увозит.
+            if let pinnedID, touch.queued.contains(pinnedID), base > visibleBottom(view) + 80 { return }
             // После того как место под ответом попадёт в разметку.
             DispatchQueue.main.async { scrollToPin() }
         }
@@ -306,10 +373,27 @@ struct MessageFeed: View {
         following = false
         touch.jumpUntil = Date().addingTimeInterval(1)
         earlier.notBefore = .now.addingTimeInterval(1)
-        let skip = Self.skip(hidden, items: items)
-        if index < skip { hidden = max(0, index - 2) }
-        let id = items[index].id
+        let id = rows.name(items[index].id)
+        let load = earlier
         Task { @MainActor in
+            // Длинная переписка строится порциями, как у прокрутки к началу: одним кадром экран замирал на секунды.
+            load.toStart = true
+            if let busy = load.anchor { await load.settle(busy) }
+            while model.activeChatID == target.chatID {
+                let items = current.items
+                let skip = Self.skip(hidden, items: items)
+                guard let place = items.firstIndex(where: { $0.rawID == target.messageID }), skip < items.count else { break }
+                let missing = skip - max(0, place - 2)
+                guard missing > 0 else { break }
+                let anchor = items[skip].id
+                load.anchor = anchor
+                hidden = skip - min(missing, FeedBudget.count(items, before: skip, budget: FeedBudget.portion * 2, least: 2, most: 20))
+                await load.settle(anchor)
+            }
+            load.toStart = false
+            guard model.activeChatID == target.chatID else { return }
+            touch.jumpUntil = Date().addingTimeInterval(1)
+            load.notBefore = .now.addingTimeInterval(1)
             // Построенная часть должна попасть в разметку.
             try? await Task.sleep(for: .milliseconds(80))
             if let view = scroll.view { view.setContentOffset(view.contentOffset, animated: false) }
@@ -330,6 +414,20 @@ struct MessageFeed: View {
             withAnimation(Theme.spring) { proxy.scrollTo(Self.bottomID, anchor: .bottom) }
             return
         }
+        earlier.notBefore = .now.addingTimeInterval(0.8)
+        guard let anchor = earlier.anchor else {
+            scrollToEnd(view)
+            return
+        }
+        // Порция ранних сообщений ещё встаёт: конец ленты считается после неё, иначе переход не доехал бы на её высоту.
+        let load = earlier
+        Task { @MainActor in
+            await load.settle(anchor)
+            scrollToEnd(view)
+        }
+    }
+
+    private func scrollToEnd(_ view: UIScrollView) {
         let inset = view.adjustedContentInset
         let bottom = max(-inset.top, view.contentSize.height - view.bounds.height + inset.bottom)
         view.setContentOffset(view.contentOffset, animated: false)
@@ -362,7 +460,7 @@ struct MessageFeed: View {
                 FeedNotice(text: "В этой сессии пока нет сообщений.", actionTitle: nil, action: {})
             } else {
                 let skip = Self.skip(hidden, items: items)
-                let visible = items[skip...]
+                let lines = rows.list(items[skip...], live: shownLive)
                 GeometryReader { box in
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -372,35 +470,10 @@ struct MessageFeed: View {
                             // а ранние сообщения достраиваются у верха (`loadEarlier`).
                             VStack(spacing: 0) {
                                 VStack(alignment: .leading, spacing: Self.spacing) {
-                                    ForEach(visible) { message in
-                                        // Первое сообщение до подгрузки ранних: по его новому месту лента сдвигается.
-                                        let mark = PrependMark(id: message.id, load: message.id == earlier.anchor ? earlier : nil,
-                                                               scroll: scroll, space: Self.column)
-                                        if message.isUser {
-                                            UserMessageView(message: message)
-                                                .modifier(FirstQuestionRise(active: items.count == 1 && live?.pendingUserID == message.rawID))
-                                                .id(message.id)
-                                                // Вопрос поднимается от поля ввода на своё место.
-                                                .transition(.asymmetric(
-                                                    insertion: .opacity.combined(with: .offset(y: 220)),
-                                                    removal: .identity))
-                                                .modifier(PinMark(active: message.id == pinBaseID, space: Self.space))
-                                                .modifier(mark)
-                                        } else if message.rawID != shownLive?.replacingID {
-                                            // Перегенерируемый ответ на время заменяет живая строка.
-                                            AssistantMessageView(message: message)
-                                                .id(message.id)
-                                                .transition(.identity)
-                                                .modifier(PinMark(active: message.id == pinBaseID, space: Self.space))
-                                                .modifier(mark)
-                                        }
+                                    ForEach(lines) { line in
+                                        row(line, first: items.count == 1, live: live)
                                     }
-                                    if let shownLive {
-                                        // Та же ветка и для дописанного ответа: строка не пересоздаётся, раскрытые
-                                        // размышления не сворачиваются.
-                                        LiveAnswerView(live: shownLive, done: live == nil)
-                                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
-                                    } else if let last = items.last, !last.isUser {
+                                    if shownLive == nil, let last = items.last, !last.isUser {
                                         // Варианты продолжения — как на сайте, если они не выключены в его настройках.
                                         // Ряд значков ответа заходит в промежуток на `FeedMetrics.actionsOverlap` — подсказки
                                         // и полоса ниже отсчитываются от самих значков.
@@ -455,6 +528,13 @@ struct MessageFeed: View {
                                 // Снимки — без въезда; сцена замера (`longThread`) — как в жизни.
                                 enterAnimated = fresh && live == nil && (model.preview == nil || model.preview == .longThread)
                                 entered = true
+                                if let live {
+                                    let asked = live.text.isEmpty && live.pendingUserID != nil && live.pendingUserID == items.last?.rawID
+                                    // За ответом на первый вопрос новой сессии лента не идёт, как и у следующих.
+                                    if asked, items.count == 1 { following = false }
+                                    // Вход в сессию, где ответ уже пишется, — не новый ход.
+                                    if !asked { FeedEntry.turns.add(live.content) }
+                                }
                                 if model.preview == .threadTop { following = false }
                             }
                         }
@@ -497,16 +577,81 @@ struct MessageFeed: View {
                         .onChange(of: model.searchTarget, initial: true) { _, target in
                             reveal(target, items: items, proxy: proxy)
                         }
-                        .onChange(of: model.thread.count) {
-                            // Свой новый вопрос — к верху экрана, даже если лента была отлистана.
-                            if let last = model.thread.last, last.isUser {
-                                pin(last, in: Array(visible))
+                        // Свой новый вопрос — к верху экрана, даже если лента была отлистана.
+                        .onChange(of: live.map { ObjectIdentifier($0.content) }) { beginTurn(model.thread) }
+                        .onChange(of: model.thread.count) { old, new in
+                            // Правка вопроса модели телефона: лента обрезается позже, чем начался ход.
+                            beginTurn(model.thread)
+                            // Стало короче: исправленный вопрос сервер мог сохранить под новым именем, и он на месте.
+                            if new < old, new > 0, shownLive == nil, let pinnedID, !model.thread.contains(where: { $0.rawID == pinnedID }) {
+                                releasePin()
                             }
                         }
+                        .onChange(of: model.activeQueue.map(\.messageID), initial: true) { _, waiting in touch.queued.formUnion(waiting) }
                     }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func row(_ line: FeedRow, first: Bool, live: AppModel.LiveState?) -> some View {
+        let message = line.message
+        // Первое сообщение до подгрузки ранних: по его новому месту лента сдвигается.
+        let mark = PrependMark(id: message?.id ?? "", load: message != nil && message?.id == earlier.anchor ? earlier : nil,
+                               scroll: scroll, space: Self.column)
+        let pin = PinMark(active: message != nil && message?.id == pinBaseID, space: Self.space)
+        if let message, message.isUser {
+            UserMessageView(message: message)
+                .modifier(FirstQuestionRise(active: first && live?.pendingUserID == message.rawID))
+                .id(line.id)
+                // Вопрос поднимается от поля ввода на своё место.
+                .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 220)), removal: .identity))
+                .modifier(pin)
+                .modifier(mark)
+        } else {
+            AnswerRow(message: message, live: line.live, done: line.live != nil && live == nil)
+                .id(line.id)
+                .transition(line.live == nil ? AnyTransition.identity : AnyTransition.asymmetric(insertion: .opacity, removal: .identity))
+                .modifier(pin)
+                .modifier(mark)
+        }
+    }
+}
+
+/// Строка ленты: сообщение или живой ответ.
+private struct FeedRow: Identifiable {
+    let id: String
+    let message: FeedMessage?
+    let live: AppModel.LiveState?
+}
+
+/// Ответ живёт в ленте одной строкой: сохранённое сообщение встаёт под именем живой строки, которую сменило. Прежде это были
+/// разные виды, и в конце длинного ответа все его абзацы, таблицы и код строились заново одним кадром — лента под пальцем
+/// замирала. Класс, а не состояние: имена не перерисовывают ленту.
+@MainActor
+private final class FeedRows {
+    /// Имя строки по `id` сообщения, если оно другое.
+    private var names: [String: String] = [:]
+    /// Ответ, который пишется: его строка и сообщения, которые уже были в ленте.
+    private var writing: (content: LiveText, row: String, known: Set<String>, replacing: String?)?
+    private var count = 0
+
+    func name(_ message: String) -> String { names[message] ?? message }
+
+    func list(_ items: ArraySlice<FeedMessage>, live: AppModel.LiveState?) -> [FeedRow] {
+        if let live {
+            if writing?.content !== live.content { count += 1 }
+            writing = (live.content, "live-\(count)", Set(items.map(\.id)), live.replacingID)
+        } else if let done = writing {
+            if let last = items.last, !last.isUser, !done.known.contains(last.id) || last.rawID == done.replacing { names[last.id] = done.row }
+            writing = nil
+        }
+        // Перегенерируемый ответ на время заменяет живая строка.
+        var rows = items.filter { $0.isUser || live == nil || $0.rawID != live?.replacingID }
+            .map { FeedRow(id: name($0.id), message: $0, live: nil) }
+        if let live { rows.append(FeedRow(id: "live-\(count)", message: nil, live: live)) }
+        return rows
     }
 }
 
@@ -547,8 +692,11 @@ private struct FirstQuestionRise: ViewModifier {
 }
 
 /// В какой чат вошли последним: по нему лента решает, играть ли въезд сообщений.
+@MainActor
 enum FeedEntry {
     static var lastChat: String?
+    /// Ходы, вопрос которых лента уже подняла (`MessageFeed.beginTurn`).
+    static let turns = NSHashTable<LiveText>.weakObjects()
 }
 
 /// Вход в готовый чат — текст проступает за 0,1 с, без сдвига и без очереди по сообщениям (просьба пользователя
@@ -588,6 +736,8 @@ private final class TouchClock {
     var last = Date.distantPast
     /// До этого времени лента едет вниз по кнопке «вниз».
     var jumpUntil = Date.distantPast
+    /// Вопросы, которые ждали в очереди.
+    var queued: Set<String> = []
 }
 
 /// Когда лента последний раз ехала под пальцем или по инерции. Касание, которым её остановили, —
@@ -902,55 +1052,190 @@ enum ReasoningOpen {
 
     /// Живой ответ сменился сообщением `message` (nil — сообщения нет или это другой ответ).
     static func handOver(chat: String, to message: String?) {
-        guard keys.remove(liveKey(chat)) != nil, let message else { return }
-        keys.insert(message)
+        let open = keys.remove(liveKey(chat)) != nil
+        guard let message else { return }
+        // У нового варианта ответа `id` прежний: раскрытое у старого к нему не относится.
+        if open { keys.insert(message) } else { keys.remove(message) }
     }
 }
 
-/// Ответ, который пишется прямо сейчас. Ожидание и первые рассуждения занимают одну шапку.
-private struct LiveAnswerView: View {
+/// Ответ модели — текст во всю ширину, без пузыря; снизу — действия. Один вид и у живого ответа, и у сохранённого: когда
+/// приходит сообщение, показанное остаётся на месте (`FeedRows`).
+private struct AnswerRow: View {
     @Environment(AppModel.self) private var model
-    let live: AppModel.LiveState
+    /// Сохранённое сообщение; nil — ответ ещё пишется или ждёт его.
+    let message: FeedMessage?
+    let live: AppModel.LiveState?
     /// Ответ уже дописан и ждёт сохранённое сообщение (`AppModel.settling`): статусов нет.
-    var done = false
+    let done: Bool
+    /// Ответ писался при человеке: виды его текста не меняются, когда он дописан.
+    @State private var written: Bool
 
+    init(message: FeedMessage?, live: AppModel.LiveState?, done: Bool) {
+        self.message = message
+        self.live = live
+        self.done = done
+        _written = State(initialValue: live != nil)
+    }
+
+    /// Идёт ли ответ (`model.answering`), спрашивают только маленькие части. Прежде признак приходил сюда параметром: на каждую
+    /// отправку все ответы ленты убирали свои кнопки, и вся она перестраивалась посреди анимации.
     var body: some View {
-        let phase = !done && !working && (live.text.isEmpty || live.stopping)
-            ? (live.stopping ? "Останавливаю" : live.phase) : nil
-        let headerPhase = live.reasoning.isEmpty && live.text.isEmpty ? phase : nil
+        let isEmpty = live?.text.isEmpty ?? message?.text.isEmpty ?? true
+        let phase = self.phase
         VStack(alignment: .leading, spacing: FeedMetrics.partGap) {
             // Шапка: статус до первых рассуждений и сами рассуждения — одна строка на одном месте, без сдвига.
-            if headerPhase != nil || !live.reasoning.isEmpty {
-                ReasoningView(text: live.reasoning, modelName: model.activeModelName, modelID: model.activeModelID,
-                              spark: working, phase: headerPhase,
-                              memoryKey: model.activeChatID.map(ReasoningOpen.liveKey))
-                    .transition(.identity)
-            }
-            if !live.blocks.isEmpty {
-                // Пока слова выводятся, новые проступают мягким краем; при паузе и в дописанном ответе — обычный текст.
-                MarkdownView(blocks: live.blocks, sources: live.content.sources, streaming: !done && !live.stopping && live.content.flowing, live: true)
-            }
-            if !live.content.sources.isEmpty || !live.content.webSteps.isEmpty {
-                SourcesButton(sources: live.content.sources, steps: live.content.webSteps)
-                GoogleSuggestions(steps: live.content.webSteps)
-            }
-            ForEach(live.arts) { art in
+            header(phase)
+            text
+            ForEach(live?.arts ?? message?.arts ?? []) { art in
                 ArtView(art: art)
             }
-            // После первых рассуждений общий этап «Думаю» уже пройден. Конкретные этапы
-            // (например, поиск или остановка) по-прежнему видны под содержимым.
-            if let phase, headerPhase == nil,
-               live.reasoning.isEmpty || LiveStatus.label(phase) != LiveStatus.fallback {
+            sources
+            if let message {
+                footer(message)
+            } else if let phase, headerPhase(phase) == nil,
+                      live?.reasoning.isEmpty != false || LiveStatus.label(phase) != LiveStatus.fallback {
+                // После первых рассуждений общий этап «Думаю» уже пройден. Конкретные этапы
+                // (например, поиск или остановка) по-прежнему видны под содержимым.
                 StatusLine(phase: phase)
                     .transition(.asymmetric(insertion: .opacity, removal: .identity))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(.easeOut(duration: 0.3), value: live.text.isEmpty)
+        .animation(.easeOut(duration: 0.3), value: isEmpty)
+    }
+
+    /// Этап живого ответа, пока показывать, кроме него, нечего или ответ останавливают.
+    private var phase: String? {
+        guard let live, !done, !working, live.text.isEmpty || live.stopping else { return nil }
+        return live.stopping ? "Останавливаю" : live.phase
+    }
+
+    /// Ожидание и первые рассуждения занимают одну шапку.
+    private func headerPhase(_ phase: String?) -> String? {
+        guard let live, live.reasoning.isEmpty, live.text.isEmpty else { return nil }
+        return phase
     }
 
     /// Модель сейчас рассуждает, и текст рассуждений уже идёт (его строка несёт Луна).
-    private var working: Bool { live.isThinking && !live.reasoning.isEmpty && !live.stopping }
+    private var working: Bool {
+        guard let live, !done else { return false }
+        return live.isThinking && !live.reasoning.isEmpty && !live.stopping
+    }
+
+    @ViewBuilder
+    private func header(_ phase: String?) -> some View {
+        let reasoning = live?.reasoning ?? message?.reasoning ?? ""
+        let status = headerPhase(phase)
+        if status != nil || !reasoning.isEmpty {
+            ReasoningView(text: reasoning, modelName: modelName, modelID: message?.model ?? model.activeModelID,
+                          level: message?.contextLevel, spark: working, phase: status, memoryKey: memoryKey)
+                .transition(.identity)
+        }
+    }
+
+    private var modelName: String? {
+        guard let message else { return model.activeModelName }
+        return message.model.isEmpty ? nil : model.settings.modelName(message.model)
+    }
+
+    private var memoryKey: String? { message?.id ?? model.activeChatID.map(ReasoningOpen.liveKey) }
+
+    @ViewBuilder
+    private var text: some View {
+        let blocks = live?.blocks ?? message?.blocks ?? []
+        let writing = live != nil && !done
+        if !blocks.isEmpty {
+            // Пока слова выводятся, новые проступают мягким краем; при паузе и в дописанном ответе — обычный текст.
+            MarkdownView(blocks: blocks, sources: live?.content.sources ?? message?.sources ?? [],
+                         streaming: writing && live?.stopping == false && live?.content.flowing == true, live: written, writing: writing)
+                .environment(\.webPictures, message?.webPictures ?? [])
+                .modifier(AnswerMenu(message: message))
+        }
+    }
+
+    @ViewBuilder
+    private var sources: some View {
+        let list = live?.content.sources ?? message?.sources ?? []
+        let steps = live?.content.webSteps ?? message?.webSteps ?? []
+        if !list.isEmpty || !steps.isEmpty {
+            SourcesButton(sources: list, steps: steps)
+            GoogleSuggestions(steps: steps)
+        }
+    }
+
+    @ViewBuilder
+    private func footer(_ message: FeedMessage) -> some View {
+        if !message.error.isEmpty {
+            // Ошибка генерации — только здесь (в тексте ответа её больше нет), как `inline-error` на сайте.
+            Text(message.error)
+                .font(.footnote)
+                .foregroundStyle(Theme.danger)
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.danger.opacity(0.6)).frame(width: 2)
+                }
+                .textSelection(.enabled)
+            if !model.answering {
+                AnswerPill(title: "Повторить", symbol: "arrow.counterclockwise", identifier: "answer.retry") {
+                    await model.regenerate(message)
+                }
+            }
+        }
+        if !message.outcome.isEmpty, !message.text.isEmpty || message.arts.isEmpty {
+            Text(message.outcome)
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
+                .accessibilityIdentifier("answer.outcome")
+        }
+        // Ответ модели телефона упёрся в предел длины.
+        if message.truncated, !model.answering, PhoneModelID.isPhone(message.model), model.thread.last?.id == message.id {
+            AnswerPill(title: "Продолжить", symbol: "arrow.right", identifier: "answer.continue") {
+                await model.continueOnPhone(message)
+            }
+        }
+        if !message.text.isEmpty || !message.arts.isEmpty || !message.error.isEmpty { actions(message) }
+    }
+
+    /// Как под ответом у Claude: скопировать, поделиться, прочитать вслух, ответить заново.
+    /// Лента едет за пальцем вместе со шторкой, и палец, начавший свайп на кнопке, отпускается
+    /// на ней же — поэтому каждая кнопка ряда спрашивает `DrawerSwipe.blocksTaps`
+    /// (замечание 18.11.2026: двигаю шторку, зажав кнопку под ответом, — она нажимается).
+    private func actions(_ message: FeedMessage) -> some View {
+        HStack(spacing: 0) {
+            if !message.text.isEmpty {
+                CopyButton(text: message.copyText, label: "Скопировать ответ", compact: true)
+                // Кнопка, а не ShareLink: у ShareLink нет своего действия, где проверить свайп.
+                Button {
+                    guard !DrawerSwipe.blocksTaps else { return }
+                    Haptics.tap()
+                    ChatShare.present(message.copyText)
+                } label: {
+                    AnswerIcon(symbol: "square.and.arrow.up")
+                }
+                .buttonStyle(PressScaleStyle())
+                .accessibilityLabel("Поделиться")
+                ReadAloudButton(id: message.id, text: message.text)
+            }
+            Button {
+                guard !DrawerSwipe.blocksTaps else { return }
+                // Пока модель отвечает, второй ответ не начать.
+                guard !model.answering else { Haptics.error(); return }
+                Task { await model.regenerate(message) }
+            } label: {
+                AnswerIcon(symbol: "arrow.counterclockwise")
+            }
+            .buttonStyle(PressScaleStyle())
+            .disabled(model.branchBusy)
+            .accessibilityLabel("Ответить заново")
+            if message.variantCount > 1 { VariantStepper(message: message) }
+            AnswerMoreMenu(message: message)
+        }
+        // Левый край первого значка — на 2 pt правее текста, как у Claude (видимая часть 9…23 из 32 pt).
+        .padding(.leading, -7)
+        .padding(.top, FeedMetrics.actionsTop)
+        .padding(.bottom, -FeedMetrics.actionsOverlap)
+    }
 }
 
 /// Статус под содержимым ответа — та же строка, что шапка ответа: Луна 20 + подпись, высотой
@@ -1059,6 +1344,7 @@ private struct UserMessageView: View {
     /// Открытый файл вопроса.
     @State private var opened: URL?
     @State private var expanded = false
+    @State private var probe = FrameProbe()
 
     var body: some View {
         let images = message.attachments.filter { $0.kind == .image }
@@ -1101,6 +1387,7 @@ private struct UserMessageView: View {
                         Button(expanded ? "Свернуть" : "Показать полностью") {
                             guard !DrawerSwipe.blocksTaps else { return }
                             Haptics.tap()
+                            if expanded { keepInSight() }
                             expanded.toggle()
                         }
                         .font(.system(size: TextSize.caption, weight: .medium))
@@ -1112,6 +1399,7 @@ private struct UserMessageView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Radius.question, style: .continuous))
+                    .frameProbe(probe)
                     .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Radius.question, style: .continuous))
                     .contextMenu { QuestionMenu(message: message) }
             }
@@ -1120,6 +1408,16 @@ private struct UserMessageView: View {
         .padding(.trailing, -3)
         .frame(maxWidth: .infinity, alignment: .trailing)
         .quickLookPreview($opened)
+    }
+
+    /// «Свернуть» стоит под длинным вопросом, а верх его давно за краем: вопрос встаёт к верху ленты, иначе на экране
+    /// оказалась бы середина ответа.
+    private func keepInSight() {
+        guard let scroll = probe.scrollView, let top = probe.top(in: scroll) else { return }
+        let shift = scroll.bounds.minY + scroll.adjustedContentInset.top + MessageFeed.topPad - top
+        guard shift > 0.5 else { return }
+        scroll.contentOffset.y -= shift
+        FeedMotion.ownShift -= shift
     }
 
     private func open(_ file: FeedAttachment) {
@@ -1174,104 +1472,6 @@ private struct QuestionMenu: View {
                 Label("Удалить сообщение", icon: "trash")
             }
         }
-    }
-}
-
-/// Ответ модели — текст во всю ширину, без пузыря; снизу — действия.
-private struct AssistantMessageView: View {
-    @Environment(AppModel.self) private var model
-    let message: FeedMessage
-
-    /// Идёт ли ответ (`model.answering`), спрашивают только маленькие части. Прежде признак приходил сюда параметром: на каждую
-    /// отправку все ответы ленты убирали свои кнопки, и вся она перестраивалась посреди анимации.
-    var body: some View {
-        VStack(alignment: .leading, spacing: FeedMetrics.partGap) {
-            if !message.reasoning.isEmpty {
-                ReasoningView(text: message.reasoning,
-                              modelName: message.model.isEmpty ? nil : model.settings.modelName(message.model),
-                              modelID: message.model, level: message.contextLevel, memoryKey: message.id)
-            }
-            if !message.blocks.isEmpty {
-                MarkdownView(blocks: message.blocks, sources: message.sources)
-                    .environment(\.webPictures, message.webPictures)
-                    .modifier(AnswerMenu(message: message))
-            }
-            ForEach(message.arts) { art in
-                ArtView(art: art)
-            }
-            if !message.sources.isEmpty || !message.webSteps.isEmpty {
-                SourcesButton(sources: message.sources, steps: message.webSteps)
-                GoogleSuggestions(steps: message.webSteps)
-            }
-            if !message.error.isEmpty {
-                // Ошибка генерации — только здесь (в тексте ответа её больше нет), как `inline-error` на сайте.
-                Text(message.error)
-                    .font(.footnote)
-                    .foregroundStyle(Theme.danger)
-                    .padding(.leading, 12)
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(Theme.danger.opacity(0.6)).frame(width: 2)
-                    }
-                    .textSelection(.enabled)
-                if !model.answering {
-                    AnswerPill(title: "Повторить", symbol: "arrow.counterclockwise", identifier: "answer.retry") {
-                        await model.regenerate(message)
-                    }
-                }
-            }
-            if !message.outcome.isEmpty, !message.text.isEmpty || message.arts.isEmpty {
-                Text(message.outcome)
-                    .font(.footnote)
-                    .foregroundStyle(Theme.muted)
-                    .accessibilityIdentifier("answer.outcome")
-            }
-            // Ответ модели телефона упёрся в предел длины.
-            if message.truncated, !model.answering, PhoneModelID.isPhone(message.model), model.thread.last?.id == message.id {
-                AnswerPill(title: "Продолжить", symbol: "arrow.right", identifier: "answer.continue") {
-                    await model.continueOnPhone(message)
-                }
-            }
-            if !message.text.isEmpty || !message.arts.isEmpty || !message.error.isEmpty {
-                // Как под ответом у Claude: скопировать, поделиться, прочитать вслух, ответить заново.
-                // Лента едет за пальцем вместе со шторкой, и палец, начавший свайп на кнопке, отпускается
-                // на ней же — поэтому каждая кнопка ряда спрашивает `DrawerSwipe.blocksTaps`
-                // (замечание 18.11.2026: двигаю шторку, зажав кнопку под ответом, — она нажимается).
-                HStack(spacing: 0) {
-                    if !message.text.isEmpty {
-                        CopyButton(text: message.copyText, label: "Скопировать ответ", compact: true)
-                        // Кнопка, а не ShareLink: у ShareLink нет своего действия, где проверить свайп.
-                        Button {
-                            guard !DrawerSwipe.blocksTaps else { return }
-                            Haptics.tap()
-                            ChatShare.present(message.copyText)
-                        } label: {
-                            AnswerIcon(symbol: "square.and.arrow.up")
-                        }
-                        .buttonStyle(PressScaleStyle())
-                        .accessibilityLabel("Поделиться")
-                        ReadAloudButton(id: message.id, text: message.text)
-                    }
-                    Button {
-                        guard !DrawerSwipe.blocksTaps else { return }
-                        // Пока модель отвечает, второй ответ не начать.
-                        guard !model.answering else { Haptics.error(); return }
-                        Task { await model.regenerate(message) }
-                    } label: {
-                        AnswerIcon(symbol: "arrow.counterclockwise")
-                    }
-                    .buttonStyle(PressScaleStyle())
-                    .disabled(model.branchBusy)
-                    .accessibilityLabel("Ответить заново")
-                    if message.variantCount > 1 { VariantStepper(message: message) }
-                    AnswerMoreMenu(message: message)
-                }
-                // Левый край первого значка — на 2 pt правее текста, как у Claude (видимая часть 9…23 из 32 pt).
-                .padding(.leading, -7)
-                .padding(.top, FeedMetrics.actionsTop)
-                .padding(.bottom, -FeedMetrics.actionsOverlap)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1399,6 +1599,19 @@ final class ReadAloud: NSObject, AVSpeechSynthesizerDelegate {
         synthesizer.speak(utterance)
     }
 
+    /// Текст, который читали, ушёл с экрана: остановить его больше нечем.
+    func stop() {
+        if speakingID != nil { synthesizer.stopSpeaking(at: .immediate) }
+    }
+
+    /// То же для фрагмента из «Выделить текст».
+    func stopFragment() {
+        if speakingID?.hasPrefix(Self.fragment) == true { stop() }
+    }
+
+    /// Начало `id` выделенного фрагмента.
+    nonisolated static let fragment = "selection:"
+
     /// Без разметки Markdown: голос не должен читать звёздочки и решётки.
     nonisolated static func plain(_ text: String) -> String {
         var result = MathText.replacingFormulas(in: text)
@@ -1449,6 +1662,7 @@ private struct VariantStepper: View {
         let possible = index >= 0 && index < message.variantCount
         return Button {
             guard !DrawerSwipe.blocksTaps else { return }
+            if ReadAloud.shared.speakingID == message.id { ReadAloud.shared.stop() }
             Task { await model.selectVariant(message, index: index) }
         } label: {
             LineIcon(symbol, size: IconSize.badge, weight: .semibold)
@@ -1808,91 +2022,6 @@ private final class RevealState {
     var pendingShift: CGFloat = 0
 }
 
-/// Слово с волной по буквам: каждая буква по очереди светлеет и чуть приподнимается.
-/// Один `Text` с атрибутами на каждую букву (а не ряд отдельных букв): интервалы между буквами
-/// те же, что у обычного текста, и ширина слова не меняется.
-///
-/// Это вид всех статусов работы в приложении (решение пользователя 18.11.2026: «все статусы — как
-/// строка размышлений»): Луна + слово с волной. Размер и цвет — у каждого места свои.
-struct WaveText: View {
-    let text: String
-    var size: CGFloat = 15
-    var weight: Font.Weight = .regular
-    var color: Color = Theme.muted
-    /// Волну не видно (закрытая шторка) — кадры не идут.
-    @Environment(\.motionLayer) private var layer
-    private var motionPaused: Bool { layer.paused }
-
-    var body: some View {
-        // 30 кадров в секунду хватает волне (гребень проходит слово за 1,3 с); на экране 120 Гц она
-        // пересчитывалась вчетверо чаще (аудит 20.11.2026).
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: motionPaused)) { context in
-            let time = context.date.timeIntervalSinceReferenceDate
-            if #available(iOS 18.0, *) {
-                // Текст раскладывается один раз, а каждый кадр буквы только рисуются со своим подъёмом и
-                // прозрачностью (`WaveRenderer`). Прежняя строка с атрибутами на каждую букву раскладывалась заново.
-                Text(text)
-                    .font(.system(size: size, weight: weight))
-                    .foregroundStyle(color)
-                    .textRenderer(WaveRenderer(time: time, lift: size / 10))
-            } else {
-                Text(wave(time: time))
-            }
-        }
-        .frame(height: size + 5)
-        .fixedSize()
-        .accessibilityLabel(text)
-    }
-
-    /// Подъём буквы `index` в момент `time`, 0…1: гребень волны проходит слово за 1,3 с, между буквами 0,07 с.
-    /// Без привязки к главному потоку: её зовёт и `WaveRenderer` при отрисовке.
-    nonisolated static func rise(time: Double, index: Int) -> Double {
-        let phase = ((time - Double(index) * 0.07).truncatingRemainder(dividingBy: 1.3) + 1.3)
-            .truncatingRemainder(dividingBy: 1.3) / 1.3
-        return phase < 0.6 ? sin(.pi * phase / 0.6) : 0
-    }
-
-    /// iOS 17: строка с атрибутами на каждую букву.
-    private func wave(time: Double) -> AttributedString {
-        var result = AttributedString()
-        for (index, letter) in text.enumerated() {
-            let lift = Self.rise(time: time, index: index)
-            var piece = AttributedString(String(letter))
-            piece.swiftUI.font = .system(size: size, weight: weight)
-            piece.swiftUI.foregroundColor = color.opacity(0.45 + 0.55 * lift)
-            piece.swiftUI.baselineOffset = size / 10 * lift
-            result += piece
-        }
-        return result
-    }
-}
-
-/// Волна по буквам при отрисовке уже разложенного текста (iOS 18+): буква светлеет и чуть поднимается.
-@available(iOS 18.0, *)
-private struct WaveRenderer: TextRenderer {
-    let time: Double
-    /// Наибольший подъём буквы, pt.
-    let lift: CGFloat
-
-    var displayPadding: EdgeInsets { EdgeInsets(top: lift, leading: 0, bottom: 0, trailing: 0) }
-
-    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
-        var index = 0
-        for line in layout {
-            for run in line {
-                for glyph in run {
-                    let rise = WaveText.rise(time: time, index: index)
-                    var copy = context
-                    copy.opacity = 0.45 + 0.55 * rise
-                    copy.translateBy(x: 0, y: -lift * rise)
-                    copy.draw(glyph)
-                    index += 1
-                }
-            }
-        }
-    }
-}
-
 /// Итоговая подпись строки размышлений: «<имя модели> · размышляла» или «Размышления».
 /// `byLetter` — собрать по буквам (рассуждение закончилось на глазах); иначе текст стоит сразу.
 /// В обоих случаях это один `Text` с одной и той же обрезкой имени: когда живой ответ становится
@@ -1969,12 +2098,17 @@ private struct ReasoningTimeline: View {
     let live: Bool
     /// Раскрытие: шаги появляются по очереди, линия растёт сверху вниз, точки выскакивают.
     @State private var appeared = false
+    @State private var parts = Parts()
 
-    /// Задержка появления шага; дальние шаги не ждут дольше седьмого.
-    private func delay(_ index: Int) -> Double { Double(min(index, 7)) * 0.04 }
+    /// Шаги растущего текста. Класс, а не состояние: разбор не перерисовывает блок.
+    @MainActor
+    private final class Parts {
+        private var stream = ReasoningStream()
+        func steps(_ text: String) -> [ReasoningStep] { stream.update(text) }
+    }
 
     /// Появление при раскрытии — коротко и без отскока.
-    private static let reveal = Animation.easeOut(duration: 0.22)
+    static let reveal = Animation.easeOut(duration: 0.22)
 
     var body: some View {
         content
@@ -1983,13 +2117,9 @@ private struct ReasoningTimeline: View {
 
     @ViewBuilder
     private var content: some View {
-        let steps = ReasoningSteps.parse(text)
+        let steps = parts.steps(text)
         if steps.count == 1, steps[0].heading == nil {
-            Text(InlineMarkdown.render(steps[0].body, size: 15))
-                .font(.system(size: TextSize.note))
-                .foregroundStyle(Theme.muted)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
+            ReasoningText(text: steps[0].body, growing: live)
                 .padding(.leading, 14)
                 .opacity(appeared ? 1 : 0)
                 .overlay(alignment: .leading) {
@@ -2002,45 +2132,7 @@ private struct ReasoningTimeline: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(steps) { step in
-                    let last = step.id == steps.count - 1
-                    VStack(alignment: .leading, spacing: 3) {
-                        if let heading = step.heading {
-                            Text(heading)
-                                .font(.system(size: TextSize.note, weight: .medium))
-                                .foregroundStyle(Theme.ink)
-                        }
-                        if !step.body.isEmpty {
-                            Text(InlineMarkdown.render(step.body, size: 15))
-                                .font(.system(size: TextSize.note))
-                                .foregroundStyle(Theme.muted)
-                                .lineSpacing(4)
-                        }
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, 24)
-                    .opacity(appeared ? 1 : 0)
-                    .offset(x: appeared ? 0 : -6)
-                    // Отступ между шагами — внутри строки: линия ниже тянется до следующей точки.
-                    .padding(.bottom, last ? 0 : 14)
-                    // Точка и линия — поверх строки: так линия всегда ровно в высоту шага
-                    // (в колонке рядом с текстом в ленте прокрутки она оставалась короткой).
-                    .overlay(alignment: .topLeading) {
-                        ZStack(alignment: .top) {
-                            if !last {
-                                Rectangle().fill(Theme.line)
-                                    .frame(width: 1)
-                                    .padding(.top, 12)
-                                    .frame(maxHeight: .infinity, alignment: .top)
-                                    .scaleEffect(y: appeared ? 1 : 0.01, anchor: .top)
-                            }
-                            Dot(pulsing: live && last)
-                                .padding(.top, 2)
-                                .scaleEffect(appeared ? 1 : 0.01)
-                        }
-                        .frame(width: 14)
-                    }
-                    .animation(Self.reveal.delay(delay(step.id)), value: appeared)
+                    ReasoningStepRow(step: step, last: step.id == steps.count - 1, live: live, appeared: appeared)
                 }
             }
             // Точки — под центром луны (20 pt) в строке выше.
@@ -2048,28 +2140,82 @@ private struct ReasoningTimeline: View {
             .animation(Self.reveal, value: steps.count)
         }
     }
+}
+
+/// Шаг рассуждения на линии времени. Отдельный вид: пока пишется последний, готовые не пересчитываются.
+private struct ReasoningStepRow: View {
+    let step: ReasoningStep
+    let last: Bool
+    let live: Bool
+    let appeared: Bool
+
+    /// Задержка появления шага; дальние шаги не ждут дольше седьмого.
+    private var delay: Double { Double(min(step.id, 7)) * 0.04 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let heading = step.heading {
+                Text(heading)
+                    .font(.system(size: TextSize.note, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+            }
+            if !step.body.isEmpty { ReasoningText(text: step.body, growing: live && last) }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 24)
+        .opacity(appeared ? 1 : 0)
+        .offset(x: appeared ? 0 : -6)
+        // Отступ между шагами — внутри строки: линия ниже тянется до следующей точки.
+        .padding(.bottom, last ? 0 : 14)
+        // Точка и линия — поверх строки: так линия всегда ровно в высоту шага
+        // (в колонке рядом с текстом в ленте прокрутки она оставалась короткой).
+        .overlay(alignment: .topLeading) {
+            ZStack(alignment: .top) {
+                if !last {
+                    Rectangle().fill(Theme.line)
+                        .frame(width: 1)
+                        .padding(.top, 12)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .scaleEffect(y: appeared ? 1 : 0.01, anchor: .top)
+                }
+                Dot(pulsing: live && last)
+                    .padding(.top, 2)
+                    .scaleEffect(appeared ? 1 : 0.01)
+            }
+            .frame(width: 14)
+        }
+        .animation(ReasoningTimeline.reveal.delay(delay), value: appeared)
+    }
 
     /// Точка шага; у идущего шага плавно пульсирует.
     private struct Dot: View {
         let pulsing: Bool
-        @Environment(\.motionLayer) private var layer
-        private var motionPaused: Bool { layer.paused }
 
         var body: some View {
             Group {
-                if pulsing {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: motionPaused)) { context in
-                        let time = context.date.timeIntervalSinceReferenceDate
-                        Circle()
-                            .fill(Theme.muted)
-                            .frame(width: 7, height: 7)
-                            .scaleEffect(1 + 0.4 * (0.5 + 0.5 * sin(time * 5)))
-                    }
-                } else {
-                    Circle().fill(Theme.subtle).frame(width: 7, height: 7)
-                }
+                if pulsing { PulseDot() } else { Circle().fill(Theme.subtle).frame(width: 7, height: 7) }
             }
             .frame(width: 14, height: 9)
         }
+    }
+}
+
+/// Текст шага. Длинный стоит кусками: пока он пишется, заново размечается и раскладывается только последний.
+private struct ReasoningText: View {
+    let text: String
+    let growing: Bool
+
+    var body: some View {
+        let pieces = TextPieces.split(text)
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(pieces.indices, id: \.self) { index in
+                Text(InlineMarkdown.render(pieces[index], size: 15, keep: !growing || index < pieces.count - 1))
+                    .font(.system(size: TextSize.note))
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(4)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

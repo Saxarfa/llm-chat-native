@@ -13,6 +13,9 @@ struct MainView: View {
     @State private var grip: CGFloat = 0
     /// Сразу после свайпа нажатия в меню не принимаются — палец ещё «едет».
     @State private var settling = false
+    /// Номера последнего свайпа и последнего хода шторки: отложенное от прежних нового не касается.
+    @State private var swipe = 0
+    @State private var glides = 0
     /// Сбрасывается сам, даже если жест отменила система (например, перехватила прокрутка).
     @GestureState private var dragging = false
     /// Открыть-закрыть шторку и закрыть её — для экранов под ней (`DrawerAction`).
@@ -63,7 +66,7 @@ struct MainView: View {
                         AgentScreen(onMenu: toggle)
                             .transition(.opacity)
                     } else if model.screen == .workspace {
-                        ActorsSheet(onMenu: toggle, onStart: { model.screen = .chat })
+                        ActorsHost(onMenu: toggle)
                             .transition(.opacity)
                     } else if model.screen == .recents {
                         RecentsScreen(onMenu: toggle)
@@ -102,8 +105,14 @@ struct MainView: View {
             }
             #endif
             .onAppear {
-                DrawerMotion.shared.set(covered: isOpen, shown: isOpen)
-                toggle.run = { setOpen(!isOpen) }
+                // Экран закрылся посреди свайпа (истёк вход) — его конец уже не придёт.
+                DrawerSwipe.swiping = false
+                DrawerMotion.shared.set(covered: isOpen, shown: isOpen, moving: false)
+                toggle.run = {
+                    // Свайп, начатый на самой кнопке меню, уже открыл шторку.
+                    guard !DrawerSwipe.blocksTaps else { return }
+                    setOpen(!isOpen)
+                }
                 close.run = { setOpen(false) }
                 folders.run = {
                     setOpen(false)
@@ -115,12 +124,13 @@ struct MainView: View {
                 guard !active else { return }
                 // Жест отменён без onEnded — возвращаем меню на место.
                 DispatchQueue.main.async {
-                    if axis != nil {
-                        axis = nil
-                        DrawerSwipe.swiping = false
-                        TouchMark.release()
-                        setOpen(isOpen)
-                    }
+                    let horizontal = axis == .horizontal
+                    axis = nil
+                    guard horizontal else { return }
+                    settling = false
+                    DrawerSwipe.swiping = false
+                    TouchMark.release()
+                    setOpen(isOpen)
                 }
             }
         }
@@ -131,26 +141,38 @@ struct MainView: View {
     private func settle() {
         settling = true
         DrawerSwipe.lastMove = Date()
+        let swipe = swipe
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            settling = false
             // Уже начали новый свайп — его кнопка остаётся выключенной.
-            if axis == nil { TouchMark.release() }
+            guard swipe == self.swipe else { return }
+            settling = false
+            TouchMark.release()
+        }
+        // Кнопка под пальцем может сработать на отрыве чуть позже этого кадра: окно в 0,4 с
+        // (`lastMove`) её уже закрывает, а флаг снимаем только после него.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            if swipe == self.swipe { DrawerSwipe.swiping = false }
         }
     }
 
     /// Открыть или закрыть меню. `way` — сколько карточке осталось пройти, `speed` — скорость пальца на отрыве (pt/с).
     private func setOpen(_ open: Bool, way: CGFloat = 0, speed: CGFloat = 0) {
-        if open { Keyboard.hide() }
-        if open != isOpen { Haptics.tap() }
+        // И при закрытии: у шторки «Агента» клавиатура поиска осталась бы над его экраном.
+        if open || isOpen { Keyboard.hide() }
+        // Выбор в шторке уже отозвался на нажатие, второй толчок следом лишний.
+        if open != isOpen { Haptics.tap(apart: 0.5) }
         #if DEBUG
         HitchMeter.shared.mark(open ? "drawer:open" : "drawer:close")
         #endif
-        DrawerMotion.shared.set(covered: open, shown: true)
+        DrawerMotion.shared.set(covered: open, shown: true, moving: true)
+        glides += 1
+        let glide = glides
         withAnimation(Self.glide(way: way, speed: speed)) {
             isOpen = open
             dragX = 0
         } completion: {
-            if !isOpen, axis == nil { DrawerMotion.shared.set(covered: false, shown: false) }
+            // Ось вертикальная — листают ленту, шторку это не держит.
+            if glide == glides, axis != .horizontal { DrawerMotion.shared.set(covered: isOpen, shown: isOpen, moving: false) }
         }
         if open && model.screen != .agent { model.refreshChatsSoon() }
     }
@@ -175,13 +197,14 @@ struct MainView: View {
                     // Палец листает код, таблицу или ленту студии — закрытое меню не трогаем.
                     let scrollingBlock = !isOpen && (DrawerSwipe.viewerOpen
                         || HorizontalScrollGuard.covers(value.startLocation)
-                        || HorizontalScrollGuard.scrollsSideways(at: value.startLocation))
+                        || (!TouchMark.inGap(value.startLocation) && HorizontalScrollGuard.scrollsSideways(at: value.startLocation)))
                     let horizontal = !scrollingBlock
                         && abs(value.translation.width) > abs(value.translation.height) * 1.3
                     axis = horizontal ? .horizontal : .vertical
                     if horizontal {
+                        swipe += 1
                         grip = value.translation.width
-                        DrawerMotion.shared.set(covered: false, shown: true)
+                        DrawerMotion.shared.set(covered: false, shown: true, moving: true)
                         DrawerSwipe.swiping = true
                         // Лента под пальцем больше не листается вверх-вниз, а «⋯» под ним не откроется.
                         HorizontalScrollGuard.stopScrolling(at: value.startLocation)
@@ -198,9 +221,6 @@ struct MainView: View {
                 axis = nil
                 guard wasHorizontal else { return }
                 settle()
-                // Кнопка под пальцем может сработать на отрыве чуть позже этого кадра: окно в 0,4 с
-                // (`lastMove`) её уже закрывает, а флаг снимаем только после него.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { DrawerSwipe.swiping = false }
                 let projected = (isOpen ? width : 0) + value.predictedEndTranslation.width - grip
                 let open = projected > width / 2
                 let current = min(max((isOpen ? width : 0) + value.translation.width - grip, 0), width)
@@ -224,6 +244,18 @@ enum DrawerSwipe {
 
     static var blocksTaps: Bool {
         swiping || Date().timeIntervalSince(lastMove) < 0.4
+    }
+}
+
+/// Для `Menu`: система открывает его на отрыве пальца, без действия, где проверить свайп, поэтому меню, с которого
+/// повели шторку, на это время выключено.
+struct DrawerLock: ViewModifier {
+    @State private var held = false
+
+    func body(content: Content) -> some View {
+        content
+            .disabled(held)
+            .background(TouchMarker(lock: { held = $0 }))
     }
 }
 
@@ -261,11 +293,12 @@ final class DrawerMotion {
     fileprivate(set) var cardCovered = false
     fileprivate(set) var menuShown = false
     /// Шторка едет: тяжёлое в это время не строится.
-    var moving: Bool { menuShown && !cardCovered }
+    fileprivate(set) var moving = false
 
-    fileprivate func set(covered: Bool, shown: Bool) {
+    fileprivate func set(covered: Bool, shown: Bool, moving: Bool) {
         if cardCovered != covered { cardCovered = covered }
         if menuShown != shown { menuShown = shown }
+        if self.moving != moving { self.moving = moving }
     }
 }
 
@@ -301,13 +334,35 @@ private struct DrawerContent: View {
             .offset(x: agent ? Self.away : 0)
             .overlay {
                 if agent || built {
-                    AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible && agent)
+                    AgentDrawer(folders: folders, close: close, visible: visible && agent)
                         .offset(x: agent ? 0 : Self.away)
                         .transition(.identity)
                 }
             }
             .transaction(value: agent) { $0.animation = nil }
             .onChange(of: agent, initial: true) { _, now in if now { built = true } }
+    }
+}
+
+/// Замыкание для списка создаётся здесь, а не в `DrawerContent`: иначе скрытый за краем список сессий «Агента»
+/// пересчитывался бы в первом кадре каждого хода шторки чата.
+private struct AgentDrawer: View {
+    let folders: DrawerAction
+    let close: DrawerAction
+    let visible: Bool
+
+    var body: some View {
+        AgentSessionsSheet(onFolders: { folders() }, onClose: close, visible: visible)
+    }
+}
+
+/// То же для «Актёров»: их список пересчитывался на каждом кадре свайпа.
+private struct ActorsHost: View {
+    @Environment(AppModel.self) private var model
+    let onMenu: DrawerAction
+
+    var body: some View {
+        ActorsSheet(onMenu: onMenu, onStart: { model.screen = .chat })
     }
 }
 
@@ -319,7 +374,8 @@ private struct AgentLink: View {
 
     var body: some View {
         let agent = model.agent
-        let live = phase == .active && agent.wanted
+        // Шторка уведомлений и переключатель приложений — это `.inactive`: связь из-за них не рвётся.
+        let live = phase != .background && agent.wanted
         Color.clear
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)

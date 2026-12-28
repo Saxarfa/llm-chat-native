@@ -3,10 +3,20 @@ import SwiftUI
 
 // Разделы настроек. Всё сохраняется сразу (имя — когда закончили печатать), без кнопки «Сохранить».
 
+/// Снимок с камеры — десятки мегапикселей: на главном потоке он останавливал бы закрытие системного выбора.
+private func avatar(from item: PhotosPickerItem) async -> String? {
+    guard let data = try? await item.loadTransferable(type: Data.self) else { return nil }
+    return await Task.detached(priority: .userInitiated) {
+        ImageStore.downsample(data, maxPixel: 1024).flatMap(AvatarCache.encode)
+    }.value
+}
+
 /// «Профиль»: фото, имя, логин.
 struct ProfilePage: View {
     @Environment(AppModel.self) private var model
     @State private var name = ""
+    /// Имя, которое было в поле до правки: нетронутое поле не затирает имя, сменённое на сайте.
+    @State private var shown = ""
     @State private var picked: PhotosPickerItem?
     @State private var choosing = false
     @FocusState private var typing: Bool
@@ -19,7 +29,7 @@ struct ProfilePage: View {
                     HStack(spacing: 10) {
                         Button("Изменить фото") { choosing = true }
                             .buttonStyle(PillButtonStyle())
-                        if AvatarCache.image(model.user?.avatar) != nil {
+                        if model.user?.avatar?.hasPrefix("data:") == true {
                             Button("Удалить") {
                                 Task { _ = await model.updateProfile(avatar: "") }
                             }
@@ -54,7 +64,16 @@ struct ProfilePage: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .photosPicker(isPresented: $choosing, selection: $picked, matching: .images)
-        .onAppear { name = model.user?.displayName ?? "" }
+        .onAppear {
+            name = model.user?.displayName ?? ""
+            shown = name
+        }
+        .onChange(of: model.user?.displayName ?? "") { _, new in
+            // Своё отправленное: не примет ПК — вернётся прежнее имя, а набранное останется.
+            guard new != name.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+            if name == shown { name = new }
+            shown = new
+        }
         .onChange(of: typing) { _, focused in
             if !focused { saveName() }
         }
@@ -63,20 +82,20 @@ struct ProfilePage: View {
             guard let item else { return }
             picked = nil
             Task {
-                guard let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data),
-                      let avatar = AvatarCache.encode(image) else {
+                guard let photo = await avatar(from: item) else {
                     model.settingsNotice = "Не удалось открыть фото."
                     return
                 }
-                _ = await model.updateProfile(avatar: avatar)
+                _ = await model.updateProfile(avatar: photo)
             }
         }
     }
 
     private func saveName() {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != (model.user?.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-        Task { _ = await model.updateProfile(name: String(trimmed.prefix(80))) }
+        guard name != shown, trimmed != (model.user?.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let sent = name
+        Task { if await model.updateProfile(name: String(trimmed.prefix(80))) { shown = sent } }
     }
 }
 
@@ -117,11 +136,10 @@ struct ComputerPage: View {
                     .buttonStyle(RowPressStyle())
                 }
 
+                if let failure { SettingsNote(text: failure, symbol: "exclamationmark.circle").transition(.opacity) }
                 if let overview {
                     content(overview)
-                } else if let failure {
-                    SettingsNote(text: failure, symbol: "exclamationmark.circle")
-                } else {
+                } else if failure == nil {
                     ProgressView().tint(Theme.muted).frame(maxWidth: .infinity, minHeight: 120)
                 }
             }
@@ -273,7 +291,8 @@ struct ComputerPage: View {
             failure = nil
         } catch is CancellationError {
         } catch {
-            if overview == nil { failure = (error as? APIError)?.message ?? "Не удалось получить состояние компьютера." }
+            guard !Task.isCancelled else { return }
+            failure = (error as? APIError)?.message ?? "Не удалось получить состояние компьютера."
         }
     }
 
@@ -302,8 +321,9 @@ struct ModelsPage: View {
 
     var body: some View {
         let ids = model.profileModels.filter { id in
-            query.isEmpty || "\(id) \(name(id))".localizedCaseInsensitiveContains(query)
+            query.isEmpty || "\(id) \(model.settings.modelName(id))".localizedCaseInsensitiveContains(query)
         }
+        let usual = ChatConfig.text(model.settings.shared["model"])
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -329,59 +349,70 @@ struct ModelsPage: View {
                     }
                 }
 
-                SettingsCard {
+                // Ленивый: каталог бывает в сотню строк, и все они строились в кадре перехода и на каждую букву поиска.
+                LazyVStack(alignment: .leading, spacing: 0) {
                     if ids.isEmpty {
                         Text("Модели не найдены")
                             .font(.system(size: RowMetrics.text))
                             .foregroundStyle(Theme.muted)
                             .padding(16)
                     }
-                    ForEach(Array(ids.enumerated()), id: \.element) { index, id in
-                        if index > 0 { CardDivider() }
-                        NavigationLink(value: SettingsPage.model(id)) {
-                            HStack(spacing: 12) {
-                                ModelPortrait(modelID: id, size: 34)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(name(id))
-                                            .font(.system(size: RowMetrics.text))
-                                            .foregroundStyle(Theme.ink)
-                                            .lineLimit(1)
-                                        if id == ChatConfig.text(model.settings.shared["model"]) {
-                                            Text("По умолчанию")
-                                                .font(.system(size: TextSize.micro, weight: .medium))
-                                                .foregroundStyle(Theme.subtle)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Theme.fillActive, in: Capsule())
-                                        }
-                                    }
-                                    Text(id)
-                                        .font(.system(size: TextSize.caption))
-                                        .foregroundStyle(Theme.subtle)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 8)
-                                LineIcon("chevron.right", size: IconSize.badge, weight: .semibold)
-                                    .foregroundStyle(Theme.subtle)
-                            }
-                            .padding(.horizontal, RowMetrics.plainLeading)
-                            .frame(minHeight: 56)
-                            .contentShape(Rectangle())
+                    ForEach(ids, id: \.self) { id in
+                        VStack(spacing: 0) {
+                            if id != ids.first { CardDivider() }
+                            ModelRow(id: id, usual: id == usual)
                         }
-                        .buttonStyle(RowPressStyle())
-                        .accessibilityIdentifier("models.row")
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: RowMetrics.cardRadius, style: .continuous))
             }
             .padding(.horizontal, RowMetrics.cardInset)
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.interactively)
     }
+}
 
-    private func name(_ id: String) -> String {
-        model.settings.modelName(id)
+private struct ModelRow: View {
+    @Environment(AppModel.self) private var model
+    let id: String
+    let usual: Bool
+
+    var body: some View {
+        NavigationLink(value: SettingsPage.model(id)) {
+            HStack(spacing: 12) {
+                ModelPortrait(modelID: id, size: 34)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(model.settings.modelName(id))
+                            .font(.system(size: RowMetrics.text))
+                            .foregroundStyle(Theme.ink)
+                            .lineLimit(1)
+                        if usual {
+                            Text("По умолчанию")
+                                .font(.system(size: TextSize.micro, weight: .medium))
+                                .foregroundStyle(Theme.subtle)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Theme.fillActive, in: Capsule())
+                        }
+                    }
+                    Text(id)
+                        .font(.system(size: TextSize.caption))
+                        .foregroundStyle(Theme.subtle)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                LineIcon("chevron.right", size: IconSize.badge, weight: .semibold)
+                    .foregroundStyle(Theme.subtle)
+            }
+            .padding(.horizontal, RowMetrics.plainLeading)
+            .frame(minHeight: 56)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+        .accessibilityIdentifier("models.row")
     }
 }
 
@@ -393,6 +424,9 @@ struct ModelProfilePage: View {
     let modelID: String
     @State private var alias = ""
     @State private var tagline = ""
+    /// Что стояло в полях до правки: нетронутое поле не затирает сменённое на сайте.
+    @State private var shown: [Field: String] = [:]
+    @State private var promptReplaced = 0
     @State private var editingPortrait = false
     @State private var picked: PhotosPickerItem?
     @State private var choosing = false
@@ -418,7 +452,7 @@ struct ModelProfilePage: View {
                     HStack(spacing: 10) {
                         Button("Изменить фото") { choosing = true }
                             .buttonStyle(PillButtonStyle())
-                        if AvatarCache.image(ChatConfig.text(profile["avatar"])) != nil {
+                        if ChatConfig.text(profile["avatar"])?.hasPrefix("data:") == true {
                             Button("Удалить") {
                                 Task { await model.saveModelProfile(modelID, ["avatar": ""]) }
                             }
@@ -453,12 +487,15 @@ struct ModelProfilePage: View {
 
                 SectionCaption(text: "Системный промпт")
                 PromptPresetBar(current: ChatConfig.text(model.modelConfig(modelID)["systemPrompt"]) ?? "") { text in
-                    await model.saveModelInstruction(text, model: modelID)
+                    let done = await model.saveModelInstruction(text, model: modelID)
+                    if done { promptReplaced += 1 }
+                    return done
                 }
                 SettingsCard {
                     InstructionEditor(placeholder: "Системный промпт",
                                       saved: ChatConfig.text(model.modelConfig(modelID)["systemPrompt"])
-                                          ?? ChatConfig.text(profile["systemPrompt"]) ?? "") { text in
+                                          ?? ChatConfig.text(profile["systemPrompt"]) ?? "",
+                                      key: (model.user.map { "\($0.id)" } ?? "") + "|" + modelID, replaced: promptReplaced) { text in
                         await model.saveModelInstruction(text, model: modelID)
                     }
                 }
@@ -466,6 +503,7 @@ struct ModelProfilePage: View {
                 ModelParameters(modelID: modelID, showsInstruction: false)
                     .id(modelID)
             }
+            .animation(Theme.appear, value: ModelParameters.rows(model, modelID))
             .padding(.horizontal, RowMetrics.cardInset)
             .padding(.bottom, 32)
         }
@@ -477,9 +515,12 @@ struct ModelProfilePage: View {
         }
         .photosPicker(isPresented: $choosing, selection: $picked, matching: .images)
         .onAppear {
-            alias = ChatConfig.text(profile["alias"]) ?? ""
-            tagline = ChatConfig.text(profile["tagline"]) ?? ""
+            alias = stored(.alias)
+            tagline = stored(.tagline)
+            shown = [.alias: alias, .tagline: tagline]
         }
+        .onChange(of: stored(.alias)) { _, new in alias = updated(alias, .alias, new) }
+        .onChange(of: stored(.tagline)) { _, new in tagline = updated(tagline, .tagline, new) }
         .onChange(of: focus) { old, _ in
             if let old { save(old) }
         }
@@ -491,12 +532,11 @@ struct ModelProfilePage: View {
             guard let item else { return }
             picked = nil
             Task {
-                guard let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data),
-                      let avatar = AvatarCache.encode(image) else {
+                guard let photo = await avatar(from: item) else {
                     model.settingsNotice = "Не удалось открыть фото."
                     return
                 }
-                await model.saveModelProfile(modelID, ["avatar": avatar, "avatarMode": "photo"])
+                await model.saveModelProfile(modelID, ["avatar": photo, "avatarMode": "photo"])
             }
         }
     }
@@ -518,11 +558,21 @@ struct ModelProfilePage: View {
         .frame(minHeight: RowMetrics.height)
     }
 
+    private func stored(_ which: Field) -> String { ChatConfig.text(profile[which == .alias ? "alias" : "tagline"]) ?? "" }
+
+    /// Текст поля, когда сохранённое сменилось. Своё отправленное пропускается: не примет ПК — набранное останется.
+    private func updated(_ text: String, _ which: Field, _ new: String) -> String {
+        guard new != text.trimmingCharacters(in: .whitespacesAndNewlines) else { return text }
+        let untouched = text == shown[which]
+        shown[which] = new
+        return untouched ? new : text
+    }
+
     private func save(_ which: Field) {
-        let key = which == .alias ? "alias" : "tagline"
-        let value = (which == .alias ? alias : tagline).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard value != (ChatConfig.text(profile[key]) ?? "") else { return }
-        Task { await model.saveModelProfile(modelID, [key: value]) }
+        let text = which == .alias ? alias : tagline
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text != shown[which], value != stored(which) else { return }
+        Task { if await model.saveModelProfile(modelID, [which == .alias ? "alias" : "tagline": value]) { shown[which] = text } }
     }
 }
 
@@ -588,14 +638,17 @@ struct SearchPage: View {
                         Task { _ = await model.saveShared(["searchProvider": value]) }
                     }
                     if provider == "searxng" {
-                        CardDivider()
-                        SettingsTextRow(title: "Адрес SearXNG", saved: ChatConfig.text(shared["searxngUrl"]) ?? "") { value in
-                            guard value.isEmpty || FeedSource.web(value) != nil else {
-                                model.settingsNotice = "Введите адрес, начиная с http:// или https://."
-                                return
+                        Group {
+                            CardDivider()
+                            SettingsTextRow(title: "Адрес SearXNG", saved: ChatConfig.text(shared["searxngUrl"]) ?? "") { value in
+                                guard value.isEmpty || FeedSource.web(value) != nil else {
+                                    model.settingsNotice = "Введите адрес, начиная с http:// или https://."
+                                    return
+                                }
+                                Task { _ = await model.saveShared(["searxngUrl": value]) }
                             }
-                            Task { _ = await model.saveShared(["searxngUrl": value]) }
                         }
+                        .transition(.opacity)
                     }
                     CardDivider()
                     SettingsTextRow(title: "Исключённые домены", saved: (shared["searchBlacklist"] as? String) ?? "") { value in
@@ -623,6 +676,7 @@ struct SearchPage: View {
                     .frame(minHeight: RowMetrics.height)
                 }
             }
+            .animation(Theme.appear, value: provider)
             .padding(.horizontal, RowMetrics.cardInset)
             .padding(.bottom, 32)
         }

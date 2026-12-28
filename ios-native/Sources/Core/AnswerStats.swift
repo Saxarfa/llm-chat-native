@@ -135,7 +135,9 @@ struct WebPicture: Equatable {
         original = FeedSource.web(json["image_url"])
     }
 
-    static func list(_ raw: Any?) -> [WebPicture] { ((raw as? [[String: Any]]) ?? []).compactMap(WebPicture.init(json:)) }
+    static func list(_ raw: Any?) -> [WebPicture] {
+        (raw as? [Any] ?? []).compactMap { ($0 as? [String: Any]).flatMap(WebPicture.init(json:)) }
+    }
 
     /// Загружается только сохранённая сервером копия: чужие адреса из ответа модели сами не открываются.
     static func isStored(_ path: String) -> Bool {

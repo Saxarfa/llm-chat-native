@@ -73,4 +73,69 @@ final class ChatQueueTests: XCTestCase {
         await app.apply(chat: ["id": "a", "messages": [message]], to: "a", generating: true)
         XCTAssertTrue(app.activeQueue.isEmpty)
     }
+
+    /// Ответ, оборванный ошибкой, стоит на месте, пока не придёт сохранённый; без текста держать нечего.
+    @MainActor func testBrokenAnswerStaysUntilTheSavedOne() {
+        let app = fixture()
+        for text in ["написанное", ""] {
+            var live = AppModel.LiveState()
+            live.text = text
+            app.lives["a"] = live
+            app.finish("a", chat: nil, error: "Сбой", notify: true)
+            XCTAssertNil(app.lives["a"])
+            XCTAssertEqual(app.settling["a"] != nil, !text.isEmpty)
+            app.dropSettled("a")
+        }
+    }
+
+    /// Вывод по шагам показывает тот же текст, что и отсчёт с начала; дописанный знак склеивается с прежним.
+    @MainActor func testRevealCountsFromTheShownPlace() {
+        let content = LiveText()
+        var whole = ""
+        for piece in ["Привет", ", мир 👩", "\u{200D}🚀 и", " e", "\u{301}то всё 🇰", "🇿 конец"] {
+            whole += piece
+            content.receive(whole)
+            XCTAssertEqual(content.sourceCount, whole.count)
+            for count in [max(0, content.shownCount), whole.count - 2, whole.count - 1] where count >= max(0, content.shownCount) {
+                content.reveal(count)
+                XCTAssertEqual(content.text, String(whole.prefix(count)))
+            }
+        }
+        content.reveal(whole.count)
+        XCTAssertEqual(content.text, whole)
+    }
+
+    /// Сноски, вписанные в середину показанного, конец ответа назад не отматывают.
+    @MainActor func testCitationsDoNotRewind() {
+        let content = LiveText()
+        let first = "Москва — столица России, в ней живёт около тринадцати миллионов человек", tail = ". Второе предложение длиннее первого, и оно тоже уже на экране"
+        content.receive(first + tail + ", а это ещё нет")
+        content.reveal((first + tail).count)
+        content.receive(first + " [1, 2]" + tail + ", а это ещё нет")
+        XCTAssertEqual(content.shownCount, (first + " [1, 2]" + tail).count)
+        content.receive("Совсем другой текст")
+        XCTAssertEqual(content.shownCount, (first + " [1, 2]" + tail).count, "искать негде — вывод прижмёт число к длине")
+    }
+
+    /// Удаление сообщения не меняет имена остальных в ленте; номер — только у повтора.
+    func testFeedNamesDoNotDependOnThePlace() {
+        let list = ["u1", "a1", "u2", "u2"].map { ChatMessage(id: $0, role: $0.hasPrefix("u") ? "user" : "assistant", content: $0) }
+        let feed = FeedMessage.build(from: list)
+        XCTAssertEqual(feed.map(\.id), ["u1", "a1", "u2", "3-u2"])
+        XCTAssertEqual(FeedMessage.build(from: Array(list.dropFirst()), reusing: feed).map(\.id), ["a1", "u2", "2-u2"])
+    }
+
+    /// Диктовка дописывает к набранному, а правку, сделанную во время записи, не затирает.
+    func testDictationKeepsTyping() {
+        var field = DictationField("Привет,")
+        XCTAssertEqual(field.hear("как", now: "Привет,"), "Привет, как")
+        XCTAssertEqual(field.hear("как дела", now: "Привет, как"), "Привет, как дела")
+        // Дописали в конец: слова встают на своё место перед дописанным.
+        XCTAssertEqual(field.hear("как дела сегодня", now: "Привет, как дела!"), "Привет, как дела сегодня!")
+        // Исправили посреди продиктованного: дальше идут только новые слова.
+        XCTAssertEqual(field.hear("как дела сегодня вечером", now: "Привет, как твои дела сегодня!"),
+                       "Привет, как твои дела сегодня! вечером")
+        // Стёрли всё.
+        XCTAssertEqual(field.hear("как дела сегодня вечером пока", now: ""), "пока")
+    }
 }

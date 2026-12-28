@@ -25,7 +25,12 @@ import UIKit
 enum InlineMarkdown {
     private final class Rendered {
         let value: AttributedString
-        init(_ value: AttributedString) { self.value = value }
+        /// Чей это результат — только у последнего обрывка (`tail`).
+        let key: NSString?
+        init(_ value: AttributedString, key: NSString? = nil) {
+            self.value = value
+            self.key = key
+        }
     }
 
     /// `NSCache` потокобезопасен: кэш заполняется и с главного потока, и из фоновой задачи `warm`.
@@ -35,30 +40,35 @@ enum InlineMarkdown {
         return cache
     }()
 
-    /// `design` и `weight` — шрифт вида: у индексов и степеней формул он задаётся явно, меньшего размера.
+    /// Место последнего обрывка растущего абзаца в кэше.
+    private static let tail: NSString = "tail"
+
+    /// `design` и `weight` — шрифт вида: у индексов и степеней формул он задаётся явно, меньшего размера. `keep` — `false` у
+    /// абзаца, который ещё пишется: его обрывки, 30 в секунду, вытеснили бы из кэша разметку других сессий.
     static func render(_ text: String, size: CGFloat = 17, design: Font.Design = .default,
-                       weight: Font.Weight = .regular) -> AttributedString {
+                       weight: Font.Weight = .regular, keep: Bool = true) -> AttributedString {
         let key = "\(size)|\(design)|\(weight)|\(text)" as NSString
         if let ready = cache.object(forKey: key) { return ready.value }
+        if !keep, let last = cache.object(forKey: tail), last.key == key { return last.value }
         let result = make(text, size: size, design: design, weight: weight)
-        cache.setObject(Rendered(result), forKey: key)
+        if keep { cache.setObject(Rendered(result), forKey: key) } else { cache.setObject(Rendered(result, key: key), forKey: tail) }
         return result
     }
 
     /// Ссылки принадлежат конкретному ответу: не сохраняем их в общем кэше разметки абзацев.
     static func citing(_ text: AttributedString, sources: [FeedSource], size: CGFloat = 17) -> AttributedString {
         guard !sources.isEmpty, text.characters.contains("[") else { return text }
-        var result = text
-        // С конца: замена не сдвигает ещё не обработанные сноски.
-        for group in Citations.find(in: String(text.characters), sources: sources).reversed() {
-            let plain = String(text.characters)
-            let lower = plain.distance(from: plain.startIndex, to: group.range.lowerBound)
-            let start = result.characters.index(result.startIndex, offsetBy: lower)
-            let end = result.characters.index(start, offsetBy: plain.distance(from: group.range.lowerBound, to: group.range.upperBound))
-            guard let link = group.link, result[start..<end].runs.allSatisfy({ run in
+        let plain = String(text.characters)
+        var result = AttributedString()
+        // Один проход: место каждой сноски отсчитывается от конца прошлой, а не от начала абзаца.
+        var from = text.startIndex, at = plain.startIndex
+        for group in Citations.find(in: plain, sources: sources) {
+            let start = text.characters.index(from, offsetBy: plain.distance(from: at, to: group.range.lowerBound))
+            let end = text.characters.index(start, offsetBy: plain.distance(from: group.range.lowerBound, to: group.range.upperBound))
+            guard let link = group.link, text[start..<end].runs.allSatisfy({ run in
                 run.link == nil && run.inlinePresentationIntent?.contains(.code) != true && run[MathFragment.self] != true
             }) else { continue }
-            let around = result[start..<end].runs.first?.attributes ?? AttributeContainer()
+            let around = text[start..<end].runs.first?.attributes ?? AttributeContainer()
             var chip = AttributedString(group.label, attributes: around)
             chip.link = link
             chip.swiftUI.font = .system(size: size * 0.7, weight: .medium)
@@ -66,19 +76,23 @@ enum InlineMarkdown {
             chip.swiftUI.backgroundColor = Theme.fillActive
             chip.swiftUI.baselineOffset = size * 0.08
             for number in group.missing { chip.append(AttributedString("[\(number)]", attributes: around)) }
-            result.replaceSubrange(start..<end, with: chip)
+            result.append(text[from..<start])
+            result.append(chip)
+            from = end
+            at = group.range.upperBound
         }
+        guard at != plain.startIndex else { return text }
+        result.append(text[from...])
         return result
     }
 
     /// Строчная разметка последних ответов — заранее, в фоне (вызывается из разбора ленты, `apply`).
     /// Размеры те же, что у видов ленты (`AnswerStyle`, ячейки таблиц — 15 pt).
-    static func warm(_ messages: ArraySlice<FeedMessage>) {
-        for message in messages where !message.isUser { warm(message.blocks) }
+    static func warm(_ messages: ArraySlice<FeedMessage>, style: AnswerStyle = .current) {
+        for message in messages where !message.isUser { warm(message.blocks, style: style) }
     }
 
-    static func warm(_ blocks: [MarkdownBlock]) {
-        let style = AnswerStyle.current
+    static func warm(_ blocks: [MarkdownBlock], style: AnswerStyle = .current) {
         for block in blocks {
             switch block.kind {
             case .heading(let level, let text):
@@ -215,6 +229,11 @@ final class TouchMark: UIView {
         marks.allObjects.contains { $0.lock == nil && $0.zone.contains(point) }
     }
 
+    /// Точка в полосе слева, где свайп вправо открывает меню, хотя сама лента листается.
+    static func inGap(_ point: CGPoint) -> Bool {
+        marks.allObjects.contains { $0.gap > 0 && $0.convert($0.bounds, to: nil).contains(point) && !$0.zone.contains(point) }
+    }
+
     static func hold(at point: CGPoint) {
         for mark in marks.allObjects where mark.lock != nil && mark.zone.contains(point) {
             mark.locked = true
@@ -297,9 +316,12 @@ struct MarkdownView: View {
     var sources: [FeedSource] = []
     /// Ответ ещё пишется: новые слова последнего абзаца проступают из прозрачности (`StreamTail`).
     var streaming = false
-    /// Живой ответ (`LiveAnswerView`): только у его абзацев есть проявление (`StreamTail`). У сохранённых его нет вовсе —
+    /// Ответ, который писался при человеке: только у его абзацев есть проявление (`StreamTail`). У сохранённых его нет вовсе —
     /// раньше каждый абзац ленты держал своё состояние и задачу, и вход в длинную сессию создавал их сотнями.
     var live = false
+    /// Ответ не дописан, даже если слова сейчас не идут: его конец показывается без начатой разметки (`MarkdownTail`), а схема
+    /// ждёт своего кода. По умолчанию — то же, что `live`.
+    var writing: Bool?
     /// Шрифт ответов из настроек (по умолчанию — с засечками, как у Claude). Читается здесь, один раз на ответ;
     /// блоки получают готовый `AnswerStyle`.
     @AppStorage(AnswerFont.key) private var font = AnswerFont.serif
@@ -307,14 +329,17 @@ struct MarkdownView: View {
 
     var body: some View {
         let style = AnswerStyle(font: font, size: size)
-        let last = blocks.last?.id
+        let growing = writing ?? live
+        let shown = growing ? MarkdownTail.tidy(blocks) : blocks
+        let last = shown.last?.id
         VStack(alignment: .leading, spacing: 14) {
-            ForEach(blocks) { block in
-                MarkdownBlockView(block: block, style: style, live: live, tail: streaming && block.id == last)
+            ForEach(shown) { block in
+                MarkdownBlockView(block: block, style: style, live: live, growing: growing, last: block.id == last,
+                                  tail: streaming && block.id == last)
             }
         }
         .environment(\.citationSources, sources)
-        .modifier(CitationCard(sources: sources))
+        .modifier(CitationCard(sources: sources, live: live))
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -322,6 +347,8 @@ struct MarkdownView: View {
 /// Нажатие на плашку с несколькими сайтами — лист с её источниками; остальные ссылки уходят дальше.
 private struct CitationCard: ViewModifier {
     let sources: [FeedSource]
+    /// У живого ответа источники приходят посреди текста: смена ветки построила бы весь показанный текст заново.
+    let live: Bool
     @Environment(\.openURL) private var openURL
     @State private var shown: Shown?
 
@@ -331,7 +358,7 @@ private struct CitationCard: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        if sources.isEmpty {
+        if sources.isEmpty, !live {
             content
         } else {
             content
@@ -355,6 +382,9 @@ private struct MarkdownBlockView: View {
     let style: AnswerStyle
     /// Блок живого ответа (`MarkdownView.live`).
     let live: Bool
+    /// Ответ ещё пишется, и `last` — блок, который пишется сейчас.
+    let growing: Bool
+    let last: Bool
     /// Последний блок выводимого ответа: у его текста мягкий край.
     var tail = false
 
@@ -371,11 +401,11 @@ private struct MarkdownBlockView: View {
             BodyText(text: text, style: style, live: live, tail: tail)
         case .code(let language, let text):
             if let kind = DiagramKind(language: language, code: text) {
-                DiagramBlockView(kind: kind, code: text, writing: tail) { back in
-                    CodeBlockView(language: language, code: text, live: live, onPicture: back)
+                DiagramBlockView(kind: kind, code: text, writing: growing && last) { back in
+                    CodeBlockView(language: language, code: text, live: live, growing: growing, onPicture: back)
                 }
             } else {
-                CodeBlockView(language: language, code: text, live: live)
+                CodeBlockView(language: language, code: text, live: live, growing: growing)
             }
         case .list(let items):
             VStack(alignment: .leading, spacing: 8) {
@@ -428,7 +458,7 @@ private struct BodyText: View {
     var body: some View {
         // Текст ответа — шрифтом из настроек; по умолчанию с засечками, как в приложении Claude.
         let points = style.textSize
-        let rendered = InlineMarkdown.citing(InlineMarkdown.render(text, size: points, design: style.design), sources: sources, size: points)
+        let rendered = InlineMarkdown.citing(InlineMarkdown.render(text, size: points, design: style.design, keep: !tail), sources: sources, size: points)
         let paragraph = Text(rendered)
             .font(.system(size: points, design: style.design))
             .foregroundStyle(color)
@@ -640,6 +670,8 @@ private struct CodeBlockView: View {
     let code: String
     /// Код живого ответа раскрыт и остаётся раскрытым, когда ответ дописан: иначе лента прыгнула бы.
     var live = false
+    /// Ответ ещё пишется: сворачивать рано.
+    var growing = false
     /// Код схемы: вернуться к рисунку.
     var onPicture: (() -> Void)?
     @State private var open: Bool?
@@ -663,7 +695,7 @@ private struct CodeBlockView: View {
                 }
                 Spacer(minLength: 8)
                 if let onPicture { CodeHeaderButton(symbol: "photo", label: "Показать рисунок", action: onPicture) }
-                if long, !live {
+                if long, !growing {
                     Button {
                         guard !DrawerSwipe.blocksTaps else { return }
                         Haptics.tap()
@@ -683,11 +715,7 @@ private struct CodeBlockView: View {
             .padding(.trailing, 2)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(shown ? code : LongText.head(code))
-                    .font(.system(size: TextSize.caption, design: .monospaced))
-                    .foregroundStyle(Theme.ink)
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: true, vertical: true)
+                CodeText(code: shown ? code : LongText.head(code))
                     .padding(.horizontal, 14)
                     .padding(.bottom, 14)
                     .noScrollToTop()
@@ -697,7 +725,33 @@ private struct CodeBlockView: View {
         }
         .background(Theme.rail, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Theme.line))
-        .onChange(of: code, initial: true) { _, text in if live { CodeFold.note(text) } }
+        .onChange(of: code, initial: true) { _, text in if growing { CodeFold.note(text) } }
+    }
+}
+
+/// Код кусками: пока он пишется, заново измеряется и рисуется только последний, а не весь блок на каждом шаге вывода.
+private struct CodeText: View {
+    let code: String
+
+    var body: some View {
+        let pieces = TextPieces.split(code)
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(pieces.indices, id: \.self) { index in
+                Text(Self.edged(pieces[index], first: index == 0, last: index == pieces.count - 1))
+                    .font(.system(size: TextSize.caption, design: .monospaced))
+                    .foregroundStyle(Theme.ink)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+        }
+    }
+
+    /// Пустая строка на стыке кусков держит высоту неразрывным пробелом.
+    private static func edged(_ piece: String, first: Bool, last: Bool) -> String {
+        var text = piece
+        if !first, text.isEmpty || text.hasPrefix("\n") { text = "\u{00A0}" + text }
+        if !last, text.hasSuffix("\n") { text += "\u{00A0}" }
+        return text
     }
 }
 

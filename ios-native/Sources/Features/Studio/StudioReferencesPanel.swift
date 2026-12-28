@@ -48,6 +48,7 @@ struct StudioReferencesPanel: View {
             .padding(.bottom, 32)
             .animation(Theme.appear, value: studio.draft.references)
             .animation(Theme.appear, value: studio.error)
+            .animation(Theme.appear, value: studio.uploadingReference)
         }
         // `.compatible` — снимок iPhone приходит в JPEG: HEIC сервер не принимает.
         .photosPicker(isPresented: $choosingPhotos, selection: $photos, maxSelectionCount: max(1, room),
@@ -64,9 +65,9 @@ struct StudioReferencesPanel: View {
 
     private var list: some View {
         SettingsCard {
-            ForEach(Array(model.studio.draft.references.enumerated()), id: \.offset) { index, reference in
-                if index > 0 { CardDivider() }
-                row(index, reference)
+            ForEach(StudioKlein.rows(model.studio.draft.references)) { item in
+                if item.index > 0 { CardDivider() }
+                row(item.index, item.reference)
             }
         }
     }
@@ -156,7 +157,14 @@ struct StudioReferenceThumb: View {
     let reference: StudioReference
     let index: Int
     let side: CGFloat
-    @State private var image: UIImage?
+    @State private var loaded: (id: String, image: UIImage)?
+
+    /// Готовая миниатюра видна с первого кадра, прежняя к другому референсу не переходит.
+    private var image: UIImage? {
+        if let loaded, loaded.id == reference.id { return loaded.image }
+        let key = reference.jobID.map { "art:\($0):t" } ?? "ref:\(reference.id):t"
+        return ImageStore.image(key).map(StudioThumb.square)
+    }
 
     var body: some View {
         Theme.surface
@@ -177,9 +185,9 @@ struct StudioReferenceThumb: View {
                     .padding(2)
             }
             .task(id: reference.id) {
-                image = nil
-                let loaded = await model.studio.referenceImage(reference, large: false)
-                if !Task.isCancelled { image = loaded.map(StudioThumb.square) }
+                guard loaded?.id != reference.id else { return }
+                let picture = await model.studio.referenceImage(reference, large: false)
+                if !Task.isCancelled { loaded = picture.map { (reference.id, StudioThumb.square($0)) } }
             }
     }
 }

@@ -77,11 +77,16 @@ struct DiagramBlockView<Source: View>: View {
     private func open(_ picture: UIImage) {
         guard !DrawerSwipe.blocksTaps else { return }
         Keyboard.hide()
-        model.viewer = ViewerItem(source: .attachment(key), origin: ViewerOrigin(frame: probe.frame, cornerRadius: 0, image: picture))
+        model.viewer = ViewerItem(source: .attachment(key), origin: ViewerOrigin(frame: probe.frame, cornerRadius: 0, image: picture,
+                                                                                        place: { [probe] in probe.frame }))
     }
 
     private func draw() async {
-        guard complete else { return }
+        guard complete else {
+            // Код снова пишется: прежняя неудача была от недописанного.
+            failed = false
+            return
+        }
         let made = try? await DiagramRenderer.shared.draw(kind, code, dark: scheme != .light)
         guard !Task.isCancelled else { return }
         image = made

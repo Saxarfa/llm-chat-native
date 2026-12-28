@@ -66,7 +66,12 @@ struct ModelPickerSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(Radius.sheet)
-        .task { if !model.offline { await model.refreshModels() } }
+        .task {
+            guard !model.offline else { return }
+            // Каталог уже есть: свежий придёт, когда окно выедет.
+            if !model.models.isEmpty { try? await Task.sleep(for: .milliseconds(450)) }
+            if !Task.isCancelled { await model.refreshModels() }
+        }
         .settingsNotice()
         .sheet(isPresented: $showSettings) {
             ModelSettingsSheet()
@@ -121,12 +126,10 @@ struct ModelPickerSheet: View {
                     if !searching {
                         if layout.needsCatalog, !layout.visibleKinds.contains(.other) {
                             SettingsCard {
-                                navRow(title: "Все модели", value: nil, identifier: "picker.catalog") {
-                                    path.append(.catalog)
-                                }
+                                navRow(title: "Все модели", value: nil, identifier: "picker.catalog") { open(.catalog) }
                             }
                         } else if layout.visibleKinds.isDisjoint(with: [.other, .phone]) {
-                            SettingsCard { managePhone }
+                            SettingsCard { PhoneManageRow { showPhone = true } }
                         }
                         if !blocks.contains(where: { $0.kind == .reasoning }) { defaultCard }
                         if !model.offline {
@@ -155,13 +158,13 @@ struct ModelPickerSheet: View {
         case .reasoning:
             if let reasoning = model.panelLevels(model.activeModelID).first(where: { $0.value == model.panelLevel }) {
                 SettingsCard {
-                    navRow(title: "Усилия", value: reasoning.label, identifier: "picker.reasoning") { path.append(.reasoning) }
+                    navRow(title: "Усилия", value: reasoning.label, identifier: "picker.reasoning") { open(.reasoning) }
                 }
             }
             defaultCard
         case .other:
             SettingsCard {
-                navRow(title: "Все модели", value: String(catalog.items.count), identifier: "picker.other") { path.append(.catalog) }
+                navRow(title: "Все модели", value: String(catalog.items.count), identifier: "picker.other") { open(.catalog) }
             }
         case .main:
             VStack(alignment: .leading, spacing: 6) {
@@ -205,7 +208,7 @@ struct ModelPickerSheet: View {
                     .accessibilityIdentifier("picker.block.\(block.id)")
                     if !collapsed {
                         if !usable.isEmpty { cards(usable, catalog, style: block.style) }
-                        if block.kind == .phone { SettingsCard { managePhone } }
+                        if block.kind == .phone { SettingsCard { PhoneManageRow { showPhone = true } } }
                     }
                 }
             }
@@ -224,11 +227,18 @@ struct ModelPickerSheet: View {
 
     private var shelfEditor: some View {
         let catalog = model.panelCatalog()
-        return ModelShelfEditor(groups: ModelGroup.chat(catalog.items), shown: model.shelfModels(catalog), own: model.chatShelf.picked != nil,
+        // Свой список — целиком: недоступные сейчас модели в нём ждут, а не пропадают после «Готово».
+        return ModelShelfEditor(groups: ModelGroup.chat(catalog.items), shown: model.chatShelf.picked ?? model.shelfModels(catalog),
+                                own: model.chatShelf.picked != nil,
                                 onLayout: {
                                     layoutNext = true
                                     showShelf = false
                                 }) { model.saveShelf($0, agent: false) }
+    }
+
+    /// Второе быстрое нажатие не кладёт вторую такую же страницу.
+    private func open(_ page: Page) {
+        if path.last != page { path.append(page) }
     }
 
     /// Весь каталог по источникам: телефон, ПК, облачные сервисы.
@@ -236,11 +246,12 @@ struct ModelPickerSheet: View {
         let catalog = model.panelCatalog(query: catalogQuery)
         let groups = ModelGroup.chat(catalog.items)
         return VStack(spacing: 0) {
-            SheetBar(title: "Все модели", symbol: "chevron.left", label: "Назад", action: { path.removeLast() })
+            // Уезжающая страница принимает второе нажатие, когда путь уже пуст.
+            SheetBar(title: "Все модели", symbol: "chevron.left", label: "Назад", action: { if !path.isEmpty { path.removeLast() } })
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     searchField($catalogQuery).padding(.bottom, 6)
-                    SettingsCard { managePhone }
+                    SettingsCard { PhoneManageRow { showPhone = true } }
                     if groups.isEmpty { Text("Модели не найдены").foregroundStyle(Theme.muted).padding(12) }
                     ForEach(groups) { group in
                         SectionLabel(group.title).padding(.top, 10)
@@ -309,32 +320,6 @@ struct ModelPickerSheet: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private var managePhone: some View {
-        Button {
-            Haptics.tap()
-            showPhone = true
-        } label: {
-            HStack(spacing: RowMetrics.iconGap) {
-                RowIcon(symbol: "iphone")
-                Text(model.phone.installed.isEmpty ? "Скачать модель на телефон" : "Модели на телефоне")
-                    .font(.system(size: RowMetrics.text))
-                    .foregroundStyle(Theme.ink)
-                Spacer(minLength: 8)
-                if !model.phone.downloads.isEmpty {
-                    ProgressView().controlSize(.small).tint(Theme.muted)
-                }
-                LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
-                    .foregroundStyle(Theme.subtle)
-            }
-            .padding(.leading, RowMetrics.leading)
-            .padding(.trailing, RowMetrics.trailing)
-            .frame(minHeight: RowMetrics.height)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(RowPressStyle())
-        .accessibilityIdentifier("phone.manage")
-    }
-
     private var emptyState: some View {
         VStack(spacing: 16) {
             if model.modelsLoading {
@@ -373,6 +358,38 @@ struct ModelPickerSheet: View {
                 savingFavorite = false
             }
         })
+    }
+}
+
+/// Отдельный вид: начало и конец загрузок не пересчитывают всё окно.
+private struct PhoneManageRow: View {
+    @Environment(AppModel.self) private var model
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            HStack(spacing: RowMetrics.iconGap) {
+                RowIcon(symbol: "iphone")
+                Text(model.phone.installed.isEmpty ? "Скачать модель на телефон" : "Модели на телефоне")
+                    .font(.system(size: RowMetrics.text))
+                    .foregroundStyle(Theme.ink)
+                Spacer(minLength: 8)
+                if model.phone.hasActiveDownloads {
+                    ProgressView().controlSize(.small).tint(Theme.muted)
+                }
+                LineIcon("chevron.right", size: RowMetrics.chevron, weight: .semibold)
+                    .foregroundStyle(Theme.subtle)
+            }
+            .padding(.leading, RowMetrics.leading)
+            .padding(.trailing, RowMetrics.trailing)
+            .frame(minHeight: RowMetrics.height)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RowPressStyle())
+        .accessibilityIdentifier("phone.manage")
     }
 }
 

@@ -34,6 +34,14 @@ final class AnswerPartsTests: XCTestCase {
         XCTAssertEqual(value(phone, "Завершение"), "Остановлено")
     }
 
+    func testWebPictureKeepsValidEntriesInDamagedHistory() {
+        let raw: [String: Any] = ["id": "img", "chat_id": "chat_1", "image_url": "https://example.org/a.png"]
+        let pictures = WebPicture.list([NSNull(), raw, "bad"] as [Any])
+        XCTAssertEqual(pictures.count, 1)
+        XCTAssertEqual(WebPicture.copyText("![x](/api/chats/chat_1/web-images/img)", pictures), "![x](<https://example.org/a.png>)")
+        XCTAssertTrue(WebPicture.list(3).isEmpty)
+    }
+
     func testWebPicture() {
         let raw: [String: Any] = ["id": "img", "chat_id": "chat_1", "width": 800, "height": 600,
                                   "source_url": "https://example.org/a", "image_url": "https://example.org/a.png"]

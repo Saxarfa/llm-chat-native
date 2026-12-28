@@ -8,7 +8,9 @@ struct ActorsSheet: View {
     /// Из панели разделов здесь открывается та же библиотека, что из выбора модели.
     var onMenu: DrawerAction? = nil
     let onStart: () -> Void
-    @State private var actors: [ActorPreset] = []
+    /// Список прошлого показа: раздел создаётся заново при каждом входе, а пресеты с обложками качаются долго.
+    private static var known: (owner: String, actors: [ActorPreset])?
+    @State private var loaded: [ActorPreset]?
     @State private var loading = true
     @State private var problem: String?
     @State private var editing: Draft?
@@ -19,7 +21,11 @@ struct ActorsSheet: View {
         let actor: ActorPreset
     }
 
+    private var owner: String { (model.user.map { "\($0.id)" } ?? "") + "|" + (model.serverURL?.absoluteString ?? "") }
+    private var actors: [ActorPreset] { loaded ?? (Self.known?.owner == owner ? Self.known?.actors : nil) ?? [] }
+
     var body: some View {
+        let actors = actors
         VStack(spacing: 0) {
             if let onMenu {
                 HStack {
@@ -44,7 +50,7 @@ struct ActorsSheet: View {
                             .accessibilityAddTraits(.isHeader)
                     }
                     if let problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
-                    if loading {
+                    if loading, actors.isEmpty {
                         ProgressView().tint(Theme.muted).frame(maxWidth: .infinity).padding(.top, 40)
                     } else if actors.isEmpty, problem == nil, onMenu != nil {
                         firstPreset
@@ -57,7 +63,7 @@ struct ActorsSheet: View {
                     }
                     if !actors.isEmpty { list.transition(.opacity) }
                 }
-                .animation(Theme.appear, value: actors)
+                .animation(Theme.appear, value: Self.versions(actors))
                 .animation(Theme.appear, value: loading)
                 .animation(Theme.appear, value: problem)
                 .padding(.horizontal, RowMetrics.cardInset)
@@ -90,6 +96,7 @@ struct ActorsSheet: View {
     private var cannotCreate: Bool { model.offline || PhoneModelID.isPhone(model.activeModelID) }
 
     private func create() {
+        guard !DrawerSwipe.blocksTaps else { return }
         editing = Draft(actor: ActorPreset(model: model.activeModelID, settings: model.settings))
     }
 
@@ -150,11 +157,12 @@ struct ActorsSheet: View {
             ForEach(actors) { actor in
                 if actor.id != actors.first?.id { CardDivider(inset: 76) }
                 Button {
+                    guard !DrawerSwipe.blocksTaps else { return }
                     model.start(actor)
                     if onMenu == nil { dismiss() }
                     onStart()
                 } label: {
-                    row(actor)
+                    ActorRow(actor: actor) { menu(actor) }
                 }
                 .buttonStyle(RowPressStyle())
                 .contextMenu { menu(actor) }
@@ -163,7 +171,54 @@ struct ActorsSheet: View {
         }
     }
 
-    private func row(_ actor: ActorPreset) -> some View {
+    /// Обложки сравнивать дорого: правка меняет номер версии.
+    private static func versions(_ actors: [ActorPreset]) -> [String] { actors.map { $0.id + "/\($0.version)" } }
+
+    private func show(_ next: [ActorPreset]) {
+        Self.known = (owner, next)
+        if loaded == nil || Self.versions(next) != Self.versions(actors) { loaded = next }
+    }
+
+    @ViewBuilder
+    private func menu(_ actor: ActorPreset) -> some View {
+        Button { editing = Draft(actor: actor) } label: { Label("Изменить", icon: "pencil") }
+        Button { editing = Draft(actor: actor.copy) } label: { Label("Сделать копию", icon: "plus.square.on.square") }
+        Button(role: .destructive) { deleting = actor } label: { Label("Удалить", icon: "trash") }
+    }
+
+    private func load() async {
+        do {
+            show(try await model.loadActors())
+            problem = nil
+        } catch {
+            // Поток событий переподключился и начал загрузку заново.
+            guard !Task.isCancelled else { return }
+            problem = (error as? APIError)?.message ?? "Не удалось загрузить пресеты."
+        }
+        loading = false
+    }
+
+    private func remove(_ actor: ActorPreset) async {
+        do {
+            try await model.deleteActor(actor)
+            show(actors.filter { $0.id != actor.id })
+            problem = nil
+            Haptics.success()
+        } catch {
+            problem = (error as? APIError)?.message ?? "Не удалось удалить пресет."
+            Haptics.error()
+        }
+    }
+}
+
+private struct ActorRow<Items: View>: View {
+    @Environment(AppModel.self) private var model
+    /// Свайп шторки начат на «⋯»: меню открывает система на отрыве пальца (`TouchMark`).
+    @State private var held = false
+    let actor: ActorPreset
+    @ViewBuilder let menu: Items
+
+    var body: some View {
         HStack(spacing: 14) {
             AvatarView(image: actor.cover, name: actor.name, size: 44)
             VStack(alignment: .leading, spacing: 3) {
@@ -178,46 +233,19 @@ struct ActorsSheet: View {
                     .multilineTextAlignment(.leading)
             }
             Spacer(minLength: 4)
-            Menu { menu(actor) } label: {
+            Menu { menu } label: {
                 LineIcon("ellipsis", size: IconSize.action)
                     .foregroundStyle(Theme.muted)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            .disabled(held)
+            .background(TouchMarker(lock: { held = $0 }))
         }
         .padding(.leading, 18)
         .padding(.trailing, 6)
         .padding(.vertical, 9)
         .contentShape(Rectangle())
-    }
-
-    @ViewBuilder
-    private func menu(_ actor: ActorPreset) -> some View {
-        Button { editing = Draft(actor: actor) } label: { Label("Изменить", icon: "pencil") }
-        Button { editing = Draft(actor: actor.copy) } label: { Label("Сделать копию", icon: "plus.square.on.square") }
-        Button(role: .destructive) { deleting = actor } label: { Label("Удалить", icon: "trash") }
-    }
-
-    private func load() async {
-        do {
-            actors = try await model.loadActors()
-            problem = nil
-        } catch {
-            problem = (error as? APIError)?.message ?? "Не удалось загрузить пресеты."
-        }
-        loading = false
-    }
-
-    private func remove(_ actor: ActorPreset) async {
-        do {
-            try await model.deleteActor(actor)
-            actors.removeAll { $0.id == actor.id }
-            problem = nil
-            Haptics.success()
-        } catch {
-            problem = (error as? APIError)?.message ?? "Не удалось удалить пресет."
-            Haptics.error()
-        }
     }
 }
 
@@ -254,7 +282,8 @@ struct ActorEditor: View {
                 CircleIconButton(symbol: "checkmark", label: "Сохранить") { Task { await save(actor) } }
                     .disabled(saving || actor.problem != nil)
             }
-            ScrollView {
+            // Вне прокрутки: «Сохранить» доступно с любого места, и ответ должен быть виден.
+            if problem != nil || conflict {
                 VStack(alignment: .leading, spacing: 10) {
                     if let problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
                     if conflict {
@@ -262,6 +291,13 @@ struct ActorEditor: View {
                             .buttonStyle(PillButtonStyle())
                             .disabled(saving)
                     }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, RowMetrics.cardInset)
+                .padding(.bottom, 10)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
                     cover
                     identity
                     SectionCaption(text: "Системный промпт")
@@ -269,6 +305,7 @@ struct ActorEditor: View {
                     ActorParameters(actor: $actor)
                     ActorKnowledge(selection: $actor.knowledge)
                 }
+                .animation(Theme.appear, value: actor.knowledge.enabled)
                 .padding(.horizontal, RowMetrics.cardInset)
                 .padding(.bottom, 32)
             }
@@ -435,15 +472,18 @@ private struct ActorKnowledge: View {
         SettingsCard {
             ToggleRow(title: "Использовать базу знаний", isOn: selection.enabled) { selection.enabled = $0 }
             if selection.enabled {
-                ForEach(model.knowledgeLibraries) { library in
-                    CardDivider()
-                    ToggleRow(title: library.name, isOn: selection.collections.contains(library.id)) { on in
-                        selection.collections.removeAll { $0 == library.id }
-                        if on { selection.collections.append(library.id) }
+                Group {
+                    ForEach(model.knowledgeLibraries) { library in
+                        CardDivider()
+                        ToggleRow(title: library.name, isOn: selection.collections.contains(library.id)) { on in
+                            selection.collections.removeAll { $0 == library.id }
+                            if on { selection.collections.append(library.id) }
+                        }
                     }
+                    CardDivider()
+                    ToggleRow(title: "Отвечать только по базе", isOn: selection.strict) { selection.strict = $0 }
                 }
-                CardDivider()
-                ToggleRow(title: "Отвечать только по базе", isOn: selection.strict) { selection.strict = $0 }
+                .transition(.opacity)
             }
         }
         .task { _ = await model.loadLibraries() }

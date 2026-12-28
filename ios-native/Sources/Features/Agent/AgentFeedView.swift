@@ -6,83 +6,90 @@ struct AgentFeedView: View {
     @State private var scroll = ScrollHolder()
     @State private var pace = AgentScrollPace()
     @State private var atBottom = true
-    /// Сколько первых частей не построено: длинная сессия целиком не строится. Начало построенного запоминается: иначе каждая
-    /// новая часть в конце убирала бы верхнюю, и лента прыгала бы у того, кто читает выше.
+    /// Сколько первых частей не построено: вход строит конец сессии (`AgentBudget`), ранние достраиваются у верха
+    /// (`loadEarlier`). Начало построенного запоминается: иначе каждая новая часть в конце убирала бы верхнюю, и лента
+    /// прыгала бы у того, кто читает выше.
     @State private var hidden: Int?
     /// Вход в сессию: текст проступает за 0,1 с, как в чате.
     @State private var entered = false
 
-    private static let portion = 60
+    /// Больше частей у конца ленты не держится.
+    private static let most = 120
     private static let space = "agent-space"
+    /// Свой столбец ленты: место части в нём не зависит от прокрутки (`AgentPrependMark`).
+    private static let columnSpace = "agent-column"
     private static let bottomPad: CGFloat = 14
 
     var body: some View {
         let agent = model.agent
         let blocks = agent.blocks
-        let shown = blocks[skip(blocks.count)...]
+        let shown = blocks[skip(blocks)...]
         GeometryReader { box in
-            ScrollViewReader { proxy in
-                ScrollView {
-                    // Не ленивый столбец: у ленивого низ ленты обрезался (`docs/native-ios.md`).
-                    column(blocks, Array(shown), proxy)
-                    .padding(.horizontal, 15)
-                    .padding(.top, 20)
-                    .padding(.bottom, Self.bottomPad)
-                    .background(ScrollViewCatcher(holder: scroll))
-                    .frame(minHeight: box.size.height, alignment: .top)
+            ScrollView {
+                // Не ленивый столбец: у ленивого низ ленты обрезался (`docs/native-ios.md`).
+                column(blocks, Array(shown))
+                .padding(.horizontal, 15)
+                .padding(.top, 20)
+                .padding(.bottom, Self.bottomPad)
+                .background(ScrollViewCatcher(holder: scroll))
+                .frame(minHeight: box.size.height, alignment: .top)
+            }
+            .coordinateSpace(name: Self.space)
+            .modifier(InitialScrollAnchor(anchor: .bottom))
+            .scrollDismissesKeyboard(.interactively)
+            .onPreferenceChange(AgentBottomKey.self) { edge in
+                MainActor.assumeIsolated { moved(edge) }
+            }
+            // Клавиатура или очередь над полем подняли видимый низ: конец остаётся над полем.
+            .onChange(of: box.size.height - box.safeAreaInsets.bottom) { _, _ in
+                guard pace.following else { return }
+                DispatchQueue.main.async { toEnd(animated: true) }
+            }
+            .onChange(of: blocks.count) { _, count in
+                var next = skip(blocks)
+                pace.count = count
+                // У конца ленты лишнее сверху убирается, у читающего выше — никогда.
+                if pace.following, count - next > Self.most { next = AgentBudget.openingSkip(blocks) }
+                guard next != hidden else { return }
+                hidden = next
+                guard pace.following else { return }
+                pace.cut = true
+                DispatchQueue.main.async {
+                    pace.cut = false
+                    toEnd(animated: false)
                 }
-                .coordinateSpace(name: Self.space)
-                .modifier(InitialScrollAnchor(anchor: .bottom))
-                .scrollDismissesKeyboard(.interactively)
-                .onPreferenceChange(AgentBottomKey.self) { edge in
-                    MainActor.assumeIsolated { moved(edge) }
-                }
-                // Клавиатура или очередь над полем подняли видимый низ: конец остаётся над полем.
-                .onChange(of: box.size.height - box.safeAreaInsets.bottom) { _, _ in
-                    guard pace.following else { return }
+            }
+            .onChange(of: blocks.last?.id) { _, _ in
+                // Своё сообщение — всегда к концу, даже если лента была отлистана.
+                if case .item(let item)? = blocks.last, item.kind == "user" {
+                    pace.following = true
                     DispatchQueue.main.async { toEnd(animated: true) }
                 }
-                .onChange(of: blocks.count) { _, count in
-                    // У конца ленты лишнее сверху убирается порцией, у читающего выше — никогда.
-                    guard pace.following, count - skip(count) > Self.portion * 2 else { return }
-                    hidden = count - Self.portion
-                    DispatchQueue.main.async { toEnd(animated: false) }
-                }
-                .onChange(of: blocks.last?.id) { _, _ in
-                    // Своё сообщение — всегда к концу, даже если лента была отлистана.
-                    if case .item(let item)? = blocks.last, item.kind == "user" {
-                        pace.following = true
-                        DispatchQueue.main.async { toEnd(animated: true) }
-                    }
-                }
-                .overlay(alignment: .bottom) {
-                    if !atBottom {
-                        FeedDownButton {
-                            pace.following = true
-                            toEnd(animated: true)
-                        }
-                        .frame(width: 40, height: 40)
-                        .padding(2)
-                        .padding(.bottom, 10)
-                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
-                    }
-                }
-                .animation(.easeOut(duration: 0.18), value: atBottom)
             }
+            .overlay(alignment: .bottom) {
+                if !atBottom {
+                    FeedDownButton {
+                        pace.following = true
+                        toEnd(animated: true)
+                    }
+                    .frame(width: 40, height: 40)
+                    .padding(2)
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                }
+            }
+            .animation(.easeOut(duration: 0.18), value: atBottom)
         }
         .accessibilityIdentifier("agent.feed")
     }
 
-    private func column(_ blocks: [AgentBlock], _ shown: [AgentBlock], _ proxy: ScrollViewProxy) -> some View {
+    private func column(_ blocks: [AgentBlock], _ shown: [AgentBlock]) -> some View {
         let agent = model.agent
+        let last = blocks.last?.id
         return VStack(alignment: .leading, spacing: 18) {
-            if shown.count < blocks.count {
-                Button("Показать ранние") { earlier(shown.first?.id, proxy) }
-                    .buttonStyle(PillButtonStyle(fill: Theme.fill))
-                    .frame(maxWidth: .infinity)
-            }
             ForEach(shown) { block in
-                AgentBlockView(block: block)
+                AgentBlockView(block: block, last: block.id == last)
+                    .modifier(AgentPrependMark(id: block.id, pace: block.id == pace.anchor ? pace : nil, scroll: scroll, space: Self.columnSpace))
                     .id(block.id)
                     .transition(Self.transition(block))
             }
@@ -100,6 +107,7 @@ struct AgentFeedView: View {
                     Color.clear.preference(key: AgentBottomKey.self, value: mark.frame(in: .named(Self.space)).maxY)
                 })
         }
+        .coordinateSpace(name: Self.columnSpace)
         .animation(Theme.spring, value: agent.questions)
         .animation(AgentMotion.appear, value: blocks.count)
         .animation(AgentMotion.appear, value: agent.card)
@@ -107,14 +115,20 @@ struct AgentFeedView: View {
         .opacity(entered ? 1 : 0)
         .animation(.easeOut(duration: 0.1), value: entered)
         .onAppear {
-            hidden = skip(blocks.count)
+            hidden = skip(blocks)
+            pace.count = blocks.count
+            // Ранние части — не раньше, чем доиграет вход.
+            pace.notBefore = Date().addingTimeInterval(0.4)
             entered = true
         }
     }
 
-    /// Частей могло стать меньше (вернулись к прежнему сообщению) — тогда снова видны последние.
-    private func skip(_ count: Int) -> Int {
-        guard let hidden, hidden < count else { return max(0, count - Self.portion) }
+    /// Частей могло стать меньше (вернулись к прежнему сообщению) — тогда снова видны последние. Снимок после обрыва приносит
+    /// сразу много: у конца ленты снова строится только её конец, а не всё пропущенное.
+    private func skip(_ blocks: [AgentBlock]) -> Int {
+        guard let hidden, hidden < blocks.count, !pace.following || blocks.count - pace.count <= 12 else {
+            return AgentBudget.openingSkip(blocks)
+        }
         return hidden
     }
 
@@ -132,13 +146,27 @@ struct AgentFeedView: View {
 
     private func moved(_ edge: CGFloat) {
         guard let view = scroll.view else { return }
-        let gap = edge + Self.bottomPad - (view.bounds.height - view.adjustedContentInset.bottom)
+        let inset = view.adjustedContentInset
+        let gap = edge + Self.bottomPad - (view.bounds.height - inset.bottom)
         let offset = view.contentOffset.y
         let rising = offset < pace.offset - 0.01
+        let byHand = view.isTracking || view.isDecelerating
+        // Смена нижнего отступа (клавиатура) — не прокрутка к началу.
+        pace.glide = rising && !byHand && inset.bottom == pace.inset ? pace.glide + pace.offset - offset : 0
         pace.offset = offset
+        pace.inset = inset.bottom
+        loadEarlier()
+        // Порция ранних частей встаёт или только что встала: низ посчитан до сдвига ленты, по нему решать нельзя.
+        guard pace.anchor == nil, Date().timeIntervalSince(pace.landedAt) > 0.1 else { return }
+        if pace.cut, gap < -0.5 {
+            // Верх ленты убран: смещение меняется в том же кадре.
+            pace.cut = false
+            view.setContentOffset(CGPoint(x: view.contentOffset.x, y: max(-inset.top, offset + gap)), animated: false)
+            return
+        }
         let near = gap < 80
         if near || Date() >= pace.jumpUntil, near != atBottom { atBottom = near }
-        if view.isTracking || view.isDecelerating {
+        if byHand {
             if Date() >= pace.jumpUntil { pace.following = near }
             return
         }
@@ -161,18 +189,92 @@ struct AgentFeedView: View {
         guard let view = scroll.view else { return }
         let inset = view.adjustedContentInset
         let bottom = max(-inset.top, view.contentSize.height - view.bounds.height + inset.bottom)
-        if animated { pace.jumpUntil = Date().addingTimeInterval(0.35) }
+        if animated {
+            pace.jumpUntil = Date().addingTimeInterval(0.35)
+            // Порция, вставшая на ходу, сбила бы цель перехода.
+            pace.notBefore = max(pace.notBefore, pace.jumpUntil)
+        }
         view.setContentOffset(CGPoint(x: view.contentOffset.x, y: bottom), animated: animated)
     }
 
-    /// Ранние части встают сверху, а верхняя видимая остаётся на месте.
-    private func earlier(_ id: String?, _ proxy: ScrollViewProxy) {
-        Haptics.tap()
+    /// Лента подошла к верху построенного — сверху встаёт порция ранних частей, а прокрутка в том же кадре сдвигается на её
+    /// высоту: на экране ничего не прыгает. Правила — как у ленты чата (`MessageFeed.loadEarlier`).
+    private func loadEarlier(settled: Bool = false) {
+        guard let view = scroll.view, !pace.toStart, pace.anchor == nil else { return }
+        let blocks = model.agent.blocks
+        let skip = skip(blocks)
+        guard skip > 0, skip < blocks.count else { return }
+        let inset = view.adjustedContentInset
+        let fromTop = view.contentOffset.y + inset.top
+        guard fromTop < max(view.bounds.height * 1.5, 900) else { return }
+        let wait = pace.notBefore.timeIntervalSinceNow
+        let byHand = view.isTracking || view.isDecelerating
+        // Лента сама доехала до верха построенного — её вело нажатие на часы.
+        if fromTop <= 0.5, pace.glide >= 4, wait <= 0, !byHand, view.contentSize.height > view.bounds.height - inset.top - inset.bottom + 1 {
+            goToStart()
+            return
+        }
+        guard wait <= 0, byHand || (settled && view.contentOffset.y == pace.checkedAt) else {
+            guard !pace.checking else { return }
+            pace.checking = true
+            pace.checkedAt = view.contentOffset.y
+            let pace = pace
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(max(wait, 0.15)))
+                pace.checking = false
+                loadEarlier(settled: true)
+            }
+            return
+        }
+        let end = view.contentSize.height - view.contentOffset.y
+        prepend(AgentBudget.count(blocks, before: skip, budget: AgentBudget.portion, least: 2, most: 30), to: blocks, skip)
+        Task { @MainActor in
+            await settle()
+            // Пока порция вставала, лента за концом не шла. Догонять надо только дописанное: чуть отлистанная лента стоит.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !byHand, pace.following, (model.settings.shared["autoScroll"] as? Bool) != false, let view = scroll.view,
+                  view.contentSize.height - view.contentOffset.y > end + 0.5, !view.isTracking, !view.isDecelerating,
+                  Date() >= pace.jumpUntil, Date() >= AgentMotion.holdUntil else { return }
+            toEnd(animated: false)
+        }
+    }
+
+    private func prepend(_ count: Int, to blocks: [AgentBlock], _ skip: Int) {
+        pace.anchor = blocks[skip].id
+        hidden = skip - count
+    }
+
+    /// Порция встаёт со следующим кадром. Счёт — проверками, а не часами: кадр с порцией бывает долгим (`EarlierLoad.settle`).
+    private func settle() async {
+        let pace = pace
+        guard let anchor = pace.anchor else { return }
+        var checks = 0
+        while pace.anchor == anchor, checks < 60 {
+            try? await Task.sleep(for: .milliseconds(8))
+            checks += 1
+        }
+        if pace.anchor == anchor { pace.anchor = nil }
+    }
+
+    /// Нажатие на часы: сессия достраивается до самого начала, и лента едет к нему. Касание прерывает.
+    private func goToStart() {
+        pace.toStart = true
+        pace.glide = 0
         pace.following = false
-        pace.jumpUntil = Date().addingTimeInterval(0.4)
-        hidden = max(0, skip(model.agent.blocks.count) - Self.portion)
-        guard let id else { return }
-        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .top) }
+        let pace = pace
+        Task { @MainActor in
+            defer { pace.toStart = false }
+            while let view = scroll.view, !view.isTracking {
+                let blocks = model.agent.blocks
+                let skip = skip(blocks)
+                guard skip > 0, skip < blocks.count else {
+                    view.setContentOffset(CGPoint(x: view.contentOffset.x, y: -view.adjustedContentInset.top), animated: true)
+                    return
+                }
+                prepend(min(skip, 30), to: blocks, skip)
+                await settle()
+            }
+        }
     }
 }
 
@@ -201,7 +303,51 @@ enum AgentMotion {
 private final class AgentScrollPace {
     var following = true
     var offset: CGFloat = 0
+    var inset: CGFloat = 0
     var jumpUntil = Date.distantPast
+    /// Сколько частей было в ленте при прошлом её изменении.
+    var count = 0
+    /// Верх ленты только что убран.
+    var cut = false
+    /// Сколько лента подряд проехала вверх сама, без пальца.
+    var glide: CGFloat = 0
+    /// Сессия достраивается целиком для прокрутки к началу.
+    var toStart = false
+    /// Первая часть ленты до порции ранних: по её новому месту в столбце лента сдвигается.
+    var anchor: String?
+    var landedAt = Date.distantPast
+    /// Раньше этого времени ранние части не строятся.
+    var notBefore = Date.distantPast
+    /// Проверка «лента у верха стоит» запланирована; `checkedAt` — где она была.
+    var checking = false
+    var checkedAt = CGFloat.nan
+
+    func landed(_ id: String, at top: CGFloat, in view: UIScrollView?) {
+        guard anchor == id, top > 0.5, let view else { return }
+        anchor = nil
+        landedAt = Date()
+        view.contentOffset.y += top
+        offset += top
+    }
+}
+
+/// Сообщает новое место бывшей первой части ленты. `pace` — только у неё.
+private struct AgentPrependMark: ViewModifier {
+    let id: String
+    let pace: AgentScrollPace?
+    let scroll: ScrollHolder
+    let space: String
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let pace {
+                Color.clear
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(space)).minY } action: { top in
+                        pace.landed(id, at: top, in: scroll.view)
+                    }
+            }
+        }
+    }
 }
 
 private struct AgentBottomKey: PreferenceKey {
@@ -268,10 +414,11 @@ struct AgentNote: View {
 private struct AgentBlockView: View {
     @Environment(AppModel.self) private var model
     let block: AgentBlock
+    let last: Bool
 
     var body: some View {
         switch block {
-        case .steps(_, let steps): AgentSteps(steps: steps)
+        case .steps(_, let steps): AgentSteps(steps: steps, last: last)
         case .item(let item): content(item)
         }
     }
@@ -280,18 +427,23 @@ private struct AgentBlockView: View {
     private func content(_ item: AgentItem) -> some View {
         switch item.kind {
         case "user": AgentUserMessage(item: item)
+        // Одна часть — один вид: по нему меряется место части (`AgentPrependMark`).
         case "text":
-            MarkdownView(blocks: model.agent.markdown(item))
-            if !item.pictures.isEmpty { AgentPictures(blobs: item.pictures) }
+            VStack(alignment: .leading, spacing: 18) {
+                MarkdownView(blocks: model.agent.markdown(item))
+                if !item.pictures.isEmpty { AgentPictures(blobs: item.pictures) }
+            }
         case "findings":
-            ForEach(Array(item.findings.enumerated()), id: \.offset) { _, finding in
-                AgentNote(text: finding, bad: false)
+            VStack(alignment: .leading, spacing: 18) {
+                ForEach(Array(item.findings.enumerated()), id: \.offset) { _, finding in
+                    AgentNote(text: finding, bad: false)
+                }
             }
         case "summary":
             let agent = model.agent
             AgentSummary(item: item, live: agent.squeezed.flatMap { $0.item == item.id ? $0.from : nil })
         case "question":
-            if item.state == "run" { AgentAskForm(item: item) } else { answered(item) }
+            if item.state == "run" { AgentAskForm(item: item, saved: model.agent.replies[model.agent.replyKey(item)]) } else { answered(item) }
         case "end": AgentTurnEnd(item: item)
         case "note": AgentNote(text: item.text, bad: item.bad)
         default: EmptyView()
@@ -368,9 +520,10 @@ private struct AgentUserMessage: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || agent.busy)
+                .disabled(edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !agent.ready || agent.busy)
                 .padding(.bottom, 18)
             }
+            .interactiveDismissDisabled(edited != words)
             .presentationBackground(Theme.sheet)
             .presentationDetents([.medium, .large])
         }
@@ -462,10 +615,16 @@ private struct AgentCounts: View {
 private struct AgentSteps: View {
     @Environment(AppModel.self) private var model
     let steps: [AgentItem]
+    /// Блок в конце ленты.
+    let last: Bool
     @State private var open = false
+    /// Сколько строк раскрытого блока построено: сотни сразу съедали начало раскрытия.
+    @State private var built = 0
+    private static let portion = 24
 
     var body: some View {
-        let active = steps.last { $0.running }
+        // Между шагами идущего вызова нет: прежний остаётся на месте, иначе конец ленты прыгал бы на каждом шаге.
+        let active = steps.last { $0.running } ?? (last && model.agent.busy && model.agent.live.phase != nil ? steps.last : nil)
         let failed = steps.filter { $0.failure != nil }.count
         let files = steps.flatMap(\.files)
         let summary = AgentText.summary(steps)
@@ -478,15 +637,22 @@ private struct AgentSteps: View {
                              added: files.reduce(0) { $0 + $1.added }, removed: files.reduce(0) { $0 + $1.removed }, open: open) { open.toggle() }
                 if open {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(steps) { AgentStep(step: $0) }
+                        ForEach(steps.prefix(max(built, Self.portion))) { AgentStep(step: $0) }
                     }
                     .padding(.leading, 28)
+                    .task { await build() }
+                    .onDisappear { built = 0 }
                     .transition(.opacity)
                 } else if let active {
-                    AgentStep(step: active)
-                        .id(active.id)
-                        .padding(.leading, 28)
-                        .transition(.opacity)
+                    // Смена шага — растворением на том же месте.
+                    ZStack(alignment: .topLeading) {
+                        AgentStep(step: active)
+                            .id(active.id)
+                            .transition(.opacity)
+                    }
+                    .animation(AgentMotion.appear, value: active.id)
+                    .padding(.leading, 28)
+                    .transition(.opacity)
                 }
                 if !open {
                     let pictures = steps.filter { $0.id != active?.id }.flatMap(\.pictures)
@@ -494,8 +660,18 @@ private struct AgentSteps: View {
                 }
             }
         }
-        .animation(AgentMotion.appear, value: open)
         .onAppear { if model.preview == .agentSteps { open = true } }
+    }
+
+    /// Остальные строки встают порциями, когда раскрытие доиграло: они ниже края экрана.
+    private func build() async {
+        if steps.count > Self.portion { try? await Task.sleep(for: .milliseconds(320)) }
+        while !Task.isCancelled, max(built, Self.portion) < steps.count {
+            built = max(built, Self.portion) + Self.portion
+            try? await Task.sleep(for: .milliseconds(32))
+        }
+        // Пришедшие позже шаги встают сразу.
+        if !Task.isCancelled { built = .max }
     }
 }
 
@@ -639,12 +815,18 @@ private struct AgentTurnEnd: View {
             if item.text != "Готово." { AgentNote(text: stopped ? "Остановлено" : item.text, bad: item.bad && !stopped) }
             if !item.files.isEmpty { changes }
             if item.bad, agent.canContinue(item) {
-                Button("Продолжить") { Task { await agent.resumeTurn() } }
-                    .disabled(!agent.ready || agent.busy)
+                Button("Продолжить") {
+                    guard !DrawerSwipe.blocksTaps else { return }
+                    Task { await agent.resumeTurn() }
+                }
+                .disabled(!agent.ready || agent.busy)
             }
             HStack(spacing: 4) {
                 if !answer.isEmpty { CopyButton(text: answer, label: "Скопировать ответ", compact: true) }
-                Button { Task { await agent.fork(at: item.number) } } label: {
+                Button {
+                    guard !DrawerSwipe.blocksTaps else { return }
+                    Task { await agent.fork(at: item.number) }
+                } label: {
                     LineIcon("arrow.triangle.branch", size: IconSize.inline)
                         .foregroundStyle(Theme.muted)
                         .frame(width: 36, height: 44)
@@ -679,7 +861,7 @@ private struct AgentTurnEnd: View {
                 AgentNote(text: "Правки отменены").padding(12)
             } else if undoable {
                 CardDivider()
-                Button { undoing = true } label: {
+                Button { if !DrawerSwipe.blocksTaps { undoing = true } } label: {
                     Text(foreign == nil ? "Откатить" : "Всё равно откатить")
                         .font(.system(size: TextSize.note))
                         .foregroundStyle(Theme.ink)
@@ -726,6 +908,7 @@ private struct AgentApproval: View {
     }
 
     private func answer(_ approve: Bool) {
+        guard !DrawerSwipe.blocksTaps else { return }
         busy = true
         Haptics.tap()
         Task {
@@ -742,9 +925,11 @@ private struct AgentAskForm: View {
     @State private var answers: [AgentReply]
     @State private var busy = false
 
-    init(item: AgentItem) {
+    /// `saved` — недописанные ответы: они переживают уход в другой раздел или сессию.
+    init(item: AgentItem, saved: [AgentReply]?) {
         self.item = item
-        _answers = State(initialValue: item.questions.map { _ in AgentReply() })
+        let kept = saved?.count == item.questions.count ? saved : nil
+        _answers = State(initialValue: kept ?? item.questions.map { _ in AgentReply() })
     }
 
     private var single: Bool { item.questions.count == 1 && item.questions.first?.multiple == false }
@@ -766,6 +951,7 @@ private struct AgentAskForm: View {
         .padding(14)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Radius.large, style: .continuous).strokeBorder(Theme.line))
+        .onChange(of: answers) { _, list in model.agent.replies[model.agent.replyKey(item)] = list }
     }
 
     private func question(_ index: Int, _ asked: AgentAsk) -> some View {
@@ -805,6 +991,7 @@ private struct AgentAskForm: View {
     }
 
     private func choose(_ index: Int, _ option: Int, multiple: Bool) {
+        guard !DrawerSwipe.blocksTaps else { return }
         Haptics.selection()
         if single, answers[index].words.isEmpty {
             send([AgentReply(choices: [option])])
@@ -829,13 +1016,20 @@ private struct AgentPictures: View {
     let blobs: [String]
 
     var body: some View {
+        let single = blobs.count == 1
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Array(blobs.enumerated()), id: \.offset) { _, blob in AgentPictureView(blob: blob, single: blobs.count == 1).id(blob) }
+            Group {
+                if single, let blob = blobs.first { AgentPictureView(blob: blob, single: true).id(blob) } else {
+                    // Ленивый ряд: снимков экрана в ходе бывают десятки.
+                    LazyHStack(spacing: 8) {
+                        ForEach(Array(blobs.enumerated()), id: \.offset) { _, blob in AgentPictureView(blob: blob, single: false).id(blob) }
+                    }
+                }
             }
             .noScrollToTop()
         }
-        .fixedSize(horizontal: blobs.count == 1, vertical: false)
+        .frame(height: single ? nil : 132)
+        .fixedSize(horizontal: single, vertical: false)
     }
 }
 
@@ -844,19 +1038,31 @@ private struct AgentPictureView: View {
     let blob: String
     let single: Bool
     @State private var image: UIImage?
-    @State private var bytes: Data?
     @State private var probe = FrameProbe()
     @State private var failed = false
     @State private var retry = 0
+
+    init(blob: String, single: Bool) {
+        self.blob = blob
+        self.single = single
+        _image = State(initialValue: ImageStore.image(Self.key(blob)))
+    }
+
+    private static func key(_ blob: String) -> String { "agent:\(blob):t" }
 
     var body: some View {
         Button {
             guard !DrawerSwipe.blocksTaps else { return }
             if failed { retry += 1; return }
-            guard let bytes, let image else { return }
+            guard let image else { return }
             Keyboard.hide()
-            model.viewer = ViewerItem(source: .agentPicture(blob, bytes),
-                                      origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.control, image: image))
+            Task {
+                // Оригинал лежит на диске: у каждой плитки в памяти он занимал бы мегабайты.
+                guard let bytes = await model.agent.picture(blob) else { return Haptics.error() }
+                model.viewer = ViewerItem(source: .agentPicture(blob, bytes),
+                                          origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.control, image: image,
+                                                               place: { [probe] in probe.frame }))
+            }
         } label: {
             Theme.fill
                 .overlay {
@@ -878,7 +1084,7 @@ private struct AgentPictureView: View {
             guard let data = await model.agent.picture(blob) else { failed = !Task.isCancelled; return }
             let thumb = await Task.detached(priority: .utility) { ImageStore.downsample(data, maxPixel: 720) }.value
             guard !Task.isCancelled else { return }
-            bytes = data
+            if let thumb { ImageStore.put(thumb, key: Self.key(blob)) }
             image = thumb
             failed = thumb == nil
         }

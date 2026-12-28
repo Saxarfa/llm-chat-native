@@ -7,41 +7,36 @@ struct StudioFreeTranslator: View {
     let translator: String
     let web: Bool
     let done: () -> Void
-    @State private var source = "ru"
-    @State private var text = ""
-    @State private var result = ""
-    @State private var request: StudioTranslation.Request?
-    @State private var failure: String?
 
+    private var work: StudioTranslationWork { model.studio.freeTranslation }
     private var entry: StudioTranslation.Request {
-        StudioTranslation.Request(prompt: text, translator: translator, mode: "text", source: source)
+        StudioTranslation.Request(prompt: work.text, translator: translator, mode: "text", source: work.source)
     }
     private var limit: Int { StudioTranslation.limit(web: web) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             languages
-            TextEditorCard(text: Binding(get: { text }, set: { value in
-                guard value != text else { return }
-                text = StudioText.clip(value, limit)
-                clear()
+            TextEditorCard(text: Binding(get: { work.text }, set: { value in
+                guard value != work.text else { return }
+                work.text = StudioText.clip(value, limit)
+                work.stop()
             }), placeholder: "Текст для перевода")
             action
-            if text.utf16.count > limit { SettingsNote(text: "Сократите текст до \(limit) символов.") }
-            if let failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
-            if !result.isEmpty { answer.transition(.opacity) }
+            if work.text.utf16.count > limit { SettingsNote(text: "Сократите текст до \(limit) символов.") }
+            if let failure = work.failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
+            if let result = work.result { answer(result).transition(.opacity) }
         }
-        .animation(Theme.appear, value: result.isEmpty)
-        .animation(Theme.appear, value: request == nil)
-        .animation(Theme.appear, value: failure)
-        .animation(Theme.appear, value: source)
-        .task(id: request) { if let request { await translate(request) } }
-        .onChange(of: translator) { _, _ in clear() }
+        .animation(Theme.appear, value: work.result == nil)
+        .animation(Theme.appear, value: work.busy)
+        .animation(Theme.appear, value: work.failure)
+        .animation(Theme.appear, value: work.source)
+        .onChange(of: translator, initial: true) { _, _ in work.settle(for: entry) }
     }
 
     private var languages: some View {
         HStack(spacing: 12) {
-            Text(Self.name(source)).contentTransition(.interpolate).frame(maxWidth: .infinity)
+            Text(Self.name(work.source)).contentTransition(.interpolate).frame(maxWidth: .infinity)
             SmallIconButton(symbol: "arrow.left.arrow.right", label: "Поменять языки местами") { swapLanguages() }
             Text(Self.name(entry.target)).contentTransition(.interpolate).frame(maxWidth: .infinity)
         }
@@ -50,30 +45,29 @@ struct StudioFreeTranslator: View {
 
     @ViewBuilder
     private var action: some View {
-        if request != nil {
+        if work.busy {
             HStack {
                 MoonIndicator(size: 18)
                 WaveText(text: "Перевожу…", size: 15, color: Theme.muted)
                 Spacer()
-                Button("Отмена") { request = nil }
+                Button("Отмена") { work.stop() }
             }
         } else {
             WideButton(title: web ? "Открыть Google" : "Перевести", symbol: web ? "arrow.up.right" : "character.bubble") {
                 Keyboard.hide()
                 if web {
-                    if let url = StudioTranslation.googleURL(text, source: source, target: entry.target) { openURL(url) }
+                    if let url = StudioTranslation.googleURL(work.text, source: work.source, target: entry.target) { openURL(url) }
                 } else {
-                    result = ""
-                    failure = nil
-                    request = entry
+                    let studio = model.studio
+                    work.start(entry, failed: "Не удалось перевести текст. Попробуйте ещё раз.") { try await studio.translate($0) }
                 }
             }
-            .disabled(text.utf16.count > limit || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(work.text.utf16.count > limit || work.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
     @ViewBuilder
-    private var answer: some View {
+    private func answer(_ result: String) -> some View {
         let studio = model.studio
         Text(result)
             .font(.system(size: TextSize.reading))
@@ -86,52 +80,34 @@ struct StudioFreeTranslator: View {
                 UIPasteboard.general.string = result
                 Haptics.success()
             }
-            if source == "ru" {
+            if work.source == "ru" {
                 Button("Добавить в промпт") {
                     studio.addTriggers(result)
                     done()
                 }
-                .disabled(!fits(studio.draft.prompt.utf16.count + 2))
+                .disabled(!fits(result, after: studio.draft.prompt.utf16.count + 2))
                 Button("Заменить промпт") {
                     studio.edit { $0.prompt = result }
                     done()
                 }
-                .disabled(!fits(0))
+                .disabled(!fits(result, after: 0))
             }
         }
         .font(.system(size: TextSize.note, weight: .medium))
         .frame(minHeight: 44)
     }
 
-    private func fits(_ used: Int) -> Bool {
+    private func fits(_ result: String, after used: Int) -> Bool {
         model.studio.ready && !model.studio.switching && used + result.utf16.count <= 16_000
     }
 
     private static func name(_ language: String) -> String { language == "ru" ? "Русский" : "Английский" }
 
-    private func clear() {
-        request = nil
-        result = ""
-        failure = nil
-    }
-
     /// Перевод становится исходным текстом: так проверяют его обратным переводом.
     private func swapLanguages() {
         Haptics.tap()
-        source = entry.target
-        if !result.isEmpty { text = result }
-        clear()
-    }
-
-    private func translate(_ asked: StudioTranslation.Request) async {
-        do {
-            let value = try await model.studio.translate(asked)
-            guard !Task.isCancelled, request == asked, entry == asked else { return }
-            result = value
-        } catch {
-            guard !Task.isCancelled, request == asked, entry == asked else { return }
-            failure = (error as? APIError)?.message ?? "Не удалось перевести текст. Попробуйте ещё раз."
-        }
-        request = nil
+        work.source = entry.target
+        if let result = work.result { work.text = result }
+        work.stop()
     }
 }

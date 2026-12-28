@@ -21,7 +21,9 @@ struct SessionSearchSheet: View {
 
     private var results: [ChatSummary] {
         guard !text.isEmpty else { return Array(model.listedChats.prefix(Self.recentLimit)) }
-        return model.listedChats.filter { $0.title.localizedCaseInsensitiveContains(text) }
+        // «е» и «ё» — одна буква, как в поиске ПК.
+        let wanted = ChatMatch.fold(text)
+        return model.listedChats.filter { ChatMatch.fold($0.title).contains(wanted) }
     }
 
     var body: some View {

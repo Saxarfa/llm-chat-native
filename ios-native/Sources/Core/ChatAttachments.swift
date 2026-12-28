@@ -66,6 +66,31 @@ struct AttachmentError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Файлы, отданные в «Поделиться» и в просмотр. Лежат во временной папке, а сама iOS чистит её редко, поэтому с каждым
+/// новым файлом уходят вчерашние.
+enum SharedFiles {
+    static func write(_ data: Data, as path: String) throws -> URL {
+        let folder = FileManager.default.temporaryDirectory
+        sweep(folder)
+        let url = folder.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// Только свои имена: рядом лежат файлы системы и модель, которую сейчас добавляют, — у неё дата исходника.
+    static func sweep(_ folder: URL, now: Date = Date()) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for url in files {
+            let name = url.deletingPathExtension().lastPathComponent
+            guard name.hasPrefix("llm-chat-") || name.hasPrefix("Selene-") || UUID(uuidString: name) != nil,
+                  let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  now.timeIntervalSince(date) > 86_400, url.pathExtension != "gguf" else { continue }
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
 /// Подготовка вложений так же, как на сайте (`frontend/src/chatAttachments.ts`):
 /// картинки ужимаются до 1600 px и JPEG, PDF и Markdown уходят как есть.
 enum AttachmentPrep {
@@ -108,6 +133,23 @@ enum AttachmentPrep {
         let base = name.lowercased()
         if ["dockerfile", "makefile", ".env", ".gitignore"].contains(base) { return String(base.drop(while: { $0 == "." })) }
         return (base as NSString).pathExtension
+    }
+
+    /// Готовит вложения по несколько разом и отдаёт в порядке выбора. Больше трёх не помещается: исходник снимка и его
+    /// растр вместе — десятки мегабайт.
+    @MainActor
+    static func inOrder<Source, Made: Sendable>(_ sources: [Source], ahead: Int = 3, make: @escaping @MainActor (Source) async -> Made,
+                                                take: (Made) -> Void) async {
+        var running: [Task<Made, Never>] = []
+        var next = 0
+        while next < sources.count || !running.isEmpty {
+            while next < sources.count, running.count < ahead {
+                let source = sources[next]
+                running.append(Task { await make(source) })
+                next += 1
+            }
+            take(await running.removeFirst().value)
+        }
     }
 
     /// Повторная проверка нужна и в очереди: модель могла смениться после выбора файла.

@@ -32,17 +32,41 @@ struct PhoneWeb {
     }
 
     let settings: Settings
+    private let silence = Silence()
+
+    /// ПК замолчал посреди ответа: дальше его не ждут ни поиск, ни страницы. Одно на все копии.
+    private final class Silence: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored = false
+
+        var isOn: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        /// Нет связи или вышло время; отказ с кодом — это ответ, ПК на месте.
+        func note(_ error: Error) {
+            guard (error as? APIError)?.status == 0 else { return }
+            lock.lock()
+            stored = true
+            lock.unlock()
+        }
+    }
+
+    init(settings: Settings) { self.settings = settings }
 
     // MARK: - Поиск
 
     func search(_ query: String) async throws -> [WebHit] {
         var failure: Error?
-        if let api = settings.api {
+        if let api = settings.api, !silence.isOn {
             do {
                 return try await fromComputer(api, query)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                silence.note(error)
                 failure = error
             }
         }
@@ -132,7 +156,7 @@ struct PhoneWeb {
         guard !WebAddress.isBlocked(address, blacklist: settings.blacklist) else {
             throw APIError(status: 0, message: "Источник исключён фильтром веб-поиска")
         }
-        if let api = settings.api {
+        if let api = settings.api, !silence.isOn {
             do {
                 // Длиннее 600 знаков ПК вопрос не примет.
                 let body: [String: Any] = ["url": address, "focus": String(focus.prefix(500)), "limit": limit, "blacklist": settings.blacklist]
@@ -148,6 +172,7 @@ struct PhoneWeb {
                 throw CancellationError()
             } catch {
                 // ПК без этого запроса или без связи — читает сам телефон.
+                silence.note(error)
             }
         }
         return try await readHere(address, focus: focus, limit: limit, timeout: timeout)

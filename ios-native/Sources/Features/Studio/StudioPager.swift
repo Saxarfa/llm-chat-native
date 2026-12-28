@@ -37,22 +37,8 @@ struct StudioPager: UIViewRepresentable {
     }
 
     func updateUIView(_ view: PagerView, context: Context) {
-        let coordinator = context.coordinator
-        coordinator.parent = self
-        if coordinator.ids != ids {
-            let shown = coordinator.shown
-            coordinator.ids = ids
-            coordinator.shown = selected
-            view.reloadData()
-            // Тот же арт остаётся на месте без движения, новый сменяет прежний растворением.
-            coordinator.jump(view, fade: !shown.isEmpty && shown != selected)
-        } else if coordinator.shown != selected {
-            // Свой свайп ещё идёт: он и решит, какой арт выбран.
-            guard !view.isTracking, !view.isDecelerating else { return }
-            let step = coordinator.place(of: selected) - coordinator.place
-            coordinator.shown = selected
-            if abs(step) == 1 { coordinator.slide(view) } else { coordinator.jump(view, fade: true) }
-        }
+        context.coordinator.parent = self
+        context.coordinator.apply(view)
     }
 
     @MainActor
@@ -92,7 +78,27 @@ struct StudioPager: UIViewRepresentable {
 
         // MARK: - Движение
 
+        /// Список и выбор студии. Пока идёт свой свайп, он и решает, какой арт выбран: остальное применит `settle`.
+        func apply(_ view: PagerView) {
+            guard !view.isDragging, !view.isDecelerating else { return }
+            let selected = parent.selected
+            if ids != parent.ids {
+                let before = shown
+                ids = parent.ids
+                shown = selected
+                view.reloadData()
+                // Тот же арт остаётся на месте без движения, новый сменяет прежний растворением.
+                jump(view, fade: !before.isEmpty && before != selected)
+            } else if shown != selected {
+                let step = place(of: selected) - place
+                shown = selected
+                if abs(step) == 1 { slide(view) } else { jump(view, fade: true) }
+            }
+        }
+
         func jump(_ view: PagerView, fade: Bool) {
+            // Прыжок обрывает доезд, и о его конце UIKit уже не сообщит.
+            move(false)
             let change = {
                 view.setContentOffset(CGPoint(x: CGFloat(self.place) * view.bounds.width, y: 0), animated: false)
                 view.layoutIfNeeded()
@@ -130,11 +136,13 @@ struct StudioPager: UIViewRepresentable {
             guard view.bounds.width > 0, !ids.isEmpty else { return }
             let index = min(max(Int((view.contentOffset.x / view.bounds.width).rounded()), 0), ids.count - 1)
             move(false)
-            if ids[index] != shown {
-                shown = ids[index]
-                parent.onSettle(shown)
-            }
-            if let view = view as? PagerView { tell(view) }
+            // Выбор подтвердит студия: её ответ придёт в `updateUIView` и принесёт отложенный список.
+            let chosen = ids[index] != shown && parent.ids.contains(ids[index])
+            shown = ids[index]
+            if chosen { parent.onSettle(shown) }
+            guard let view = view as? PagerView else { return }
+            tell(view)
+            if !chosen { DispatchQueue.main.async { [weak self, weak view] in if let self, let view { self.apply(view) } } }
         }
 
         /// Картинка показанного арта — для кнопок и фона; соседние готовятся заранее.
@@ -151,13 +159,18 @@ struct StudioPager: UIViewRepresentable {
     /// Держит размер страницы равным сцене: она меняется вместе с полем ввода и строкой статуса.
     final class PagerView: UICollectionView {
         var page: () -> Int = { 0 }
+        private var laidWidth: CGFloat = 0
 
         override func layoutSubviews() {
             if let layout = collectionViewLayout as? UICollectionViewFlowLayout, bounds.width > 0, bounds.height > 0, layout.itemSize != bounds.size {
+                // Высоту меняет и строка под «Создать»: ширина та же, поэтому начатый свайп остаётся где был.
+                let kept = laidWidth == bounds.width ? contentOffset.x : nil
+                laidWidth = bounds.width
                 layout.itemSize = bounds.size
                 layout.invalidateLayout()
                 super.layoutSubviews()
-                contentOffset = CGPoint(x: CGFloat(page()) * bounds.width, y: 0)
+                let place = CGPoint(x: kept ?? CGFloat(page()) * bounds.width, y: 0)
+                if contentOffset != place { contentOffset = place }
             }
             super.layoutSubviews()
         }
@@ -210,6 +223,8 @@ final class ArtCell: UICollectionViewCell {
         load = nil
         onPicture = nil
         set(nil)
+        picture.layer.removeAllAnimations()
+        picture.alpha = 1
         note.text = nil
         spinner.stopAnimating()
     }
@@ -221,6 +236,20 @@ final class ArtCell: UICollectionViewCell {
         note.text = nil
         spinner.stopAnimating()
         onPicture?(image)
+    }
+
+    /// Докачанная картинка проступает: из пустоты — прозрачностью, на месте миниатюры — растворением.
+    private func reveal(_ image: UIImage) {
+        guard window != nil else { return set(image) }
+        if picture.image == nil {
+            picture.alpha = 0
+            set(image)
+            layoutIfNeeded()
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { self.picture.alpha = 1 }
+        } else {
+            UIView.transition(with: picture, duration: 0.2, options: [.transitionCrossDissolve, .allowUserInteraction],
+                              animations: { self.set(image) })
+        }
     }
 
     /// Готовая картинка встаёт сразу, на время загрузки большой — миниатюра.
@@ -246,7 +275,7 @@ final class ArtCell: UICollectionViewCell {
             do {
                 let image = try await app.loadArt(id, preview: true)
                 guard !Task.isCancelled, self.id == id else { return }
-                set(image)
+                reveal(image)
                 return
             } catch {
                 guard !Task.isCancelled, self.id == id else { return }

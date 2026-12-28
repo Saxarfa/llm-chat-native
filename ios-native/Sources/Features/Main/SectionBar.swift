@@ -80,7 +80,7 @@ struct SectionFace: View {
     }
 
     private func busy(_ screen: MainScreen) -> Bool {
-        screen == .studio ? model.studio.pendingJob != nil : screen == .agent && model.agent.busy
+        screen == .studio ? model.studio.working : screen == .agent && model.agent.busy
     }
 
     var body: some View {

@@ -80,10 +80,7 @@ struct SidebarView: View {
         }
         .sheet(isPresented: $showSearch) {
             // Поиск, как у Claude: лист поверх шторки; выбранная сессия открывается, шторка закрывается.
-            SessionSearchSheet { chat in
-                model.activeChatID = chat.id
-                open(.chat)
-            }
+            SessionSearchSheet { chat in pick(chat.id) }
         }
         .sheet(isPresented: $showPhone) {
             PhoneModelsSheet { id in
@@ -98,6 +95,21 @@ struct SidebarView: View {
         .onAppear {
             let settingsScenes: [PreviewScene] = [.settings, .settingsLight, .memory, .knowledge, .computer, .modelProfile, .modelOrder, .dataPage, .modelTools]
             if let preview = model.preview, settingsScenes.contains(preview) { showSettings = true }
+        }
+    }
+
+    /// Лента выбранной сессии строится до того, как шторка тронется: в тех же кадрах карточка стояла, а потом прыгала.
+    private func pick(_ id: String) {
+        let same = model.activeChatID == id && model.screen == .chat
+        model.activeChatID = id
+        model.screen = .chat
+        guard !same else {
+            onClose()
+            return
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(30))
+            onClose()
         }
     }
 
@@ -256,8 +268,8 @@ struct SidebarView: View {
         return Button {
             // Палец, ведший шторку, мог лечь на эту строку: после свайпа она не открывается.
             guard !DrawerSwipe.blocksTaps else { return }
-            model.activeChatID = chat.id
-            open(.chat)
+            Haptics.tap()
+            pick(chat.id)
         } label: {
             HStack(spacing: 12) {
                 Text(chat.title)

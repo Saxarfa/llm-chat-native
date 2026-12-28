@@ -141,10 +141,13 @@ struct SettingsSheet: View {
                                   isOn: model.haptics) { model.haptics = $0 }
                     // Лёгкие толчки, пока выводится ответ (как в ChatGPT); без общего отклика их нет.
                     if model.haptics {
-                        CardDivider(inset: RowMetrics.textInset)
-                        IconToggleRow(title: "Отклик при ответе", symbol: "text.bubble",
-                                      isOn: model.streamHaptics) { model.streamHaptics = $0 }
-                            .accessibilityIdentifier("settings.streamHaptics")
+                        Group {
+                            CardDivider(inset: RowMetrics.textInset)
+                            IconToggleRow(title: "Отклик при ответе", symbol: "text.bubble",
+                                          isOn: model.streamHaptics) { model.streamHaptics = $0 }
+                                .accessibilityIdentifier("settings.streamHaptics")
+                        }
+                        .transition(.opacity)
                     }
                 }
 
@@ -185,6 +188,7 @@ struct SettingsSheet: View {
                 }
                 .padding(.top, 10)
             }
+            .animation(Theme.appear, value: model.haptics)
             .padding(.horizontal, RowMetrics.cardInset)
             .padding(.top, 8)
             .padding(.bottom, 32)

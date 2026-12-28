@@ -28,7 +28,6 @@ struct KnowledgeSearch: View {
         .padding(.leading, 14)
         .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.control))
         .task(id: request) { if let request { await search(request) } }
-        .onChange(of: model.knowledgeRevision) { _, _ in clear() }
         if term.utf16.count > 1000 { SettingsNote(text: "Сократите запрос до 1000 символов.") }
         if let failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
         if let results {

@@ -60,6 +60,8 @@ struct RootView: View {
             appearance.apply()
         }
         .onChange(of: scenePhase) { _, phase in
+            // Шторка уведомлений и Пункт управления (`inactive`) соединение не рвут.
+            if phase == .background { model.slept = true }
             if phase == .active { model.resumed() }
         }
     }

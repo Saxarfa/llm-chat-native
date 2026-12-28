@@ -116,13 +116,16 @@ struct ViewerOrigin: Equatable {
     let frame: CGRect
     let cornerRadius: CGFloat
     let image: UIImage?
+    /// Где миниатюра сейчас: пока картинку смотрели, ушла клавиатура или дописался ответ, и лента сдвинулась.
+    let place: (@MainActor () -> CGRect)?
 
     /// Только с настоящим местом на экране (до первой раскладки рамка нулевая).
-    init?(frame: CGRect, cornerRadius: CGFloat, image: UIImage?) {
+    init?(frame: CGRect, cornerRadius: CGFloat, image: UIImage?, place: (@MainActor () -> CGRect)? = nil) {
         guard frame.width > 4, frame.height > 4 else { return nil }
         self.frame = frame
         self.cornerRadius = cornerRadius
         self.image = image
+        self.place = place
     }
 
     static func == (lhs: ViewerOrigin, rhs: ViewerOrigin) -> Bool {

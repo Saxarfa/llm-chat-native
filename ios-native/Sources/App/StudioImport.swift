@@ -85,6 +85,11 @@ extension StudioModel {
         }
         guard owner == session else { return }
         importing = false
-        importNotice = notice
+        if settingsOpen {
+            importNotice = notice
+        } else if notice.failed {
+            // Окно уже закрыли: отказ — под «Создать». Об удаче там говорит полоса «Настройки импортированы».
+            error = notice.text
+        }
     }
 }

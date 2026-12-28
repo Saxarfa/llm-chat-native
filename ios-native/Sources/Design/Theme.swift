@@ -202,8 +202,13 @@ enum Haptics {
         soft.prepare()
     }
 
-    static func tap() {
-        guard enabled else { return }
+    private static var lastTap = -1.0
+
+    /// `apart` — промолчать, если за это время толчок уже был.
+    static func tap(apart: TimeInterval = 0) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard enabled, apart == 0 || now - lastTap >= apart else { return }
+        lastTap = now
         impact.impactOccurred()
         impact.prepare()
     }
@@ -397,7 +402,10 @@ struct CircleIconButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            guard !DrawerSwipe.blocksTaps else { return }
+            action()
+        } label: {
             Group {
                 if symbol == "line.3.horizontal" {
                     MenuGlyph()

@@ -69,13 +69,7 @@ private struct SourceIcon: View {
                     .frame(width: size, height: size)
                     .background(Theme.fillActive)
             } else if let favicon = source.favicon {
-                AsyncImage(url: favicon) { phase in
-                    if let image = phase.image {
-                        image.resizable().scaledToFit().padding(size * 0.12).background(Color.white)
-                    } else {
-                        letter
-                    }
-                }
+                SiteIcon(url: favicon, size: size) { letter }
             } else {
                 letter
             }
@@ -91,6 +85,33 @@ private struct SourceIcon: View {
             .foregroundStyle(Theme.ink)
             .frame(width: size, height: size)
             .background(Theme.fillActive)
+    }
+}
+
+/// Значок сайта; скачанный раньше стоит с первого кадра — `AsyncImage` каждый раз сперва показывал букву.
+private struct SiteIcon<Letter: View>: View {
+    let url: URL
+    let size: CGFloat
+    @ViewBuilder let letter: Letter
+    @State private var image: UIImage?
+
+    private var key: String { "icon:" + url.absoluteString }
+
+    var body: some View {
+        Group {
+            if let picture = image ?? ImageStore.image(key) {
+                Image(uiImage: picture).resizable().scaledToFit().padding(size * 0.12).background(Color.white)
+            } else {
+                letter
+            }
+        }
+        .task(id: url) {
+            image = ImageStore.image(key)
+            guard image == nil, let (data, _) = try? await URLSession.shared.data(from: url), !Task.isCancelled,
+                  let loaded = UIImage(data: data) else { return }
+            ImageStore.put(loaded, key: key)
+            image = loaded
+        }
     }
 }
 

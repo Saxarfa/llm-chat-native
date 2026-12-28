@@ -717,10 +717,13 @@ struct StudioHistoryFilter: Equatable {
 }
 
 struct StudioHistoryPage {
-    let jobs: [StudioJob]
+    private(set) var jobs: [StudioJob]
     let total: Int
     let models: [String]
     var lastPage: Int { max(0, total - 1) / StudioHistoryFilter.limit }
+
+    /// Удалённые уходят сразу, не дожидаясь новой выдачи.
+    mutating func drop(_ ids: Set<String>) { jobs.removeAll { ids.contains($0.id) } }
 
     init(json: [String: Any]) {
         jobs = (json["jobs"] as? [[String: Any]] ?? []).compactMap(StudioJob.init(json:))

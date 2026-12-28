@@ -59,7 +59,6 @@ struct ChatMenuItems: View {
 
     var body: some View {
         Button {
-            Haptics.tap()
             Task { await model.setPinned(chat, !chat.pinned) }
         } label: {
             Label(chat.pinned ? "Открепить" : "Закрепить", icon: chat.pinned ? "pin.slash" : "pin")
@@ -107,7 +106,10 @@ enum ChatShare {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? scenes.first?.windows.first,
               var top = window.rootViewController else { return }
-        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        while let next = top.presentedViewController, !next.isBeingDismissed {
+            if next is UIActivityViewController { return }
+            top = next
+        }
         let sheet = UIActivityViewController(activityItems: items, applicationActivities: nil)
         sheet.popoverPresentationController?.sourceView = top.view
         top.present(sheet, animated: true)
@@ -115,14 +117,19 @@ enum ChatShare {
 }
 
 extension AppModel {
-    /// Переписка сессии текстом: из открытой ленты, кэша или с сервера.
+    /// Переписка сессии текстом: из открытой ленты, кэша, с сервера или из копии на телефоне.
     func transcript(of chat: ChatSummary) async -> String? {
         var messages: [FeedMessage] = threadChatID == chat.id && !thread.isEmpty ? thread : (threadCache[chat.id] ?? [])
-        if messages.isEmpty, preview == nil, let api,
+        if messages.isEmpty, preview == nil, !offline, !onlyHere(chat.id), let api,
            let status = try? await api.json("/api/chat/status/\(APIClient.pathSafe(chat.id))"),
            let raw = (status["chat"] as? [String: Any])?["messages"] as? [[String: Any]] {
             messages = await Task.detached(priority: .userInitiated) {
                 FeedMessage.build(from: raw.map { ChatMessage(json: $0) })
+            }.value
+        }
+        if messages.isEmpty, let saved = store.chats[chat.id]?.messages {
+            messages = await Task.detached(priority: .userInitiated) {
+                FeedMessage.build(from: saved.map { ChatMessage(json: $0) })
             }.value
         }
         guard !messages.isEmpty else {
@@ -167,13 +174,24 @@ struct AvatarView: View {
     let image: String?
     let name: String
     var size: CGFloat = 40
+    @State private var loaded: Loaded?
+
+    private struct Loaded {
+        let key: String
+        let picture: UIImage?
+    }
 
     var body: some View {
+        let key = AvatarCache.key(image, side: size)
+        let own = loaded.flatMap { $0.key == key ? $0 : nil }
         Group {
-            if let picture = AvatarCache.image(image) {
+            if let picture = own?.picture ?? AvatarCache.ready(key) {
                 Image(uiImage: picture)
                     .resizable()
                     .scaledToFill()
+            } else if key != nil, own == nil {
+                // Фото ещё раскодируется.
+                Theme.fillActive
             } else {
                 Text(String(name.prefix(1)).uppercased())
                     .font(.system(size: size * 0.42, weight: .semibold))
@@ -185,6 +203,10 @@ struct AvatarView: View {
         .frame(width: size, height: size)
         .clipShape(Circle())
         .accessibilityHidden(true)
+        .task(id: key) {
+            guard let key, let image else { return }
+            loaded = Loaded(key: key, picture: await AvatarCache.load(image, key: key, side: size))
+        }
     }
 }
 
@@ -193,24 +215,54 @@ enum AvatarCache {
     private static let cache = NSCache<NSString, UIImage>()
 
     static func image(_ source: String?) -> UIImage? {
-        guard let source, source.hasPrefix("data:"), let comma = source.firstIndex(of: ",") else { return nil }
-        let key = NSString(string: String(source.suffix(64)) + "\(source.count)")
-        if let cached = cache.object(forKey: key) { return cached }
-        guard let data = Data(base64Encoded: String(source[source.index(after: comma)...]), options: .ignoreUnknownCharacters),
-              let image = UIImage(data: data) else { return nil }
-        cache.setObject(image, forKey: key)
+        guard let source, let key = key(source, side: 0) else { return nil }
+        if let cached = ready(key) { return cached }
+        guard let data = data(source), let image = UIImage(data: data) else { return nil }
+        cache.setObject(image, forKey: key as NSString)
         return image
     }
 
-    /// Квадрат 256×256 из середины снимка, как `avatarFile` на сайте; JPEG, чтобы строка была короткой.
+    /// Ключ кружка размера `side`; `nil` — фото нет. Длина в байтах: счёт знаков обходил бы сотни килобайт на каждой отрисовке.
+    static func key(_ source: String?, side: CGFloat) -> String? {
+        guard let source, source.hasPrefix("data:") else { return nil }
+        return "\(source.suffix(64))\(source.utf8.count)@\(Int(side))"
+    }
+
+    static func ready(_ key: String?) -> UIImage? {
+        key.flatMap { cache.object(forKey: $0 as NSString) }
+    }
+
+    /// Копия под размер кружка, вне главного потока: обложка актёра приходит до 960 px. Запас — для неквадратных.
+    static func load(_ source: String, key: String, side: CGFloat) async -> UIImage? {
+        if let ready = ready(key) { return ready }
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = data(source), let image = ImageStore.downsample(data, maxPixel: side * 4) else { return nil }
+            cache.setObject(image, forKey: key as NSString)
+            return image
+        }.value
+    }
+
+    private static func data(_ source: String) -> Data? {
+        guard let comma = source.firstIndex(of: ",") else { return nil }
+        return Data(base64Encoded: String(source[source.index(after: comma)...]), options: .ignoreUnknownCharacters)
+    }
+
+    /// Квадрат 256×256 из середины снимка, как `avatarFile` на сайте; JPEG, чтобы строка была короткой, а прозрачное — PNG.
     static func encode(_ image: UIImage) -> String? {
         let side = min(image.size.width, image.size.height)
         guard side > 0 else { return nil }
-        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256))
+        // Без масштаба экрана: с ним выходило 768×768.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: format)
         let square = renderer.image { _ in
             let scale = 256 / side
             let width = image.size.width * scale, height = image.size.height * scale
             image.draw(in: CGRect(x: (256 - width) / 2, y: (256 - height) / 2, width: width, height: height))
+        }
+        let clear: [CGImageAlphaInfo] = [.first, .last, .premultipliedFirst, .premultipliedLast]
+        if let alpha = image.cgImage?.alphaInfo, clear.contains(alpha), let data = square.pngData() {
+            return "data:image/png;base64," + data.base64EncodedString()
         }
         guard let data = square.jpegData(compressionQuality: 0.85) else { return nil }
         return "data:image/jpeg;base64," + data.base64EncodedString()

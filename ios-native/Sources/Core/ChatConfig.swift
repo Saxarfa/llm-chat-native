@@ -35,6 +35,26 @@ struct ServerSettings {
         modelProfiles = PhoneProfiles.merged(ChatConfig.dict(json["model_profiles"]))
     }
 
+    /// Правка — своя или из события `settings_updated`: у моделей в ней только изменённые поля. Сводится так же, как на сервере.
+    mutating func merge(_ patch: [String: Any]) {
+        shared.merge(ChatConfig.dict(patch["settings"])) { _, new in new }
+        for (model, value) in ChatConfig.dict(patch["model_configs"]) {
+            let fields = ChatConfig.dict(value)
+            var next = ChatConfig.dict(modelConfigs[model])
+            let tools = ChatConfig.dict(next["toolPermissions"]).merging(ChatConfig.dict(fields["toolPermissions"])) { _, new in new }
+            for (key, field) in fields { next[key] = field is NSNull ? nil : field }
+            if fields["toolPermissions"] != nil { next["toolPermissions"] = tools }
+            modelConfigs[model] = next
+        }
+        for (model, fields) in ChatConfig.dict(patch["model_profiles"]) {
+            modelProfiles[model] = ChatConfig.dict(modelProfiles[model]).merging(ChatConfig.dict(fields)) { _, new in new }
+        }
+        for model in (patch["deleted_model_profiles"] as? [String]) ?? [] { modelProfiles[model] = nil }
+    }
+
+    /// В том виде, в каком их присылает ПК, — для снимка входа. Без метки: он ещё не знает о правке или прислал её событием.
+    var json: [String: Any] { ["settings": shared, "model_configs": modelConfigs, "model_profiles": modelProfiles] }
+
     /// То же самое, что пришло в прошлый раз (без метаданных каталога).
     func same(as other: ServerSettings) -> Bool {
         NSDictionary(dictionary: shared).isEqual(to: other.shared) && NSDictionary(dictionary: modelConfigs).isEqual(to: other.modelConfigs)
@@ -69,6 +89,32 @@ enum PhoneProfiles {
         }
         return result
     }
+}
+
+/// Параметры моделей телефона, изменённые без ПК: действуют сразу, а сюда складываются до связи с ним. У каждого адреса и
+/// аккаунта — свои. Формат тот же, что у `POST /api/settings`.
+enum PhoneEdits {
+    private static func key(_ place: String) -> String { "phoneModelEdits:" + place }
+
+    static func waiting(_ place: String) -> [String: Any] {
+        guard let data = UserDefaults.standard.data(forKey: key(place)) else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    static func add(_ patch: [String: Any], for place: String) {
+        var all = waiting(place)
+        for (part, models) in patch {
+            var known = ChatConfig.dict(all[part])
+            for (model, fields) in ChatConfig.dict(models) {
+                known[model] = ChatConfig.dict(known[model]).merging(ChatConfig.dict(fields)) { _, new in new }
+            }
+            all[part] = known
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: all) else { return }
+        UserDefaults.standard.set(data, forKey: key(place))
+    }
+
+    static func clear(_ place: String) { UserDefaults.standard.removeObject(forKey: key(place)) }
 }
 
 /// Параметры открытого чата, которые нужны при отправке.
@@ -111,7 +157,7 @@ struct ChatBranch: Identifiable, Equatable {
 
 /// Модель OpenAI — по подписке (`chatgpt/`) или по ключу API (`openai/`): уровни усилий у каждой свои
 /// (`/api/providers/hosted`).
-struct ChatGPTModel {
+struct ChatGPTModel: Equatable {
     let name: String?
     let levels: [Choice]
     let fallback: String

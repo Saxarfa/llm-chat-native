@@ -54,7 +54,8 @@ extension AppModel {
             return true
         }
         guard let api, let json = try? await api.json("/api/knowledge/libraries") else { return false }
-        knowledgeLibraries = ((json["libraries"] as? [[String: Any]]) ?? []).compactMap(KnowledgeLibrary.init(json:))
+        let fresh = ((json["libraries"] as? [[String: Any]]) ?? []).compactMap(KnowledgeLibrary.init(json:))
+        if fresh != knowledgeLibraries { knowledgeLibraries = fresh }
         return true
     }
 
@@ -125,8 +126,13 @@ extension AppModel {
         guard ["pdf", "docx", "txt", "md", "markdown"].contains(url.pathExtension.lowercased()) else {
             throw APIError(status: 0, message: "Выберите PDF, DOCX, TXT или Markdown.")
         }
-        let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: url) }.value
-        guard data.count <= 20 * 1024 * 1024 else { throw APIError(status: 0, message: "Максимум 20 МБ на файл.") }
+        let limit = 20 * 1024 * 1024
+        let data = try await Task.detached(priority: .userInitiated) { () -> Data? in
+            // Размер — до чтения: большой файл в память не берётся.
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > limit { return nil }
+            return try Data(contentsOf: url)
+        }.value
+        guard let data, data.count <= limit else { throw APIError(status: 0, message: "Максимум 20 МБ на файл.") }
         let path = "/api/knowledge/libraries/\(APIClient.pathSafe(library.id))/upload?filename=\(APIClient.pathSafe(name))"
         let answer = try await api.upload(path, data: data, contentType: "application/octet-stream")
         await loadLibraries()

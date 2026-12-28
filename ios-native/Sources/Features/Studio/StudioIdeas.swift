@@ -128,7 +128,8 @@ private struct IdeaCarousel: View {
         DragGesture(minimumDistance: 10)
             .updating($drag) { value, offset, _ in
                 let x = value.translation.width
-                guard value.startLocation.x >= edge, abs(x) > abs(value.translation.height) else { return }
+                // Начатое листание ведёт карточки до конца: на дуге вниз они замирали.
+                guard value.startLocation.x >= edge, offset != 0 || abs(x) > abs(value.translation.height) else { return }
                 let beyond = (index == 0 && x > 0) || (index == StudioIdea.all.count - 1 && x < 0)
                 offset = max(-step, min(step, x)) * (beyond ? 0.18 : 1)
             }

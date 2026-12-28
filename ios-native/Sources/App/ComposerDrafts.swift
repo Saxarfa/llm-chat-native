@@ -1,6 +1,43 @@
 import Foundation
 import Observation
 
+/// Поле, в которое диктуют: продиктованное стоит после набранного до записи и с каждым результатом пишется заново
+/// целиком, а набранное и исправленное тем временем остаётся (`DictationField` в `dictation.ts`).
+struct DictationField {
+    private var base: String
+    private var piece: String
+    private var before = "", after = ""
+    /// Сколько услышанных слов уже стоит в тексте, который исправили руками: заново они не пишутся.
+    private var skip = 0
+    private var heard = 0
+
+    init(_ text: String) {
+        base = text
+        piece = text
+    }
+
+    /// `now` — что в поле сейчас, `words` — всё сказанное с начала записи.
+    mutating func hear(_ words: String, now: String) -> String {
+        if now != before + piece + after {
+            if !piece.isEmpty, let place = now.range(of: piece) {
+                before = String(now[..<place.lowerBound])
+                after = String(now[place.upperBound...])
+            } else {
+                base = now
+                before = ""
+                after = ""
+                skip = heard
+            }
+        }
+        let all = words.split(whereSeparator: \.isWhitespace)
+        heard = all.count
+        let fresh = all.dropFirst(skip).joined(separator: " ")
+        let apart = fresh.isEmpty || base.isEmpty || base.last?.isWhitespace == true
+        piece = base + (apart ? "" : " ") + fresh
+        return before + piece + after
+    }
+}
+
 /// Черновики поля ввода: свой текст и вложения у каждой сессии (`composerDraft.ts` сайта). Переживают уход в студию
 /// и перезапуск приложения. Лежат по аккаунтам в `Application Support/Drafts`: `index.json` и по файлу на вложение.
 /// Черновик «Инкогнито» — только в памяти.
@@ -30,6 +67,9 @@ final class ComposerDrafts {
     nonisolated static let lifetime: TimeInterval = 30 * 24 * 3600
 
     private(set) var items: [String: Draft] = [:]
+    /// Ошибка неушедшего сообщения, которое вернулось в поле целиком: пока плашка показывает её, в ней есть «Повторить».
+    /// Не в капсуле: первый вопрос новой сессии создаёт её заново.
+    var unsent: String?
     @ObservationIgnored private var folder: URL?
     @ObservationIgnored private var saving: Task<Void, Never>?
 
@@ -130,12 +170,10 @@ final class ComposerDrafts {
 
     private func read(_ files: [Saved.File], in folder: URL) -> [DraftAttachment] {
         files.compactMap { file in
-            guard let kind = Self.kind(file.kind), let bytes = try? Data(contentsOf: url(file.id, in: folder)),
-                  let item = DraftAttachment(restored: file.id, name: file.name, dataURL: String(decoding: bytes, as: UTF8.self),
-                                             kind: kind, tokens: file.tokens) else { return nil }
-            // Миниатюра рисуется из байтов картинки.
-            if kind == .image, let picture = ImageStore.decode(dataURL: item.dataURL) { ImageStore.put(picture, key: item.storeKey) }
-            return item
+            guard let kind = Self.kind(file.kind), let bytes = try? Data(contentsOf: url(file.id, in: folder)) else { return nil }
+            // Картинку миниатюра соберёт сама из этой строки, вне главного потока.
+            return DraftAttachment(restored: file.id, name: file.name, dataURL: String(decoding: bytes, as: UTF8.self),
+                                   kind: kind, tokens: file.tokens)
         }
     }
 

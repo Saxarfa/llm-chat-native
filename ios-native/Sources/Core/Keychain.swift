@@ -17,12 +17,15 @@ enum Keychain {
     }
 
     static func set(_ value: String?, for key: String) {
+        guard let value, let data = value.data(using: .utf8) else {
+            SecItemDelete(query(key) as CFDictionary)
+            return
+        }
+        // Запись меняется на месте: закройся приложение между удалением и новой записью, вход пропал бы.
+        let fields: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: access]
+        if SecItemUpdate(query(key) as CFDictionary, fields as CFDictionary) == errSecSuccess { return }
         SecItemDelete(query(key) as CFDictionary)
-        guard let value, let data = value.data(using: .utf8) else { return }
-        var item = query(key)
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = access
-        SecItemAdd(item as CFDictionary, nil)
+        SecItemAdd(query(key).merging(fields) { _, new in new } as CFDictionary, nil)
     }
 
     static func get(_ key: String) -> String? {

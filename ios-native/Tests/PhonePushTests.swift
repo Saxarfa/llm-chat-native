@@ -120,6 +120,107 @@ final class PhonePushTests: XCTestCase {
         XCTAssertEqual(app.settingsNotice, "Ошибка 500")
     }
 
+    /// Поиск выбрали раньше, чем сессия загрузилась: `PUT` заменяет параметры целиком, поэтому ждёт её и ложится поверх.
+    func testChoiceWaitsForTheSession() async throws {
+        var sent: [JSON] = []
+        let server = StubServer { _, _, body in
+            sent.append(body)
+            return ["ok": true]
+        }
+        let app = try make(server)
+        app.chats = [ChatSummary(id: "c", title: "Т", modelID: "qwen")]
+        app.activeChatID = "c"
+        let choosing = Task { await app.setSearchMode("forced") }
+        await wait("выбор на экране") { app.activeSearchMode == "forced" }
+        XCTAssertTrue(sent.isEmpty)
+        var fresh = try XCTUnwrap(chat(dialog, time: 600)["chat"] as? JSON)
+        fresh["overrides"] = ["searchMode": "auto", "workspacePreset": ["name": "Редактор"], "knowledge": ["enabled": true]] as JSON
+        await app.apply(chat: fresh, to: "c")
+        await choosing.value
+        let overrides = sent.first?["overrides"] as? JSON
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(Set(overrides?.keys.map { $0 } ?? []), ["searchMode", "workspacePreset", "knowledge"])
+        XCTAssertEqual(overrides?["searchMode"] as? String, "forced")
+        XCTAssertEqual(app.activeSearchMode, "forced")
+        XCTAssertTrue(app.overridesLines.isEmpty)
+    }
+
+    /// Сессия так и не загрузилась: на ПК ничего не уходит, выбор возвращается.
+    func testChoiceWithoutSessionIsNotSent() async throws {
+        let server = StubServer { _, _, _ in ["ok": true] }
+        let app = try make(server)
+        app.chats = [ChatSummary(id: "c", title: "Т", modelID: "qwen")]
+        app.activeChatID = "c"
+        await app.setSearchMode("forced")
+        XCTAssertEqual(server.log, [])
+        XCTAssertNotNil(app.settingsNotice)
+        XCTAssertTrue(app.activeOverrides.isEmpty)
+    }
+
+    /// Вторая галочка, поставленная, пока идёт первая, остаётся, а на ПК параметры приходят по порядку.
+    func testQuickChoicesGoInOrder() async throws {
+        var sent: [String] = []
+        let server = StubServer { _, _, body in
+            sent.append((body["overrides"] as? JSON ?? [:]).keys.sorted().joined(separator: ","))
+            try? await Task.sleep(for: .milliseconds(30))
+            return ["ok": true]
+        }
+        let app = try make(server)
+        app.chats = [ChatSummary(id: "c", title: "Т", modelID: "qwen")]
+        app.activeChatID = "c"
+        app.chatMeta["c"] = ChatMeta(overrides: ["x": 1], branch: "main")
+        let first = Task { await app.saveOverrides(["x": 1, "a": 1]) }
+        await wait("первая ушла") { sent.count == 1 }
+        let second = Task { await app.saveOverrides(["x": 1, "a": 1, "b": 1]) }
+        await first.value
+        XCTAssertEqual(app.activeOverrides.keys.sorted(), ["a", "b", "x"])
+        await second.value
+        XCTAssertEqual(sent, ["a,x", "a,b,x"])
+        XCTAssertEqual(app.activeOverrides.keys.sorted(), ["a", "b", "x"])
+    }
+
+    /// Связь пропала, а копия сессии на телефоне: выбор поиска и модели телефона остаётся и уйдёт с ней.
+    func testChoiceSurvivesLostConnection() async throws {
+        let app = try make(StubServer { _, _, _ in throw APIError(status: 0, message: "Нет связи") })
+        open(app, dialog, time: 500, dirty: false)
+        app.activeChatID = "c"
+        await app.setSearchMode("forced")
+        XCTAssertEqual(app.activeSearchMode, "forced")
+        XCTAssertEqual(app.store.chats["c"]?.overridesDirty, true)
+        XCTAssertNil(app.settingsNotice)
+        await app.selectModel("phone/n.gguf")
+        XCTAssertEqual(app.activeModelID, "phone/n.gguf")
+        XCTAssertEqual(app.store.chats["c"]?.dirty, true)
+        XCTAssertNil(app.sendError)
+    }
+
+    /// Сессия телефона видна, пока ПК ещё сверяет её; дальше чистая копия сверяется меткой, а изменённая здесь — целиком.
+    func testPhoneCopyOpensBeforeTheComputer() async throws {
+        weak var held: AppModel?
+        var shown: [Int] = []
+        let server = StubServer { _, path, _ in
+            guard path.hasPrefix("/api/chat/status/") else { return [:] }
+            shown.append(held?.thread.count ?? 0)
+            if path.hasSuffix("known=t1") { return ["chat_id": "c", "is_generating": false, "unchanged": true, "tag": "t1"] }
+            return ["chat_id": "c", "is_generating": false, "tag": "t1", "chat": self.chat(self.dialog, time: 100)["chat"] ?? [:]]
+        }
+        let app = try make(server)
+        held = app
+        open(app, dialog, time: 100, dirty: false)
+        app.chatMeta["c"] = nil
+        app.rawChats["c"] = nil
+        app.activeChatID = "c"
+        await app.loadThread()
+        XCTAssertEqual(shown, [2], "лента есть раньше ответа ПК")
+        XCTAssertEqual(app.chatMeta["c"]?.checked, true)
+        await app.loadThread()
+        add(app, message("u2", "user", "ещё"))
+        app.chatSync.change("c")
+        await app.loadThread()
+        XCTAssertEqual(server.log, ["", "t1", ""].map { "GET /api/chat/status/c?known=" + $0 })
+        XCTAssertEqual(ids(app.store.chats["c"]?.messages), ["u1", "a1", "u2"])
+    }
+
     /// Вопрос, заданный, пока снимок летел, остаётся и уходит следующим.
     func testMessageDuringPushIsKept() async throws {
         weak var held: AppModel?
@@ -494,13 +595,17 @@ final class PhonePushTests: XCTestCase {
 
     /// ПК появился сам: проверка связи заканчивает себя, а открытая сессия всё равно перечитывается.
     func testReturnedComputerOpensTheSession() async throws {
+        weak var held: AppModel?
+        var shown: Int?
         let server = StubServer { _, path, _ in
             if path.hasPrefix("/api/auth/me") { return ["token": "t2", "user": ["id": 1, "username": "qa", "display_name": "QA"] as JSON] }
             if path.hasPrefix("/api/chats?") { return ["chats": [["id": "c", "title": "Т", "model_id": "phone/m.gguf"] as JSON]] }
             guard path.hasPrefix("/api/chat/status/") else { return [:] }
+            shown = held?.thread.count
             return ["chat_id": "c", "is_generating": false, "chat": self.chat(self.dialog, time: 100)["chat"] ?? [:]]
         }
         let app = try make(server)
+        held = app
         open(app, dialog, time: 100, dirty: false)
         app.offline = true
         app.activeChatID = "c"
@@ -510,7 +615,110 @@ final class PhonePushTests: XCTestCase {
         await wait("связь") { !app.offline }
         await wait("лента") { app.threadState == .loaded && app.thread.count == 2 }
         XCTAssertNil(app.reconnectTask)
+        XCTAssertEqual(shown, 2, "пока ПК сверяет переписку, лента остаётся на месте")
         await app.logout(forget: false)
+    }
+
+    /// ПК пропал после запуска: ждут его один раз, а не на каждом запросе. Отказ с кодом — это ответ.
+    func testSilentComputerIsAskedOnce() async throws {
+        var status = 0
+        let server = StubServer { _, _, _ in throw APIError(status: status, message: "нет") }
+        let app = try make(server)
+        for _ in 0..<3 {
+            let found = await app.liveComputer()
+            XCTAssertNil(found)
+        }
+        XCTAssertEqual(server.log.count, 1)
+        status = 500
+        app.store.computerSeen = nil
+        for _ in 0..<3 {
+            let found = await app.liveComputer()
+            XCTAssertNotNil(found)
+        }
+        XCTAssertEqual(server.log.count, 2)
+        app.offline = true
+        let found = await app.liveComputer()
+        XCTAssertNil(found)
+    }
+
+    /// Отправлять нечего — список сессий второй раз не загружается.
+    func testListIsReloadedOnlyAfterSending() async throws {
+        let server = StubServer { method, path, body in
+            if path.hasPrefix("/api/chats?") { return ["chats": [["id": "c", "title": "Т", "model_id": "phone/m.gguf"] as JSON]] }
+            return self.chat(body["messages"], time: 500)
+        }
+        let app = try make(server)
+        open(app, dialog, time: 100, dirty: false)
+        let idle = await app.syncPhoneChats()
+        XCTAssertFalse(idle)
+        XCTAssertEqual(server.log, [])
+        add(app, message("u2", "user", "ещё"))
+        let sent = await app.syncPhoneChats()
+        XCTAssertTrue(sent)
+        XCTAssertEqual(server.log.first, "PUT /api/chats/c")
+        XCTAssertEqual(server.log.filter { $0.hasPrefix("GET /api/chats?") }.count, 1)
+    }
+
+    /// Длинная копия с телефона разбирается в стороне; правка, сделанная за это время, остаётся.
+    func testLongCopyOpensAside() async throws {
+        let app = try make(StubServer { _, _, _ in throw APIError(status: 0, message: "нет связи") })
+        let long = (0..<40).map { message("m\($0)", $0 % 2 == 0 ? "user" : "assistant", "текст \($0)") }
+        open(app, long, time: 100, dirty: false)
+        app.offline = true
+        app.activeChatID = "c"
+        await app.loadThread()
+        XCTAssertTrue(app.threadState == .loading)
+        app.rawChats["c"]?.messages[39]["content"] = "правка"
+        await wait("лента") { app.threadState == .loaded }
+        XCTAssertEqual(app.thread.count, 40)
+        XCTAssertEqual(app.thread.last?.text, "правка")
+    }
+
+    /// Пока лента разбиралась в стороне, сессию удалили или она разошлась с ПК: пустая лента от неё не остаётся.
+    func testSessionGoneWhileOpeningAside() async throws {
+        let long = (0..<400).map { message("m\($0)", $0 % 2 == 0 ? "user" : "assistant", Array(repeating: "**текст** `\($0)`", count: 60).joined(separator: "\n\n")) }
+        let gone = try make(StubServer { _, _, _ in [:] })
+        open(gone, long, time: 100, dirty: false)
+        gone.activeChatID = "c"
+        gone.showLocal("c")
+        XCTAssertTrue(gone.threadState == .loading)
+        gone.dropPhoneSession("c")
+        gone.activeChatID = nil
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNil(gone.threadCache["c"])
+
+        let app = try make(StubServer { method, path, _ in
+            if path != "/api/chats/c" { throw APIError(status: 0, message: "нет связи") }
+            if method == "PUT" { throw APIError(status: 409, message: "сессию изменили") }
+            return self.chat(self.dialog, time: 900)
+        })
+        open(app, long, time: 100)
+        app.activeChatID = "c"
+        app.showLocal("c")
+        let moved = await app.push("c").id
+        XCTAssertNotEqual(moved, "c")
+        await wait("лента под новым именем") { app.threadState == .loaded }
+        XCTAssertEqual(app.activeChatID, moved)
+        XCTAssertEqual(app.thread.count, 400)
+        XCTAssertNil(app.threadCache["c"])
+    }
+
+    /// ПК подтвердил то, что уже записано, — файл сессии не переписывается.
+    func testUnchangedCopyIsNotWrittenAgain() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let app = AppModel(preview: nil, store: PhoneStore(folder: folder))
+        open(app, dialog, time: 100, dirty: false)
+        app.store.flush()
+        let file = folder.appendingPathComponent("chats").appendingPathComponent(PhoneStore.fileName("c"))
+        try FileManager.default.removeItem(at: file)
+        app.persistPhone("c", dirty: false, model: "phone/m.gguf")
+        app.store.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        app.rawChats["c"]?.updatedAt = 200
+        app.persistPhone("c", dirty: false, model: "phone/m.gguf")
+        app.store.flush()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
     // MARK: - Вход

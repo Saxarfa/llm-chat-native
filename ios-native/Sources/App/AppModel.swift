@@ -118,8 +118,11 @@ final class AppModel {
         var panelChoice: PanelEntry?
         /// Вопрос, показанный в ленте до ответа сервера.
         var pendingUserID: String?
-        /// Картинки, которые модель создаёт в этом ответе.
-        var arts: [FeedArt] = []
+        /// Картинки, которые модель создаёт в этом ответе. Ход рисования — тоже в `content`: он меняется каждую секунду.
+        var arts: [FeedArt] {
+            get { content.arts }
+            nonmutating set { if newValue != content.arts { content.arts = newValue } }
+        }
         /// Ответ, который перегенерируется: в ленте его временно заменяет живая строка.
         var replacingID: String?
     }
@@ -153,10 +156,25 @@ final class AppModel {
     var catalogSpecs: [String: PanelSpecs] = [:]
     /// Модель, выбранная для новой сессии до первого вопроса; пусто — модель по умолчанию, общая с сайтом.
     var draftModel = ""
-    var settings = ServerSettings()
+    var settings = ServerSettings() {
+        // Метка описывает настройки ровно такими, какими их прислал ПК.
+        didSet { settingsTag = nil }
+    }
+    /// Правки настроек, которых ПК ещё не подтвердил, по порядку, и настройки без них (`changeSettings`).
+    @ObservationIgnored var settingsEdits: [SettingsEdit] = []
+    @ObservationIgnored var settingsBase: ServerSettings?
+    @ObservationIgnored var settingsTail: Task<Void, Error>?
+    /// Растёт с каждой принятой правкой: ответ, начатый до неё, перечитывается.
+    @ObservationIgnored var settingsRevision = 0
+    /// Чьи это правки: своё же событие с ПК не нужно.
+    @ObservationIgnored let settingsTab = "ios_" + UUID().uuidString.lowercased()
+    /// Метка настроек, уже записанных в снимок входа, и отложенная запись.
+    @ObservationIgnored var settingsKept: String?
+    @ObservationIgnored var settingsKeeping: Task<Void, Never>?
     /// Неотправленные тексты и вложения сессий (`composerText`, `draftAttachments`).
     @ObservationIgnored let drafts = ComposerDrafts()
-    var attachmentsBusy = false
+    /// Вложения этого черновика ещё готовятся: другим сессиям отправку это не запирает.
+    var attachmentsBusy: Bool { AttachmentLoads.shared.busy(draftKey) }
     /// Картинка, открытая на весь экран.
     var viewer: ViewerItem?
     /// Своё сообщение, которое сейчас правится в поле ввода.
@@ -167,6 +185,8 @@ final class AppModel {
     var editingText = ""
     /// Параметры открытых чатов: веб-поиск и базы знаний (меню «+» у поля ввода), ветка.
     var chatMeta: [String: ChatMeta] = [:]
+    /// Выбранное в сессиях, чего ПК ещё не подтвердил (`saveOverrides`).
+    var overridesLines: [String: OverridesLine] = [:]
     /// Параметры нового чата до первой отправки.
     var draftOverrides: [String: Any] = [:]
     /// Сколько контекста модели занимает чат (по id чата).
@@ -185,6 +205,10 @@ final class AppModel {
     @ObservationIgnored var outgoing: [String: QueuedMessage] = [:] {
         didSet { keepQuestions(Set(oldValue.keys).union(outgoing.keys).filter { oldValue[$0] != outgoing[$0] }) }
     }
+    /// Принятые ПК вопросы с вложениями, которых ещё нет в истории: фото для ленты берутся отсюда (`attachmentSource`).
+    @ObservationIgnored var delivered: [String: QueuedMessage] = [:]
+    /// С какого времени вывод ответа ждёт конца хода шторки.
+    @ObservationIgnored var revealHeld: Date?
     /// Запросы этих вопросов: «Стоп» отзывает и ещё не дошедший.
     @ObservationIgnored var posts: [String: PostLink] = [:]
     /// Сессии, где вопрос ждёт, пока переписка телефона дойдёт до ПК.
@@ -264,10 +288,12 @@ final class AppModel {
     @ObservationIgnored private(set) var store: PhoneStore
     /// Последние ответы ПК на диске — для запуска и первого открытия без ожидания (`WarmStart.swift`).
     @ObservationIgnored let cache: SiteCache
+    /// С прошлого раза на экране приложение уходило в фон: соединение могло умереть (`resumed`).
+    @ObservationIgnored var slept = false
     /// Поток событий и загрузка списков уже запущены (`startSession`).
     @ObservationIgnored var sessionStarted = false
     @ObservationIgnored var chatsCheckedAt = Date.distantPast
-    /// Метка настроек прошлого раза — для первой сверки после запуска.
+    /// Метка настроек, пришедших с ПК: по ней он отвечает «без изменений». Любая правка её снимает (`settings`).
     @ObservationIgnored var settingsTag: String?
     /// Палец на нижней панели разделов.
     @ObservationIgnored let sections = SectionTouch()
@@ -317,6 +343,8 @@ final class AppModel {
 
     private static let serverKey = "server_url"
     private static let tokenKey = "token"
+    /// Папка `SiteCache` прошлого раза: её чтение начинается вместе с запуском.
+    static let placeKey = "site_place"
 
     /// `store` и `cache` — свои хранилища в тестах, вместо папок приложения.
     init(preview: PreviewScene? = PreviewScene.current, store: PhoneStore? = nil, cache: SiteCache? = nil) {
@@ -337,13 +365,16 @@ final class AppModel {
         appearance = preview?.appearance ?? Appearance.saved
         haptics = preview == nil ? Haptics.enabled : true
         streamHaptics = preview == nil ? Haptics.streamSetting : true
+        if preview == nil, store == nil, let place = UserDefaults.standard.string(forKey: Self.placeKey) { warmCache(place) }
     }
 
     /// Модели для выбора: с ПК и с самого телефона.
     var allModels: [ModelOption] { models + phone.options }
 
     var activeChat: ChatSummary? {
-        chats.first { $0.id == activeChatID }
+        // Один раз: чтение внутри перебора было бы наблюдаемым на каждой сессии списка.
+        guard let id = activeChatID else { return nil }
+        return chats.first { $0.id == id }
     }
 
     /// Сессии для шторки, «Недавних» и поиска — без временной («Инкогнито»).
@@ -374,6 +405,8 @@ final class AppModel {
             return
         }
         serverURL = url
+        // Система подняла приложение до первой разблокировки телефона: адреса тогда не было, и сессии остались бы только в памяти.
+        if !store.saves { store = PhoneStore.open(server: url, previous: url) }
         guard let token = Keychain.get(Self.tokenKey), !token.isEmpty else {
             api = APIClient(baseURL: url)
             phase = .needsLogin
@@ -392,28 +425,52 @@ final class AppModel {
         // Вход уже был: экраны открываются по сохранённому, а запросы уходят разом, не дожидаясь проверки входа.
         let shown = showRemembered()
         if shown { startSession(listed: false) }
-        let expected = phase
-        do {
-            let auth = try await api.me(known: user)
-            guard self.api === api, phase == expected, !Task.isCancelled else { return }
-            accept(auth)
-            guard !shown else { return }
-            await refreshChats()
-            guard self.api === api, phase == .ready else { return }
-            startSession()
-        } catch let error as APIError where error.status == 401 {
-            guard self.api === api, phase == expected, !Task.isCancelled else { return }
-            guard !shown else {
-                await logout(forget: false)
+        let expected = phase, began = Date()
+        for pause in [0.5, 1.5, nil] {
+            do {
+                // Молчащий ПК не держит приложение «на связи»: вопрос его модели висел бы столько же.
+                let auth = try await api.me(known: user, timeout: shown ? 8 : nil)
+                guard self.api === api, phase == expected, !Task.isCancelled else { return }
+                if !shown { chatsLoading = true }
+                accept(auth)
+                // Первые запросы могли упасть вместе с проверкой входа.
+                guard !shown || (serverChats == nil && pause != 0.5) else { return }
+                startSession(listed: false)
+                if shown { await loadThread() }
+                return
+            } catch let error as APIError where error.status == 401 {
+                guard self.api === api, phase == expected, !Task.isCancelled else { return }
+                guard !shown else {
+                    await logout(forget: false)
+                    return
+                }
+                Keychain.set(nil, for: Self.tokenKey)
+                api.token = nil
+                phase = .needsLogin
+                return
+            } catch {
+                guard self.api === api, phase == expected, !Task.isCancelled else { return }
+                // Мгновенный отказ — Wi-Fi или Tailscale ещё поднимаются, либо сервер перезапускается.
+                let answered = serverChats != nil || eventsConnectedOnce
+                if let pause, answered || Date().timeIntervalSince(began) < 4 {
+                    try? await Task.sleep(for: .seconds(pause))
+                    guard self.api === api, phase == expected, !Task.isCancelled else { return }
+                    continue
+                }
+                // На другие запросы ПК ответил — он на связи.
+                if answered { return }
+                // Вход на этом телефоне уже был — работаем с моделями телефона, пока ПК не ответит.
+                guard enterOffline() else {
+                    phase = .offline
+                    return
+                }
+                settings = withPhoneEdits(settings)
+                chatsRead = UUID()
+                chatsLoading = false
+                // Открытая за это время сессия своего запроса к ПК уже не ждёт.
+                if threadState == .loading { Task { await loadThread() } }
                 return
             }
-            Keychain.set(nil, for: Self.tokenKey)
-            api.token = nil
-            phase = .needsLogin
-        } catch {
-            guard self.api === api, phase == expected, !Task.isCancelled else { return }
-            // Вход на этом телефоне уже был — работаем с моделями телефона, пока ПК не ответит.
-            if !enterOffline() { phase = .offline }
         }
     }
 
@@ -425,6 +482,12 @@ final class AppModel {
         try await client.probe()
         try Task.checkCancellation()
         guard phase == .needsServer else { return }
+        // Передумали менять компьютер: вход в нём действует.
+        if serverURL == url, user != nil, api?.token?.isEmpty == false {
+            phase = .ready
+            if offline { await tryReconnect() } else { restartEvents() }
+            return
+        }
         if serverURL != url {
             guard phoneRuns.isEmpty, uploads.isEmpty, !syncing else {
                 throw APIError(status: 0, message: "Дождитесь окончания ответа или синхронизации сессий и повторите подключение.")
@@ -448,10 +511,9 @@ final class AppModel {
         guard let api else { throw APIError.unreachable }
         let auth = try await api.login(username: username, password: password)
         guard self.api === api, phase == .needsLogin, !Task.isCancelled else { return }
+        chatsLoading = true
         accept(auth)
-        await refreshChats()
-        guard self.api === api, phase == .ready else { return }
-        startSession()
+        startSession(listed: false)
     }
 
     /// Выход из аккаунта. `forget: false` — вход просто перестал действовать: сессии телефона остаются и уйдут на ПК после
@@ -472,11 +534,12 @@ final class AppModel {
         chatSync = ChatSync()
         checkingThread = [:]
         modelRead = UUID()
-        settingsRead = UUID()
+        resetSettings(forget: forget)
         chatsRead = UUID()
         modelsLoading = false
         chatsLoading = false
-        if forget { await api?.logout() }
+        // Ответа ПК не ждём: пока он молчал бы, на том же экране могли войти снова.
+        if forget { api?.leave() }
         reconnectTask?.cancel()
         reconnectTask = nil
         offline = false
@@ -497,7 +560,7 @@ final class AppModel {
         knowledgeLibraries = []
         knowledgeUndo = nil
         studio.reset()
-        agent.reset()
+        agent.reset(forget: forget)
         stopIdleWork()
         summaryDrafts = [:]
         for (id, task) in phoneFinding where !running.contains(id) { task.cancel() }
@@ -527,6 +590,7 @@ final class AppModel {
         // Только после `user`: черновики закрыты, и не ушедшие вопросы остаются на диске ждать нового входа.
         queued = [:]
         outgoing = [:]
+        delivered = [:]
         folders = []
         contextInfos = [:]
         undoDelete = nil
@@ -591,9 +655,9 @@ final class AppModel {
     func accept(_ auth: AuthResponse) {
         api?.token = auth.token
         Keychain.set(auth.token, for: Self.tokenKey)
+        // На этом телефоне вошёл другой человек: сессии прежнего ему не показываются. При запуске прошлый вход уже прочитан.
+        let before = preview == nil ? user ?? store.loadSession()?.user : nil
         user = auth.user
-        // На этом телефоне вошёл другой человек: сессии прежнего ему не показываются.
-        let before = preview == nil ? store.loadSession()?.user : nil
         if let before, before.id != auth.user.id {
             for id in phoneRuns {
                 stopRun(id)
@@ -747,10 +811,12 @@ final class AppModel {
 }
 
 /// Текст идущего ответа: показанная часть, её разметка и рассуждения. Отдельный наблюдаемый объект —
-/// новые куски перерисовывают только строку живого ответа (`LiveAnswerView`), а не всё, что читает `lives`.
+/// новые куски перерисовывают только строку живого ответа (`AnswerRow`), а не всё, что читает `lives`.
 @Observable
 final class LiveText {
-    var usage: ContextUsage?
+    private(set) var usage: ContextUsage?
+    @ObservationIgnored private var usageAt = Date.distantPast
+    var arts: [FeedArt] = []
     var sources: [FeedSource] = []
     var webSteps: [WebStep] = []
     var text = ""
@@ -764,6 +830,8 @@ final class LiveText {
     /// Сколько символов (`Character`) в `text`; −1 — ещё не посчитано. Вывод по шагам не пересчитывает
     /// длину всего текста на каждом шаге.
     @ObservationIgnored var shownCount = -1
+    /// Знак и байт UTF-8, на которых кончается показанное (`reveal`): шаг вывода считает знаки отсюда, а не с начала ответа.
+    @ObservationIgnored private var place = (count: 0, bytes: 0)
     /// Полученный текст, из которого идёт вывод, и его длина в символах (считается раз на событие сервера).
     @ObservationIgnored var source = ""
     @ObservationIgnored var sourceCount = 0
@@ -779,8 +847,9 @@ final class LiveText {
     /// предпоследнего блока (`MarkdownStream`); `count` — длина `value` в символах, если уже известна.
     func show(_ value: String, count: Int? = nil, parse: Bool) {
         if let count { shownCount = count }
-        if value == text, !parse || !blocks.isEmpty || value.isEmpty { return }
-        if value != text {
+        let same = Self.same(value, text)
+        if same, !parse || !blocks.isEmpty || value.isEmpty { return }
+        if !same {
             text = value
             if count == nil { shownCount = -1 }
         }
@@ -795,7 +864,64 @@ final class LiveText {
 
     /// Рассуждения; одинаковый текст не перерисовывает строку заново.
     func setReasoning(_ value: String) {
-        if value != reasoning { reasoning = value }
+        if !Self.same(value, reasoning) { reasoning = value }
+    }
+
+    /// Счётчик контекста приходит с каждым куском ответа, а кольцо в капсуле меняется с целым процентом. Точное число — раз в секунду.
+    func setUsage(_ next: ContextUsage) {
+        guard next != usage else { return }
+        if let shown = usage, shown.capacity == next.capacity, shown.estimated == next.estimated,
+           Int((shown.fraction ?? 0) * 100) == Int((next.fraction ?? 0) * 100), Date().timeIntervalSince(usageAt) < 1 { return }
+        usage = next
+        usageAt = Date()
+    }
+
+    // MARK: - Вывод по шагам
+
+    /// Одинаковый текст. Разная длина видна сразу: `==` дописанной строки перебирал бы всё общее начало.
+    static func same(_ left: String, _ right: String) -> Bool { left.utf8.count == right.utf8.count && left == right }
+
+    /// Сервер прислал текст. Дописанный к прежнему считается с последнего знака (новые бывают его продолжением),
+    /// переписанный — целиком.
+    func receive(_ value: String) {
+        guard !Self.same(value, source) else { return }
+        var next = value
+        next.makeContiguousUTF8()
+        if !source.isEmpty, next.utf8.count >= source.utf8.count, next.utf8.starts(with: source.utf8) {
+            let last = source.utf8.distance(from: source.startIndex, to: source.index(before: source.endIndex))
+            if place.count >= sourceCount { place = (sourceCount - 1, last) }
+            sourceCount += next[next.utf8.index(next.startIndex, offsetBy: last)...].count - 1
+        } else {
+            sourceCount = next.count
+            place = (0, 0)
+            if shownCount > 0, let end = Self.end(of: text, shown: shownCount, in: next) { shownCount = end }
+        }
+        source = next
+    }
+
+    /// Сервер вписал сноски в середину показанного: где теперь его конец. Без этого вывод откатывался на их длину.
+    private static func end(of text: String, shown: Int, in next: String) -> Int? {
+        for size in [40, 12] where shown >= size {
+            let tail = String(text.suffix(size))
+            guard let from = next.index(next.startIndex, offsetBy: shown - size, limitedBy: next.endIndex),
+                  let found = next.range(of: tail, options: .literal, range: from..<next.endIndex) else { continue }
+            let end = shown - size + next.distance(from: from, to: found.upperBound)
+            if end - shown <= 400 { return end }
+        }
+        return nil
+    }
+
+    /// Начало знака с этим номером в `source`.
+    func index(of count: Int) -> String.Index {
+        if count < place.count { place = (0, 0) }
+        return source.index(source.utf8.index(source.startIndex, offsetBy: place.bytes), offsetBy: count - place.count)
+    }
+
+    /// Показать первые `count` знаков полученного.
+    func reveal(_ count: Int) {
+        let end = count >= sourceCount ? source.endIndex : index(of: count)
+        show(end == source.endIndex ? source : String(source[..<end]), count: count, parse: true)
+        place = (count, source.utf8.distance(from: source.startIndex, to: end))
     }
 }
 

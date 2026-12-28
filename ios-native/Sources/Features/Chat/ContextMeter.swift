@@ -137,5 +137,6 @@ struct AgentContextSheet: View {
         }
         .font(.system(size: RowMetrics.text))
         .padding(.horizontal, RowMetrics.plainLeading).frame(minHeight: 44)
+        .animation(.smooth(duration: 0.36), value: value)
     }
 }

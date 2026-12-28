@@ -4,8 +4,8 @@ import UIKit
 /// Долгое нажатие на текст сохранённого ответа — системное меню, как у вопроса: «Скопировать», «Выделить текст»,
 /// «Поделиться», «Ответить заново». У живого ответа меню нет: текст менялся бы под пальцем.
 struct AnswerMenu: ViewModifier {
-    @Environment(AppModel.self) private var model
-    let message: FeedMessage
+    /// nil — ответ ещё пишется: меню пустое и не открывается.
+    let message: FeedMessage?
     @State private var selecting = false
 
     /// Поле вокруг текста в поднятой карточке меню. В ленте его не видно: фон — цвет ленты, а отступ
@@ -24,35 +24,32 @@ struct AnswerMenu: ViewModifier {
             .contextMenu { items }
             .padding(Self.outset)
             .sheet(isPresented: $selecting) {
-                SelectTextSheet(blocks: message.blocks)
+                SelectTextSheet(blocks: message?.blocks ?? [])
             }
     }
 
     @ViewBuilder
     private var items: some View {
-        Button(action: copy) {
-            Label("Скопировать", icon: "doc.on.doc")
+        if let message {
+            Button {
+                UIPasteboard.general.string = message.copyText
+                Haptics.tap()
+            } label: {
+                Label("Скопировать", icon: "doc.on.doc")
+            }
+            Button {
+                selecting = true
+            } label: {
+                Label("Выделить текст", icon: "selection.pin.in.out")
+            }
+            Button {
+                ChatShare.present(message.copyText)
+            } label: {
+                Label("Поделиться", icon: "square.and.arrow.up")
+            }
+            AnswerAgainItem(message: message)
         }
-        Button {
-            selecting = true
-        } label: {
-            Label("Выделить текст", icon: "selection.pin.in.out")
-        }
-        Button(action: share) {
-            Label("Поделиться", icon: "square.and.arrow.up")
-        }
-        AnswerAgainItem(message: message)
     }
-
-    private func copy() {
-        UIPasteboard.general.string = message.copyText
-        Haptics.tap()
-    }
-
-    private func share() {
-        ChatShare.present(message.copyText)
-    }
-
 }
 
 /// «Ответить заново» в меню ответа. Отдельный вид: идёт ли ответ, узнаётся, когда меню открывают.
@@ -95,6 +92,7 @@ struct SelectTextSheet: View {
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(Radius.panel)
         .accessibilityIdentifier("answer.select")
+        .onDisappear { ReadAloud.shared.stopFragment() }
         .sheet(item: $translating) { FragmentTranslationSheet(text: $0.text) }
         .alert("Уточнить фрагмент", isPresented: Binding(get: { clarifying != nil }, set: { if !$0 { clarifying = nil } })) {
             TextField("Что хотите уточнить?", text: $question)
@@ -115,7 +113,7 @@ struct SelectTextSheet: View {
         switch action {
         case .explain: ask(text, "")
         case .translate: translating = Fragment(text: text)
-        case .speak: ReadAloud.shared.toggle(id: "selection", text: text)
+        case .speak: ReadAloud.shared.toggle(id: ReadAloud.fragment + text, text: text)
         case .clarify:
             question = ""
             clarifying = Fragment(text: text)

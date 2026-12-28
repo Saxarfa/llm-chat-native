@@ -17,7 +17,16 @@ extension AppModel {
             return
         }
         let legacy = "\(serverURL.scheme ?? "")-\(serverURL.host ?? "")-\(serverURL.port ?? 0)-\(user.id)"
-        cache.open(store.accountFolder(legacy, userID: user.id))
+        let place = store.accountFolder(legacy, userID: user.id)
+        cache.open(place)
+        UserDefaults.standard.set(place, forKey: Self.placeKey)
+    }
+
+    /// То, что покажет `showRemembered`, читается уже во время запуска, в стороне от главного потока.
+    func warmCache(_ place: String) {
+        var readers: [String: (Data) -> Any?] = [SiteCache.list: { APIClient.chats($0) }]
+        for name in ["folders", "models-local", "models-hosted"] { readers[name] = { SiteCache.object($0) } }
+        cache.warm(place, readers)
     }
 
     // MARK: - Запуск
@@ -26,9 +35,10 @@ extension AppModel {
     func showRemembered() -> Bool {
         guard preview == nil, let session = store.loadSession() else { return false }
         user = session.user
-        settings = ServerSettings(json: session.settings)
+        settings = withPhoneEdits(ServerSettings(json: session.settings))
         settingsTag = ChatConfig.text(session.settings["tag"])
-        if let saved = cache.data(SiteCache.list).flatMap(APIClient.chats) {
+        settingsKept = settingsTag
+        if let saved = cache.early(SiteCache.list) as? [ChatSummary] ?? cache.data(SiteCache.list).flatMap(APIClient.chats) {
             // Не `mergeLocal`: по давнему списку нельзя судить, какие сессии на ПК удалили.
             let known = Set(saved.map(\.id))
             let here = store.summaries.filter { !known.contains($0.id) }
@@ -40,6 +50,7 @@ extension AppModel {
         take(models: cache.json("models-local"), local: true)
         take(models: cache.json("models-hosted"), local: false)
         agent.remember(cache)
+        cache.cool()
         phase = .ready
         return true
     }
@@ -60,7 +71,13 @@ extension AppModel {
             for item in data {
                 if let id = item["id"] as? String, ChatGPTModel.has(id) { metadata[id] = ChatGPTModel(item) }
             }
-            settings.chatGPT = metadata
+            // Каталог приходит при каждом возврате и при выборе модели: такой же не присваивается — `settings` читает каждый
+            // экран. Метку настроек он не снимает: на ПК он в них не входит.
+            if settings.chatGPT != metadata {
+                let tag = settingsTag
+                settings.chatGPT = metadata
+                settingsTag = tag
+            }
         }
         var specs = catalogSpecs
         var seen = Set<String>()
@@ -78,10 +95,52 @@ extension AppModel {
         let next = merged.filter { $0.group == .local } + merged.filter { $0.group != .local }
         if next != models { models = next }
         let ids = Set(next.map(\.id))
-        catalogSpecs = specs.filter { ids.contains($0.key) }
+        let kept = specs.filter { ids.contains($0.key) }
+        if !kept.elementsEqual(catalogSpecs, by: { $0.key == $1.key && $0.value.capacity == $1.value.capacity && $0.value.quant == $1.value.quant }) {
+            catalogSpecs = kept
+        }
+    }
+
+    /// Имена в списке моделей — по профилям: переименовали здесь или на сайте, а каталог ещё прежний.
+    func renameOptions() {
+        let next = models.map { ModelOption(id: $0.id, name: settings.modelName($0.id), group: $0.group, loaded: $0.loaded) }
+        if next != models { models = next }
     }
 
     // MARK: - Сессии
+
+    /// Сессия модели телефона лежит здесь целиком: она видна сразу, а сверка с ПК идёт следом. `false` — копии нет или она не нужна.
+    @discardableResult
+    func showPhoneCopy(_ id: String) async -> Bool {
+        func free() -> Bool {
+            preview == nil && threadCache[id] == nil && lives[id] == nil && settling[id] == nil && !phoneRuns.contains(id)
+        }
+        guard let before = store.chats[id], free() else { return false }
+        let account = user?.id, source = api
+        let items = await Task.detached(priority: .userInitiated) { () -> [FeedMessage] in
+            let items = FeedMessage.build(from: before.messages.map { ChatMessage(json: $0) })
+            InlineMarkdown.warm(items.suffix(30))
+            return items
+        }.value
+        if activeChatID == id { await drawerSettled() }
+        guard free(), api === source, user?.id == account, let local = store.chats[id], local.changed == before.changed else { return false }
+        // На ПК сессию продолжили: копия видна, но вопрос по ней не уйдёт, пока не придёт новая переписка.
+        let behind = !offline && !local.dirty && local.serverUpdatedAt > 0
+            && (chats.first { $0.id == id }?.updatedAt ?? 0) > max(local.serverUpdatedAt, local.changed)
+        if !behind { rawChats[id] = RawChat(messages: local.messages, updatedAt: local.serverUpdatedAt, title: local.title) }
+        if chatMeta[id] == nil {
+            // Выбор на ПК мог смениться: до сверки этот не уходит (`ChatMeta.sendable`).
+            chatMeta[id] = ChatMeta(overrides: local.overrides, branch: local.serverBranch ?? "main",
+                                    checked: offline || local.serverUpdatedAt == 0 || local.dirty || local.overridesDirty)
+        }
+        showBranches(of: local)
+        threadCache[id] = items
+        guard activeChatID == id else { return true }
+        thread = items
+        threadChatID = id
+        threadState = .loaded
+        return true
+    }
 
     /// Переписка прошлого раза, пока ПК сверяет её. `false` — копии нет или она уже не нужна.
     @discardableResult
@@ -100,6 +159,7 @@ extension AppModel {
             InlineMarkdown.warm(items.suffix(30))
             return SavedThread(chat: chat, tag: tag, messages: raw, items: items)
         }.value
+        if activeChatID == id { await drawerSettled() }
         // Пока файл читался, сессию могли удалить, начать в ней ответ или выйти из аккаунта.
         guard let saved, free(), api === source, user?.id == account, chats.contains(where: { $0.id == id }) else { return false }
         let history = chatSync.change(id)
@@ -115,10 +175,10 @@ extension AppModel {
         return true
     }
 
-    /// Сверенная с ПК переписка — на диск.
+    /// Сверенная с ПК переписка — на диск. Конец ответа приходит без метки: такую копию ПК в следующий раз пришлёт целиком.
     func keepThread(_ id: String, chat: [String: Any], tag: String?) {
-        guard preview == nil, let tag, !tag.isEmpty, !id.hasPrefix("temp_"), store.chats[id] == nil else { return }
-        cache.put(["tag": tag, "chat": chat], as: SiteCache.chat(id))
+        guard preview == nil, !id.hasPrefix("temp_"), store.chats[id] == nil else { return }
+        cache.put(["tag": tag ?? "", "chat": chat], as: SiteCache.chat(id))
     }
 
     /// Сколько последних сессий готовится заранее.
@@ -131,18 +191,20 @@ extension AppModel {
         for chat in listedChats.sorted(by: { $0.updatedAt > $1.updatedAt }).prefix(Self.warmedChats) {
             let id = chat.id
             guard !Task.isCancelled, !offline, phase == .ready, user?.id == account, let api else { return }
-            guard id != activeChatID, store.chats[id] == nil, threadCache[id] == nil, lives[id] == nil else { continue }
-            await showSaved(id)
+            guard id != activeChatID, threadCache[id] == nil, lives[id] == nil else { continue }
+            let here = store.chats[id] != nil
+            if here { await showPhoneCopy(id) } else { await showSaved(id) }
             // Готовая заранее — самая давняя в кэше: открытые руками она не вытесняет.
             if !recentChatIDs.contains(id) { recentChatIDs.insert(id, at: 0) }
-            guard id != activeChatID, lives[id] == nil, checkingThread[id] == nil else { continue }
+            // Сессию телефона сверяет её открытие.
+            guard !here, id != activeChatID, lives[id] == nil, checkingThread[id] == nil else { continue }
             let read = chatSync.read(id, cached: threadCache[id] != nil && rawChats[id] != nil)
             guard let status = try? await api.json("/api/chat/status/\(APIClient.pathSafe(id))?known=\(APIClient.pathSafe(read.known))"),
                   self.api === api, chatSync.acceptsHistory(read), lives[id] == nil,
                   let snapshot = ChatSnapshot(status: status, id: id, known: read.known), !snapshot.generating else { continue }
             if let chat = snapshot.chat {
                 await apply(chat: chat, to: id, tag: snapshot.tag, metadata: read.metadata)
-            } else {
+            } else if chatMeta[id]?.checked == false {
                 chatMeta[id]?.checked = true
             }
         }

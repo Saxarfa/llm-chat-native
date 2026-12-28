@@ -79,6 +79,13 @@ struct AgentPreferencesSheet: View {
         VStack(spacing: 0) {
             SheetHeader(title: "Указания и память", busy: busy)
             ScrollView {
+                if original == nil, let problem {
+                    VStack(spacing: 14) {
+                        Text(problem).foregroundStyle(Theme.danger)
+                        Button("Повторить") { Task { await update(save: false) } }.buttonStyle(PillButtonStyle())
+                    }
+                    .padding(.bottom, 8)
+                }
                 VStack(alignment: .leading, spacing: 16) {
                     SectionCaption(text: "Указания для всех моделей")
                     TextEditor(text: $text)
@@ -90,7 +97,7 @@ struct AgentPreferencesSheet: View {
                         ToggleRow(title: "Память проектов для GPT", isOn: memory) { memory = $0 }
                     }
                     SettingsNote(text: "Изменения действуют для новых сессий на телефоне и компьютере.")
-                    if let problem { Text(problem).foregroundStyle(Theme.danger) }
+                    if original != nil, let problem { Text(problem).foregroundStyle(Theme.danger) }
                     Button("Сохранить") { Task { await update(save: true) } }
                         .buttonStyle(.borderedProminent)
                         .disabled(text.count > 20_000 || (text == original && memory == initialMemory))
@@ -101,6 +108,8 @@ struct AgentPreferencesSheet: View {
             }
         }
         .task { await update(save: false) }
+        // Набранные указания не теряются от случайного свайпа окна вниз.
+        .interactiveDismissDisabled(original != nil && (busy || text != original || memory != initialMemory))
     }
 
     private func update(save: Bool) async {

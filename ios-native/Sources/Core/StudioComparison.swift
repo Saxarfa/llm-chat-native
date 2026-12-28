@@ -16,6 +16,12 @@ struct StudioComparison: Equatable {
         b = jobs.first { $0.id == source && $0.id != jobs[index].id } ?? (index + 1 < jobs.count ? jobs[index + 1] : jobs[0])
     }
 
+    /// Из чего выбирать пару: выдача на сцене, а если в ней один арт, — он и недавние.
+    static func choice(scene: [StudioJob], recent: [StudioJob]) -> [StudioJob] {
+        guard scene.count < 2 else { return scene }
+        return scene + recent.filter { job in !scene.contains { $0.id == job.id } }
+    }
+
     var active: StudioJob { replacesB ? b : a }
 
     /// `false` — выбран тот же арт. Выбор второго из пары меняет арты местами.

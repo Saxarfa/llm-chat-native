@@ -43,7 +43,9 @@ enum MathText {
 
     /// Формулы `$…$`, `$$…$$`, `\(…\)`, `\[…\]` вне кода и адресов ссылок.
     static func spans(in text: String) -> [Span] {
-        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return [] }
+        // Ни «$», ни «\» — формул нет: байты перебираются в десятки раз быстрее, чем ищутся строки.
+        guard text.utf8.contains(where: { $0 == 0x24 || $0 == 0x5C }),
+              text.contains("$") || text.contains("\\(") || text.contains("\\[") else { return [] }
         var result: [Span] = []
         var index = text.startIndex
         var previous: Character?

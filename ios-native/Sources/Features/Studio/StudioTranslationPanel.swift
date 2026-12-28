@@ -6,11 +6,11 @@ struct StudioTranslationPanel: View {
     @Environment(\.openURL) private var openURL
     @State private var catalog: StudioTranslation?
     @State private var translator = ""
-    @State private var request: StudioTranslation.Request?
-    @State private var result: String?
-    @State private var translated: StudioTranslation.Request?
+    /// Не загрузился список моделей.
     @State private var failure: String?
     @State private var attempt = 0
+
+    private var work: StudioTranslationWork { model.studio.promptTranslation }
 
     private var key: String {
         "llm.studioTranslationModel.v1.\(model.serverURL?.absoluteString ?? "").\(model.user?.id ?? 0)"
@@ -33,15 +33,15 @@ struct StudioTranslationPanel: View {
                         card(current.prompt)
                         if let catalog { controls(catalog) }
                     }
-                    if let failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
+                    if let failure = failure ?? work.failure { SettingsNote(text: failure, symbol: "exclamationmark.circle") }
                     if catalog == nil, failure != nil {
                         WideButton(title: "Повторить", symbol: "arrow.clockwise") { attempt += 1 }
                     }
-                    if let result, translated == current {
+                    if let result = work.result, work.asked == current {
                         SectionCaption(text: "Английский промпт")
                         card(result)
                         WideButton(title: "Использовать промпт", symbol: "checkmark") {
-                            guard translated == current else { return }
+                            guard work.asked == current else { return }
                             model.studio.edit { $0.prompt = result }
                             dismiss()
                         }
@@ -55,18 +55,17 @@ struct StudioTranslationPanel: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, RowMetrics.cardInset)
+                .animation(Theme.appear, value: catalog == nil)
+                .animation(Theme.appear, value: work.busy)
+                .animation(Theme.appear, value: work.result == nil)
+                .animation(Theme.appear, value: failure ?? work.failure)
             }
         }
         .foregroundStyle(Theme.ink)
         .scrollDismissesKeyboard(.interactively)
         .task(id: attempt) { await load() }
-        .task(id: request) { if let request { await translate(request) } }
-        .onChange(of: current) { _, _ in
-            guard catalog != nil else { return }
-            request = nil
-            result = nil
-            failure = nil
-        }
+        // Пока список моделей не пришёл, переводчик неизвестен: сверять не с чем.
+        .onChange(of: current) { _, now in if catalog != nil { work.settle(for: now) } }
     }
 
     private func card(_ text: String) -> some View {
@@ -92,18 +91,21 @@ struct StudioTranslationPanel: View {
     private func controls(_ catalog: StudioTranslation) -> some View {
         let web = catalog.web(translator)
         let limit = StudioTranslation.limit(web: web)
-        if request != nil {
+        if work.busy {
             HStack {
                 MoonIndicator(size: 18)
                 WaveText(text: "Перевожу…", size: 15, color: Theme.muted)
                 Spacer()
-                Button("Отмена") { request = nil }
+                Button("Отмена") { work.stop() }
             }
         } else {
             WideButton(title: web ? "Открыть Google" : "На английский", symbol: web ? "arrow.up.right" : "character.bubble") {
                 if web {
                     if let url = StudioTranslation.googleURL(current.prompt) { openURL(url) }
-                } else { request = current }
+                } else {
+                    let studio = model.studio
+                    work.start(current, failed: "Не удалось перевести промпт.") { try await studio.translate($0) }
+                }
             }
             .disabled(current.prompt.utf16.count > limit || current.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if current.prompt.utf16.count > limit { SettingsNote(text: "Сократите промпт до \(limit) символов.") }
@@ -125,20 +127,5 @@ struct StudioTranslationPanel: View {
         } catch {
             if !Task.isCancelled { failure = (error as? APIError)?.message ?? "Не удалось загрузить переводчики." }
         }
-    }
-
-    private func translate(_ entry: StudioTranslation.Request) async {
-        result = nil
-        failure = nil
-        do {
-            let text = try await model.studio.translate(entry)
-            guard !Task.isCancelled, request == entry, current == entry else { return }
-            translated = entry
-            result = text
-        } catch {
-            guard !Task.isCancelled, request == entry, current == entry else { return }
-            failure = (error as? APIError)?.message ?? "Не удалось перевести промпт."
-        }
-        request = nil
     }
 }

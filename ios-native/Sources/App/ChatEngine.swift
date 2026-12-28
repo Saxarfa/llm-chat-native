@@ -36,7 +36,7 @@ extension AppModel {
     /// где его нет вовсе. Раскрытые во время ответа размышления остаются раскрытыми у сообщения.
     func takeSettled(_ id: String, items: [FeedMessage]) {
         guard let done = settling[id] else { return }
-        let answer = items.last.flatMap { !$0.isUser && done.replacingID == nil ? $0.id : nil }
+        let answer = items.last.flatMap { !$0.isUser && (done.replacingID == nil || done.replacingID == $0.rawID) ? $0.id : nil }
         ReasoningOpen.handOver(chat: id, to: answer)
         settling[id] = nil
     }
@@ -44,7 +44,7 @@ extension AppModel {
     /// Сохранённое сообщение так и не пришло: дописанный ответ всё равно уходит.
     func dropSettled(_ id: String) {
         ReasoningOpen.handOver(chat: id, to: nil)
-        settling[id] = nil
+        if settling[id] != nil { settling[id] = nil }
     }
 
     /// После входа: настройки аккаунта, списки и поток событий. Запросы, которым чужой ответ не нужен, идут разом.
@@ -69,30 +69,18 @@ extension AppModel {
         agent.warm()
     }
 
-    /// Приложение вернулось на экран: соединение могло умереть, пока оно спало.
+    /// Приложение вернулось на экран: соединение могло умереть, пока оно спало (`slept`).
     func resumed() {
         guard preview == nil, phase == .ready else { return }
+        let rested = slept
+        slept = false
         if offline {
             Task { await tryReconnect() }
             return
         }
         // Во время запуска поток откроет `startSession`.
-        guard sessionStarted else { return }
+        guard sessionStarted, rested || eventsTask == nil else { return }
         restartEvents()
-    }
-
-    func loadSettings() async {
-        let read = UUID()
-        settingsRead = read
-        // Метка годится один раз: дальше настройки меняются и здесь, а чтение после неудачной правки должно вернуть всё.
-        let known = settingsTag
-        settingsTag = nil
-        guard !offline, let api, let json = try? await api.json("/api/settings?known=" + APIClient.pathSafe(known ?? "")), !Task.isCancelled,
-              settingsRead == read, json["unchanged"] as? Bool != true else { return }
-        let fresh = ServerSettings(json: json, chatGPT: settings.chatGPT)
-        // Те же настройки не присваиваются заново: их читает каждый экран.
-        if !fresh.same(as: settings) { settings = fresh }
-        if let user { store.saveSession(user: user, settings: json) }
     }
 
     func refreshModels() async {
@@ -111,7 +99,9 @@ extension AppModel {
             for await (local, answer) in group {
                 guard !Task.isCancelled, modelRead == read else { return }
                 take(models: answer, local: local)
-                if let answer { cache.put(answer, as: local ? "models-local" : "models-hosted") }
+                // Отказ хороший каталог на диске не заменяет.
+                let listed = local ? ChatConfig.dict(answer?["raw"])["data"] is [Any] : answer?["models"] is [Any]
+                if listed, let answer { cache.put(answer, as: local ? "models-local" : "models-hosted") }
             }
         }
     }
@@ -158,6 +148,11 @@ extension AppModel {
         } catch {
             guard self.api === api, let position = chats.firstIndex(where: { $0.id == chatID }),
                   chats[position].modelID == id else { return }
+            // ПК пропал, а модель телефона ответит и без него: выбор остаётся и уйдёт со снимком сессии.
+            if PhoneModelID.isPhone(id), (error as? APIError)?.status == 0 {
+                if store.chats[chatID] != nil { store.settle(chatID) { $0.dirty = true } } else { persistPhone(chatID, dirty: true, model: id) }
+                return
+            }
             panelChoices[chatID] = previousChoice
             chats[position].modelID = previous
             store.settle(chatID) { $0.model = previous }
@@ -213,12 +208,13 @@ extension AppModel {
             threadState = .loading
         }
         threadChatID = id
-        // Копия с диска встаёт за сотые доли секунды; ПК ответит на неё «без изменений» или пришлёт новое.
-        await showSaved(id)
+        // Копия с диска или с телефона встаёт за сотые доли секунды; ПК ответит на неё «без изменений» или пришлёт новое.
+        if store.chats[id] != nil { await showPhoneCopy(id) } else { await showSaved(id) }
         guard !Task.isCancelled, activeChatID == id else { return }
         // Метку можно предъявить только вместе с тем кэшем, из которого показана лента.
-        // У копий с телефона свой источник правды и своя синхронизация.
-        let cached = threadCache[id] != nil && rawChats[id] != nil && chatMeta[id] != nil && store.chats[id] == nil
+        // Копия с телефона, в которой есть неотправленное, — свой источник правды: ей нужна вся история с ПК.
+        let clean = store.chats[id].map { !$0.dirty && !$0.overridesDirty } ?? true
+        let cached = threadCache[id] != nil && rawChats[id] != nil && chatMeta[id] != nil && clean
         let read = chatSync.read(id, cached: cached)
         checkingThread[id] = read.ticket
         defer { if checkingThread[id] == read.ticket { checkingThread[id] = nil } }
@@ -236,6 +232,7 @@ extension AppModel {
                     applyLive(id, event: snapshot.live, instant: true)
                     watch(id)
                 } else if lives[id] != nil {
+                    noteFinished(id, snapshot)
                     finish(id, chat: snapshot.chat, error: nil, notify: false)
                     threadState = .loaded
                     return
@@ -256,7 +253,11 @@ extension AppModel {
                 sendError = "Сессия инкогнито завершена."
                 return
             }
-            if lives[id] == nil, showLocal(id) { return }
+            if (error as? APIError)?.status == 404, forgotten(id) { return }
+            if lives[id] == nil, showLocal(id) {
+                chatMeta[id]?.checked = true
+                return
+            }
             if queued[id]?.first?.failed == true {
                 // Первый вопрос мог не дойти до сервера. Он всё ещё доступен для повтора и правки.
                 threadState = .loaded
@@ -265,6 +266,40 @@ extension AppModel {
             // Чат, который только создаётся отправкой, сервер ещё может не знать.
             guard thread.isEmpty, lives[id] == nil else { return }
             threadState = .failed((error as? APIError)?.message ?? "Не удалось загрузить сессию.")
+        }
+    }
+
+    /// Сессию удалили на сайте, пока телефон спал, а её ответ здесь всё «идёт». Новую, ещё не принятую ПК, это не касается.
+    private func forgotten(_ id: String) -> Bool {
+        guard let live = lives[id], !live.sending, !live.stopping, !phoneRuns.contains(id), store.chats[id] == nil,
+              queued[id]?.isEmpty != false, outgoing[id] == nil else { return false }
+        removeSession(id)
+        return true
+    }
+
+    private func removeSession(_ id: String) {
+        dropPhoneSession(id)
+        unread.remove(id)
+        chats.removeAll { $0.id == id }
+        lives[id] = nil
+        liveRaw[id] = nil
+        threadCache[id] = nil
+        if activeChatID == id { activeChatID = nil }
+    }
+
+    /// Конец ответа узнали не из потока (приложение спало): точка «новый ответ» ставится так же.
+    private func noteFinished(_ id: String, _ snapshot: ChatSnapshot) {
+        guard let last = (snapshot.chat?["messages"] as? [[String: Any]])?.last, last["role"] as? String == "assistant",
+              ChatConfig.text(ChatConfig.dict(last["metrics"])["error"]) == nil else { return }
+        markUnreadIfHidden(id)
+    }
+
+    /// Лента не встаёт посреди хода шторки: её постройка рвала бы движение.
+    func drawerSettled() async {
+        var steps = 0
+        while DrawerMotion.shared.moving, steps < 40 {
+            steps += 1
+            try? await Task.sleep(for: .milliseconds(15))
         }
     }
 
@@ -304,6 +339,7 @@ extension AppModel {
         let time = Self.updatedAt(chat)
         if let local = store.chats[id], !local.dirty, time > 0, time < local.serverUpdatedAt {
             showLocal(id)
+            if chatMeta[id]?.checked == false { chatMeta[id]?.checked = true }
             return
         }
         // Подтверждение очереди — только по сохранённой истории. Один вопрос без ответа
@@ -320,8 +356,8 @@ extension AppModel {
         // Выбор, сделанный без связи, на ПК ещё не ушёл — он главнее.
         let staleMetadata = metadata.map { $0 != chatSync.metadata(id) } ?? false
         let kept = store.chats[id].flatMap { $0.overridesDirty ? $0.overrides : nil }
-        let latest = staleMetadata ? chatMeta[id]?.overrides : nil
-        chatMeta[id] = ChatMeta(overrides: kept ?? latest ?? ChatConfig.dict(chat["overrides"]),
+        let latest = staleMetadata && chatMeta[id]?.checked == true ? chatMeta[id]?.overrides : nil
+        chatMeta[id] = ChatMeta(overrides: kept ?? latest ?? layered(id, ChatConfig.dict(chat["overrides"])),
                                 branch: ChatConfig.text(chat["active_branch_id"]) ?? "main",
                                 branches: ChatBranch.list(chat["branches"]))
         if !staleMetadata { update(summary: id, from: chat) }
@@ -339,17 +375,20 @@ extension AppModel {
         let history = chatSync.change(id)
         let latestSummary = staleMetadata ? chats.first { $0.id == id } : nil
         rawChats[id] = RawChat(messages: raw, updatedAt: Self.updatedAt(chat), title: latestSummary?.title ?? ChatConfig.text(chat["title"]))
+        if let question = delivered[id]?.messageID, raw.contains(where: { $0["id"] as? String == question }) { delivered[id] = nil }
         // Копию на телефоне обновляем и если сессию продолжила другая модель.
         if let model = latestSummary?.modelID ?? ChatConfig.text(chat["model_id"]), PhoneModelID.isPhone(model) || store.chats[id] != nil {
             persistPhone(id, dirty: false, model: model)
         }
         // Разбор Markdown длинного чата — вне главного потока, вместе со строчной разметкой последних ответов
         // (лента строит 30 последних сообщений): при первой отрисовке абзацы берутся из кэша готовыми.
+        let known = threadCache[id] ?? []
         let items = await Task.detached(priority: .userInitiated) { () -> [FeedMessage] in
-            let items = FeedMessage.build(from: raw.map { ChatMessage(json: $0) })
+            let items = FeedMessage.build(from: raw.map { ChatMessage(json: $0) }, reusing: known)
             InlineMarkdown.warm(items.suffix(30))
             return items
         }.value
+        if activeChatID == id { await drawerSettled() }
         guard chatSync.matches(id, history: history) else { return }
         // Пока текст разбирался, могли задать вопрос — его в этом ответе ПК ещё нет.
         if let pending = lives[id]?.pendingUserID, !raw.contains(where: { ($0["id"] as? String) == pending }) { return }
@@ -426,10 +465,14 @@ extension AppModel {
         // Картинки кладём под тем же ключом, под каким их потом пришлёт сервер.
         let files = attachments.enumerated().map { index, item -> FeedAttachment in
             let key = ChatMessage.attachmentKey(message: messageID, index: index)
-            if item.kind == .image, let bytes = ImageStore.data(item.storeKey) { ImageStore.put(bytes, key: key) }
+            if item.kind == .image {
+                if let bytes = ImageStore.data(item.storeKey) { ImageStore.put(bytes, key: key) }
+                // Готовая миниатюра — туда же: фото стоит в ленте с первого кадра.
+                if let small = ImageStore.image(item.storeKey + ":thumb") { ImageStore.put(small, key: key + ":thumb") }
+            }
             return FeedAttachment(id: key, name: item.name, kind: item.kind)
         }
-        let question = FeedMessage(id: "\(thread.count)-\(messageID)", rawID: messageID, isUser: true, text: text,
+        let question = FeedMessage(id: messageID, rawID: messageID, isUser: true, text: text,
                                    blocks: [], reasoning: "", model: "", attachments: files, arts: [])
         var live = LiveState()
         live.sending = true
@@ -493,8 +536,11 @@ extension AppModel {
             let link = Task { try await api.json("/api/chat/generate", method: "POST", body: request, timeout: 60) }
             posts[id] = PostLink(attempt: attempt, task: link)
             defer { if posts[id]?.attempt == attempt { posts[id] = nil } }
+            let awake = stayAwake()
+            defer { letSleep(awake) }
             let answer = try await link.value
             posts[id] = nil
+            if !attachments.isEmpty { delivered[id] = item }
             outgoing[id] = nil
             guard lives[id]?.content === live.content else { return true }
             sent(id)
@@ -615,6 +661,26 @@ extension AppModel {
         var result: PushResult?
     }
 
+    /// Вопрос с фото уходит секунды: свёрнутому приложению система даёт договорить, иначе отправка оборвалась бы.
+    private func stayAwake() -> AwakeToken {
+        let token = AwakeToken()
+        token.id = UIApplication.shared.beginBackgroundTask(withName: "chat.send") {
+            MainActor.assumeIsolated { self.letSleep(token) }
+        }
+        return token
+    }
+
+    private func letSleep(_ token: AwakeToken) {
+        guard token.id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(token.id)
+        token.id = .invalid
+    }
+
+    @MainActor
+    private final class AwakeToken {
+        var id = UIBackgroundTaskIdentifier.invalid
+    }
+
     private func sent(_ id: String) {
         lives[id]?.sending = false
         lastEventAt[id] = Date()
@@ -646,6 +712,7 @@ extension AppModel {
             applyLive(id, event: snapshot.live, instant: true)
             if stopped { await halt(id) }
         } else {
+            noteFinished(id, snapshot)
             finish(id, chat: snapshot.chat, error: nil, notify: false)
         }
         return .accepted
@@ -665,12 +732,23 @@ extension AppModel {
         lives[id] = live
         sendError = nil
         Haptics.tap()
+        // Что было после этого ответа, ПК уберёт в отдельную ветку; здесь — сразу, как при правке вопроса.
+        let before = thread
+        if let index = thread.firstIndex(where: { $0.rawID == message.rawID }), index + 1 < thread.count {
+            thread = Array(thread.prefix(index + 1))
+        }
         let result = await launch(id, path: "/api/chat/regenerate") { id in
             var body = requestBody(for: id)
             body["message_id"] = message.rawID
             return body
         }
         if result == .expired { await logout(forget: false) }
+        let now = actualID(id)
+        guard result == .failed, thread.count != before.count || activeChatID != now else { return }
+        threadCache[now] = before
+        guard activeChatID == now else { return }
+        thread = before
+        await loadThread()
     }
 
     /// Меняет текст своего сообщения; всё, что было после него, сервер убирает в отдельную ветку.
@@ -757,6 +835,8 @@ extension AppModel {
             try await handOver(id)
             id = actualID(id)
             guard lives[id]?.content === turn else { return .failed }
+            let awake = stayAwake()
+            defer { letSleep(awake) }
             let answer = try await api.json(path, method: "POST", body: body(id), timeout: 60)
             guard lives[id]?.content === turn else { return .sent }
             sent(id)
@@ -855,13 +935,18 @@ extension AppModel {
                     continue
                 }
                 let read = chatSync.read(id, cached: false)
-                guard let status = try? await api.json("/api/chat/status/\(APIClient.pathSafe(id))"),
-                      let snapshot = ChatSnapshot(status: status, id: id), watching[id] == token,
+                let status: [String: Any]
+                do { status = try await api.json("/api/chat/status/\(APIClient.pathSafe(id))") } catch {
+                    if (error as? APIError)?.status == 404, self.api === api, watching[id] == token, forgotten(id) { return }
+                    continue
+                }
+                guard let snapshot = ChatSnapshot(status: status, id: id), watching[id] == token,
                       lives[id]?.content === live.content, chatSync.acceptsStream(read), chatSync.acceptsHistory(read),
                       !phoneRuns.contains(id), pendingFinish[id] == nil else { continue }
                 if snapshot.generating {
                     applyLive(id, event: snapshot.live, instant: true)
                 } else {
+                    noteFinished(id, snapshot)
                     finish(id, chat: snapshot.chat, error: nil, notify: false)
                 }
             }
@@ -879,9 +964,11 @@ extension AppModel {
         settling[id] = nil
         queued[id] = nil
         outgoing[id] = nil
+        delivered[id] = nil
         posts.removeValue(forKey: id)?.task.cancel()
         contextUsage[id] = nil
         chatMeta[id] = nil
+        overridesLines[id] = nil
         rawChats[id] = nil
         threadCache[id] = nil
         askedHere.remove(id)
@@ -929,15 +1016,29 @@ extension AppModel {
                 presetRevision += 1
                 knowledgeRevision += 1
                 summaryRevision += 1
+                trashRevision += 1
+                // ПК ответил: прежнее «молчит» (`liveComputer`) не в счёт.
+                store.computerSeen = nil
+                // Открытая сессия сверяется сразу, а не после списка. Та, где есть неотправленное, — когда оно уйдёт на ПК.
+                let own = activeChatID.flatMap { store.chats[$0] }?.dirty == true
+                if !own {
+                    Task {
+                        guard self.api === api, phase == .ready else { return }
+                        await loadThread()
+                    }
+                }
                 Task {
                     guard self.api === api, phase == .ready else { return }
-                    await syncPhoneChats()
-                    guard self.api === api, phase == .ready else { return }
-                    await refreshChats()
-                    guard self.api === api, phase == .ready else { return }
+                    if !(await syncPhoneChats()) {
+                        guard self.api === api, phase == .ready else { return }
+                        await refreshChats()
+                    }
+                    guard own, self.api === api, phase == .ready else { return }
                     await loadThread()
                 }
+                Task { await loadFolders() }
                 Task { await loadSettings(); await refreshModels() }
+                Task { await studio.refreshCompletedJobs() }
                 // Открытая студия: пока связи не было, черновик могли поменять на ПК.
                 if screen == .studio { Task { await studio.refreshSettings() } }
             }
@@ -947,7 +1048,7 @@ extension AppModel {
             Task { await logout(forget: false) }
             return
         case "settings_updated":
-            Task { await loadSettings() }
+            receiveSettings(event)
             return
         case "user_profile_updated":
             // Имя или фото поменяли на сайте.
@@ -957,8 +1058,13 @@ extension AppModel {
                 user = decoded
             }
             return
-        case "provider_models_updated", "model_runtime_updated":
+        case "provider_models_updated":
             Task { await refreshModels() }
+            return
+        case "model_runtime_updated":
+            // Событие приходит на каждый этап загрузки, а каталог меняет только последний, как и на сайте.
+            let state = ChatConfig.dict(event["operation"])["state"] as? String
+            if state == nil || state == "completed" || state == "failed" { Task { await refreshModels() } }
             return
         case "chat_trash_updated":
             trashRevision += 1
@@ -986,7 +1092,8 @@ extension AppModel {
             studio.receive(event)
             return
         case "image_completed":
-            if screen == .studio { Task { await studio.refreshCompletedJobs() } }
+            // Точка у вкладки «Студия» гаснет и тогда, когда открыт другой раздел.
+            Task { await studio.refreshCompletedJobs() }
             return
         default:
             break
@@ -1004,13 +1111,7 @@ extension AppModel {
             contextInfos[id] = nil
             if activeChatID == id { summaryRevision += 1 }
         case "chat_deleted":
-            dropPhoneSession(id)
-            unread.remove(id)
-            chats.removeAll { $0.id == id }
-            lives[id] = nil
-            liveRaw[id] = nil
-            threadCache[id] = nil
-            if activeChatID == id { activeChatID = nil }
+            removeSession(id)
         case "stream_start":
             chatSync.change(id)
             if pendingFinish[id] != nil {
@@ -1053,7 +1154,7 @@ extension AppModel {
                 Task {
                     guard activeChatID == id, chatSync.matches(id, history: revision) else { return }
                     if let chat = event["chat"] as? [String: Any], chat["messages"] is [[String: Any]] {
-                        await apply(chat: chat, to: id)
+                        await apply(chat: chat, to: id, metadata: chatSync.metadata(id))
                     } else { await loadThread() }
                 }
             } else {
@@ -1070,7 +1171,11 @@ extension AppModel {
             meetServer(id, title: ChatConfig.text(event["title"]), model: ChatConfig.text(event["model_id"]))
         case "chat_preferences":
             chatSync.metadataChanged(id)
-            if let overrides = event["overrides"] as? [String: Any] { chatMeta[id]?.overrides = overrides }
+            // Свой выбор уже на экране, а неподтверждённый новее пришедшего.
+            guard event["source_tab"] as? String != settingsTab, overridesLines[id] == nil, store.chats[id]?.overridesDirty != true,
+                  let overrides = event["overrides"] as? [String: Any], chatMeta[id] != nil else { break }
+            chatMeta[id]?.overrides = overrides
+            chatMeta[id]?.checked = true
         default:
             break
         }
@@ -1092,8 +1197,9 @@ extension AppModel {
         }
         pendingFinish[id] = nil
         let wasLive = lives[id] != nil
-        // Ответ стоит на месте, пока не придёт сохранённое сообщение (`takeSettled`).
-        if error == nil, id == activeChatID, var done = lives[id] {
+        // Ответ стоит на месте, пока не придёт сохранённое сообщение (`takeSettled`), — и оборванный ошибкой тоже: без него лента
+        // на миг укоротилась бы, и читающего выбросило бы в другое место.
+        if id == activeChatID, var done = lives[id], error == nil || !done.text.isEmpty || !done.reasoning.isEmpty || !done.arts.isEmpty {
             done.isThinking = false
             done.stopping = false
             settling[id] = done
@@ -1107,7 +1213,7 @@ extension AppModel {
         } else if !notify {
             askedHere.remove(id)
         }
-        if let index = chats.firstIndex(where: { $0.id == id }), index != 0, !chats[index].pinned {
+        if let index = chats.firstIndex(where: { $0.id == id }), index != 0 {
             let item = chats.remove(at: index)
             chats.insert(item, at: 0)
         }
@@ -1162,7 +1268,7 @@ extension AppModel {
             let usage = ContextUsage(used: count, capacity: capacity ?? live.content.usage?.capacity ?? contextUsage[id]?.capacity,
                                      estimated: (event["contextEstimated"] as? Bool) != false)
             // Живой счётчик обновляет только собственный индикатор, не словарь всех потоков.
-            if live.content.usage != usage { live.content.usage = usage }
+            live.content.setUsage(usage)
         }
         if (event["is_regenerate"] as? Bool) == true, let target = ChatConfig.text(event["target_message_id"]) {
             live.replacingID = target
@@ -1208,25 +1314,29 @@ extension AppModel {
     /// Шаг меняет только `live.content` (`LiveText`): перерисовывается строка живого ответа, а не лента и поле
     /// ввода. Разметка разбирается с начала предпоследнего блока, длина текста не пересчитывается на каждом шаге.
     private func revealStep() -> Bool {
+        // Едет шторка: разбор и раскладка новых слов попали бы в её кадры. Дольше 0,6 с ответ не ждёт.
+        if DrawerMotion.shared.moving {
+            let since = revealHeld ?? Date()
+            revealHeld = since
+            if Date().timeIntervalSince(since) < 0.6 { return true }
+        } else {
+            revealHeld = nil
+        }
         var more = false
         for (id, raw) in liveRaw {
             guard let live = lives[id] else { continue }
             let content = live.content
             let firstText = content.text.isEmpty && !raw.text.isEmpty
             content.setReasoning(raw.reasoning)
-            if content.text != raw.text {
+            if !LiveText.same(content.text, raw.text) {
                 if id == activeChatID {
                     // Длина полученного текста считается раз на событие сервера, показанного — помнится с прошлого шага.
-                    if content.source != raw.text {
-                        content.source = raw.text
-                        content.sourceCount = raw.text.count
-                    }
-                    let total = content.sourceCount
                     if content.shownCount < 0 { content.shownCount = content.text.count }
+                    content.receive(raw.text)
+                    let total = content.sourceCount
                     let shown = min(content.shownCount, total)
-                    let next = Self.pacedEnd(content, text: raw.text, shown: shown, total: total,
-                                             closing: pendingFinish[id] != nil)
-                    content.show(next == total ? raw.text : String(raw.text.prefix(next)), count: next, parse: true)
+                    let next = Self.pacedEnd(content, shown: shown, total: total, closing: pendingFinish[id] != nil)
+                    content.reveal(next)
                     if next < total { more = true }
                     if next > shown {
                         content.lastReveal = Date()
@@ -1257,6 +1367,17 @@ extension AppModel {
     /// не становятся рывками текста; к концу ответа запас тратится быстрее. Раньше шаг брал долю накопленного:
     /// кусок проносился, а потом вывод стоял до следующего.
     static func pacedEnd(_ content: LiveText, text: String, shown: Int, total: Int, closing: Bool) -> Int {
+        paced(content, shown: shown, total: total, closing: closing) { wordEnd(text, from: $0, total: total) }
+    }
+
+    /// То же для текста, принятого через `LiveText.receive`: знаки считаются от показанного, а не с начала ответа.
+    static func pacedEnd(_ content: LiveText, shown: Int, total: Int, closing: Bool) -> Int {
+        paced(content, shown: shown, total: total, closing: closing) {
+            wordEnd(content.source, from: $0, at: content.index(of: $0), total: total)
+        }
+    }
+
+    private static func paced(_ content: LiveText, shown: Int, total: Int, closing: Bool, word: (Int) -> Int) -> Int {
         let now = Date()
         let step = min(0.1, content.lastStep.map { now.timeIntervalSince($0) } ?? 1.0 / 30)
         content.lastStep = now
@@ -1264,12 +1385,13 @@ extension AppModel {
         let target = streamPace(backlog: backlog, closing: closing)
         // Первые слова ответа — сразу, без разгона.
         content.pace = shown == 0 ? target : content.pace + (target - content.pace) * min(1, step * 6)
-        content.credit = min(content.credit + content.pace * step, 40)
+        // Запас не копится, пока выводить нечего, но быстрый темп помещается в шаг целиком.
+        content.credit = min(content.credit + content.pace * step, max(40, content.pace * step))
         guard backlog > 0, content.credit >= 1 else { return shown }
         var next = min(total, shown + Int(content.credit))
         // Текст выходит словами, а не буквами: край показа не останавливается посреди слова
         // (так выводят Claude и ChatGPT; полслова мигало и читалось как набор на клавиатуре).
-        if next < total { next = wordEnd(text, from: next, total: total) }
+        if next < total { next = word(next) }
         content.credit -= Double(next - shown)
         return next
     }
@@ -1284,9 +1406,10 @@ extension AppModel {
     /// Конец слова, на котором остановился вывод (`offset` — в символах `Character`): показ доходит до пробела или
     /// перевода строки. Длинное «слово» (ссылка, код без пробелов) дальше `limit` знаков не ждём — тогда край
     /// остаётся где был. Слово, которое ещё не дописано сервером, показывается целиком до конца полученного.
-    nonisolated static func wordEnd(_ text: String, from offset: Int, total: Int, limit: Int = 24) -> Int {
+    /// `start` — место `offset` в тексте, если оно уже известно.
+    nonisolated static func wordEnd(_ text: String, from offset: Int, at start: String.Index? = nil, total: Int, limit: Int = 24) -> Int {
         guard offset > 0, offset < total else { return offset }
-        var index = text.index(text.startIndex, offsetBy: offset)
+        var index = start ?? text.index(text.startIndex, offsetBy: offset)
         var position = offset
         while position < total, position - offset < limit {
             if text[index].isWhitespace { return position }

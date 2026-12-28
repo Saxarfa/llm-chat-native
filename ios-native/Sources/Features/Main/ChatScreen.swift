@@ -26,7 +26,6 @@ struct ChatScreen: View {
     @State private var deleting: ChatSummary?
 
     var body: some View {
-        @Bindable var bound = model
         Group {
             if model.activeChatID == nil {
                 // Без прокрутки: приветствие стоит по центру свободного места и вместе с ним
@@ -36,24 +35,24 @@ struct ChatScreen: View {
                     .padding(.horizontal, 24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background {
-                        if snowing && !model.incognitoMode {
-                            FallingSnow().ignoresSafeArea(.container, edges: .top)
+                        let snow = snowing && !model.incognitoMode
+                        ZStack {
+                            if snow {
+                                FallingSnow().ignoresSafeArea(.container, edges: .top).transition(.opacity)
+                            }
                         }
+                        .animation(Theme.appear, value: snow)
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { Keyboard.hide() }
                     .gesture(DragGesture(minimumDistance: 12).onEnded { value in
                         if value.translation.height > 30 { Keyboard.hide() }
                     })
+                    .animation(Theme.appear, value: model.offline)
                     // Части приветствия появляются сами («Восход», `playArrival`), поэтому здесь только проявление.
                     .transition(.opacity)
             } else {
-                MessageFeed()
-                    .environment(\.openURL, OpenURLAction { url in
-                        guard url.scheme == FeedSource.chunkScheme, let id = url.host else { return .systemAction }
-                        chunk = model.source(ofChunk: id)
-                        return .handled
-                    })
+                ChatFeed(chunk: $chunk)
                     .contentShape(Rectangle())
                     .onTapGesture { Keyboard.hide() }
                     // Свой экземпляр ленты на каждый чат: позиция прокрутки не переносится.
@@ -76,12 +75,12 @@ struct ChatScreen: View {
                         .transition(.opacity)
                 }
             }
+            .animation(Theme.appear, value: model.offline)
         }
         .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: model.activeChatID != nil) {
-            // Привязка замыканиями: набор текста перерисовывает только капсулу, а не весь экран.
+            // Текст поля капсула читает сама: прочитанный здесь, он пересчитывал бы весь экран на каждую букву.
             VStack(spacing: 0) {
-                ComposerBar(text: Binding(get: { model.composerText }, set: { model.composerText = $0 }),
-                            focused: $composerFocused, onCost: { costChat = CostChat(id: $0) })
+                ComposerBar(focused: $composerFocused, onCost: { costChat = CostChat(id: $0) })
                     // В новом чате капсула проявляется после логотипа; в открытом чате стоит всегда.
                     // (только при запуске: при переходе из открытого чата капсула уже на экране и не мигает).
                     .opacity(capsuleArrived ? 1 : 0)
@@ -105,23 +104,13 @@ struct ChatScreen: View {
             FeedEntry.lastChat = nil
             if model.preview == nil { playArrival(capsule: false) }
         }
-        .task(id: model.activeChatID) {
-            model.editing = nil
-            await model.loadThread()
-        }
+        // Начатая правка здесь не сбрасывается: экран создаётся заново и при возврате из другого раздела.
+        .task(id: model.activeChatID) { await model.loadThread() }
+        // Кнопки остановки у прежней сессии уже нет.
+        .onChange(of: model.activeChatID) { ReadAloud.shared.stop() }
         // Картинка — поверх экрана (под ней размыт сам чат); видео — отдельным окном с плеером.
-        .overlay {
-            if let item = model.viewer, !item.isVideo {
-                ImageViewer(item: item) { model.viewer = nil }
-                    .id(item.id)
-            }
-        }
-        .fullScreenCover(item: Binding(get: { model.viewer?.isVideo == true ? model.viewer : nil },
-                                       set: { bound.viewer = $0 })) { item in
-            if case .video(_, let url) = item.source {
-                VideoViewer(url: url)
-            }
-        }
+        .overlay { ViewerLayer() }
+        .background { VideoCover() }
         .sheet(isPresented: $showParameters) {
             ModelSettingsSheet()
         }
@@ -195,14 +184,9 @@ struct ChatScreen: View {
             .accessibilityIdentifier("chat.new")
             Menu {
                 Section(chat.title) {
-                    if let share = model.activeContext?.fraction {
-                        Button {
-                            Keyboard.hide()
-                            showContext = true
-                        } label: {
-                            Label("Контекст · \(ContextSheet.percent(share))", icon: "gauge.with.dots.needle.67percent")
-                        }
-                        .accessibilityIdentifier("chat.context")
+                    ContextMenuItem {
+                        Keyboard.hide()
+                        showContext = true
                     }
                 }
                 Button {
@@ -233,6 +217,7 @@ struct ChatScreen: View {
                     .frame(width: 48, height: Theme.headerButton)
                     .contentShape(Rectangle())
             }
+            .modifier(DrawerLock())
             .accessibilityLabel("Ещё")
             .accessibilityIdentifier("chat.more")
         }
@@ -244,7 +229,7 @@ struct ChatScreen: View {
             headerIcon(label: snowing ? "Выключить снег" : "Включить снег", action: {
                 snowing.toggle()
             }) {
-                LineIcon(snowing ? "snowflake" : "snowflake.slash", size: IconSize.tab)
+                IconSwap(snowing ? "snowflake" : "snowflake.slash", size: IconSize.tab)
             }
             .accessibilityIdentifier("chat.snow")
             headerIcon(label: "Инкогнито", action: { model.toggleIncognito() }) {
@@ -259,6 +244,7 @@ struct ChatScreen: View {
     /// Режим «Инкогнито»: светлый круг с призраком, как у Claude; нажатие выходит из режима.
     private var incognitoButton: some View {
         Button {
+            guard !DrawerSwipe.blocksTaps else { return }
             model.toggleIncognito()
         } label: {
             GhostGlyph(lineWidth: 1.6)
@@ -277,6 +263,7 @@ struct ChatScreen: View {
     private func headerIcon<Glyph: View>(label: String, action: @escaping () -> Void,
                                         @ViewBuilder content: () -> Glyph) -> some View {
         Button {
+            guard !DrawerSwipe.blocksTaps else { return }
             Haptics.tap()
             action()
         } label: {
@@ -356,6 +343,64 @@ struct ChatScreen: View {
     }
 }
 
+/// Лента и ссылки на фрагменты базы знаний из ответов. Отдельным видом: действие ссылки не сравнить с прежним, и созданное
+/// в теле экрана оно на каждый его пересчёт заставляло бы сверять окружение всю ленту.
+private struct ChatFeed: View {
+    @Environment(AppModel.self) private var model
+    @Binding var chunk: FeedSource?
+
+    var body: some View {
+        MessageFeed()
+            .environment(\.openURL, OpenURLAction { url in
+                guard url.scheme == FeedSource.chunkScheme, let id = url.host else { return .systemAction }
+                chunk = model.source(ofChunk: id)
+                return .handled
+            })
+    }
+}
+
+/// Открытая картинка. Читает её сам, иначе с началом и концом полёта пересчитывался бы весь экран.
+struct ViewerLayer: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let item = model.viewer, !item.isVideo {
+            ImageViewer(item: item) { model.viewer = nil }
+                .id(item.id)
+        }
+    }
+}
+
+/// Открытое видео — отдельным окном с плеером.
+private struct VideoCover: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Color.clear
+            .fullScreenCover(item: Binding(get: { model.viewer?.isVideo == true ? model.viewer : nil },
+                                           set: { model.viewer = $0 })) { item in
+                if case .video(_, let url) = item.source {
+                    VideoViewer(url: url)
+                }
+            }
+    }
+}
+
+/// «Контекст» в меню сессии. Занятость растёт с каждым куском ответа, поэтому читается здесь, а не в теле экрана.
+private struct ContextMenuItem: View {
+    @Environment(AppModel.self) private var model
+    let open: () -> Void
+
+    var body: some View {
+        if let share = model.activeContext?.fraction {
+            Button(action: open) {
+                Label("Контекст · \(ContextSheet.percent(share))", icon: "gauge.with.dots.needle.67percent")
+            }
+            .accessibilityIdentifier("chat.context")
+        }
+    }
+}
+
 /// Сессия для окна «Стоимость» (`sheet(item:)`).
 struct CostChat: Identifiable {
     let id: String
@@ -401,7 +446,6 @@ private struct GreetingLine: View {
 /// встаёт в очередь.
 struct ComposerBar: View {
     @Environment(AppModel.self) private var model
-    @Binding var text: String
     @Binding var focused: Bool
     let onCost: (String) -> Void
     @State private var showModels = false
@@ -420,9 +464,6 @@ struct ComposerBar: View {
     /// Подпись чипа, замороженная на время окна выбора: под окном смену не видно, поэтому новая
     /// подпись встаёт после его закрытия, с анимацией (`chipMotion`).
     @State private var heldChip: ChipLabel?
-    /// Ошибка неушедшего сообщения, которое вернулось в поле целиком: пока плашка показывает её,
-    /// в плашке есть «Повторить».
-    @State private var retryError: String?
     @State private var showContext = false
     @State private var showModelSettings = false
     @AppStorage("llm_new_year_style") private var snowing = false
@@ -451,12 +492,18 @@ struct ComposerBar: View {
         return [.text, .sourceCode, .json, .xml] + AttachmentPrep.extensions(for: id).sorted().compactMap { UTType(filenameExtension: $0) }
     }
 
+    /// Текст поля. Меняется на каждую букву, поэтому читает его только капсула.
+    private var text: String {
+        get { model.composerText }
+        nonmutating set { model.composerText = newValue }
+    }
+
     private var attachmentProblem: String? {
         model.editing == nil ? AttachmentPrep.problem(model.draftAttachments, model: model.activeModelID) : nil
     }
 
     private var hasText: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (model.editing == nil && !model.draftPastes.isEmpty)
+        text.contains { !$0.isWhitespace } || (model.editing == nil && !model.draftPastes.isEmpty)
     }
 
     private var canSend: Bool {
@@ -510,11 +557,12 @@ struct ComposerBar: View {
     var body: some View {
         let live = model.activeLive
         let expanded = self.expanded
+        let choices: [SlashCommand] = focused && text.first == "/" ? SlashCommand.suggestions(text, from: commands) : []
+        let snow = snowing && !model.incognitoMode
+        let parts = CapsuleParts(busy: model.attachmentsBusy, answering: live != nil, dictating: dictation.active,
+                                 pastes: model.draftPastes.count, editing: model.editing?.id, problem: dictation.problem)
         VStack(spacing: 8) {
-            if focused, text.first == "/" {
-                let choices = SlashCommand.suggestions(text, from: commands)
-                if !choices.isEmpty { CommandMenu(commands: choices, choose: perform) }
-            }
+            if !choices.isEmpty { CommandMenu(commands: choices, choose: perform) }
             if let problem = attachmentProblem {
                 Text(problem)
                     .font(.system(size: TextSize.note))
@@ -532,9 +580,12 @@ struct ComposerBar: View {
             VStack(spacing: 0) {
                 card(live: live, expanded: expanded)
                     .overlay(alignment: .top) {
-                        if snowing && model.activeChatID == nil && !expanded && !model.incognitoMode {
-                            ComposerSnow().allowsHitTesting(false)
+                        ZStack {
+                            if snow && model.activeChatID == nil && !expanded {
+                                ComposerSnow().allowsHitTesting(false).transition(.opacity)
+                            }
                         }
+                        .animation(Theme.appear, value: snow)
                     }
                 if Prices.shown || model.preview == .cost, let chat = model.activeChat, !chat.temporary, !model.offline {
                     SessionCostBadge(chat: chat, open: onCost)
@@ -552,8 +603,10 @@ struct ComposerBar: View {
         .animation(.easeOut(duration: 0.15), value: canSend)
         .animation(.easeOut(duration: 0.18), value: model.sendError)
         .animation(.easeOut(duration: 0.18), value: model.draftAttachments)
-        .animation(Theme.appear, value: text.first == "/")
+        .animation(Theme.appear, value: choices.isEmpty)
         .animation(.easeOut(duration: 0.18), value: model.activeQueue)
+        // Последним: раскрытие и фокус, если меняются в том же такте, идут по своей кривой — она ближе к содержимому.
+        .animation(Theme.appear, value: parts)
         .sheet(isPresented: $showModels, onDismiss: confirmFocus) {
             ModelPickerSheet(height: model.panel.layout.height)
         }
@@ -592,7 +645,8 @@ struct ComposerBar: View {
         .onChange(of: showPhotos) { _, open in if !open { finishTools() } }
         .onChange(of: showFiles) { _, open in if !open { finishTools() } }
         .onChange(of: showCamera) { _, open in if !open { finishTools() } }
-        .photosPicker(isPresented: $showPhotos, selection: $picked, matching: .images)
+        // Без перекодировки в JPEG: снимок всё равно сжимаем сами, а она стоит секунды.
+        .photosPicker(isPresented: $showPhotos, selection: $picked, matching: .images, preferredItemEncoding: .current)
         .fileImporter(isPresented: $showFiles,
                       allowedContentTypes: fileTypes,
                       allowsMultipleSelection: true) { result in
@@ -618,7 +672,11 @@ struct ComposerBar: View {
             if model.preview == .phoneLoading { focused = true }
         }
         .onChange(of: model.draftKey) { _, _ in dictation.stop() }
+        // Ушли в другой раздел: капсулы больше нет, и остановить запись было бы нечем.
+        .onDisappear { dictation.cancel() }
         .onChange(of: model.editing) { _, message in
+            // В поле теперь другой текст. Распознанное уже стоит в своём.
+            dictation.cancel()
             if message != nil { focused = true }
         }
         .onChange(of: picked) { _, items in
@@ -645,7 +703,8 @@ struct ComposerBar: View {
             }
             // Одно и то же поле в обоих видах (меняются только отступы) — фокус не теряется.
             ZStack(alignment: .bottom) {
-                ComposerInput(text: $text, focused: $focused, placeholder: placeholder,
+                ComposerInput(text: Binding(get: { model.composerText }, set: { model.composerText = $0 }),
+                              focused: $focused, placeholder: placeholder,
                               maximumLines: expanded ? 8 : 1, onPaste: model.editing == nil ? { model.draftPastes.append($0) } : nil)
                     .overlay(alignment: .topLeading) {
                         if text.isEmpty {
@@ -663,6 +722,8 @@ struct ComposerBar: View {
                     }
                     // UIKit уже показывает первый символ — подсказка не должна таять поверх него.
                     .animation(nil, value: text.isEmpty)
+                    // Палец ведёт курсор или край выделения, а не шторку. Из пустого поля свайп её по-прежнему открывает.
+                    .background { if focused, !text.isEmpty { TouchMarker() } }
                     // Пока поле не в фокусе, текст подсказки не ловит касания: иначе палец «таскал»
                     // её вверх-вниз (внутренняя прокрутка поля). Нажатие ловит подложка карточки.
                     .allowsHitTesting(focused)
@@ -683,36 +744,33 @@ struct ComposerBar: View {
         .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
     }
 
+    /// Место в ряду кнопок. У «+» и микрофона оно одно и в строке, и в карточке: при раскрытии они едут, а не двоятся.
+    private enum Slot: Hashable {
+        case tool(PanelTool), gap
+    }
+
+    private func slots(_ tools: [PanelTool], expanded: Bool) -> [Slot] {
+        if expanded { return tools.map { .tool($0) } }
+        var row: [Slot] = [.gap]
+        if tools.contains(.attach) { row.insert(.tool(.attach), at: 0) }
+        if tools.contains(.mic) { row.append(.tool(.mic)) }
+        return row
+    }
+
     /// На узкой капсуле оставляем место для остановки и отправки даже с шестью инструментами.
     private func controls(live: AppModel.LiveState?, expanded: Bool) -> some View {
         var tools = model.panel.layout.tools
         // Если панель изменили во время диктовки, кнопка остановки нужна до её завершения.
         if dictation.active && !tools.contains(.mic) { tools.append(.mic) }
         let dense = tools.count > 4 || (live != nil && hasText)
+        // В строке круглая кнопка включает диктовку, в карточке отправляет: это один вид, меняется только значок.
+        let voice = live == nil && !expanded && tools.contains(.mic)
         return HStack(spacing: expanded && dense ? 4 : 8) {
-            if expanded {
-                ForEach(tools, id: \.self) { tool in
-                    switch tool {
-                    case .model:
-                        modelButton
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .transition(.opacity)
-                    case .attach:
-                        if model.editing == nil { attachButton }
-                    case .mic:
-                        if model.editing == nil { micButton }
-                    case .context:
-                        if let share = model.activeContext?.fraction { contextButton(share, compact: dense) }
-                    case .search:
-                        searchMenu
-                    case .reasoning:
-                        if !model.panelLevels(model.activeModelID).isEmpty { levelMenu }
-                    }
+            ForEach(slots(tools, expanded: expanded), id: \.self) { slot in
+                switch slot {
+                case .gap: Spacer(minLength: 4)
+                case .tool(let tool): toolButton(tool, dense: dense)
                 }
-            } else {
-                if tools.contains(.attach) { attachButton }
-                Spacer(minLength: 4)
-                if tools.contains(.mic) { micButton }
             }
             if live != nil {
                 roundAction(symbol: "stop.fill", label: "Остановить ответ", style: .stop,
@@ -724,17 +782,42 @@ struct ComposerBar: View {
                                 active: canSend, action: submit)
                         .transition(.scale.combined(with: .opacity))
                 }
-            } else if !expanded && tools.contains(.mic) {
-                roundAction(symbol: "waveform", label: "Надиктовать сообщение", style: .send,
-                            active: true, action: toggleDictation)
             } else {
-                roundAction(symbol: model.editing == nil ? "arrow.up" : "checkmark",
-                            label: model.editing == nil ? "Отправить" : "Сохранить правку",
-                            style: canSend ? .send : .idle, active: canSend, action: submit)
+                mainAction(voice: voice)
             }
         }
         .padding(.horizontal, expanded ? 8 : 10)
         .padding(.bottom, expanded ? 8 : 10)
+    }
+
+    private func mainAction(voice: Bool) -> some View {
+        let edit = model.editing != nil
+        let symbol: String = voice ? "waveform" : edit ? "checkmark" : "arrow.up"
+        let label: String = voice ? "Надиктовать сообщение" : edit ? "Сохранить правку" : "Отправить"
+        let ready: Bool = voice || canSend
+        return roundAction(symbol: symbol, label: label, style: ready ? .send : .idle, active: ready) {
+            if voice { toggleDictation() } else { submit() }
+        }
+    }
+
+    @ViewBuilder
+    private func toolButton(_ tool: PanelTool, dense: Bool) -> some View {
+        switch tool {
+        case .model:
+            modelButton
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .transition(.opacity)
+        case .attach:
+            if model.editing == nil { attachButton }
+        case .mic:
+            if model.editing == nil { micButton }
+        case .context:
+            ComposerContext(compact: dense, open: openContext)
+        case .search:
+            searchMenu
+        case .reasoning:
+            if !model.panelLevels(model.activeModelID).isEmpty { levelMenu }
+        }
     }
 
     private var searchMenu: some View {
@@ -750,6 +833,7 @@ struct ComposerBar: View {
                 .opacity(model.activeSearchMode == "disabled" ? 0.55 : 1)
         }
         .disabled(model.activeChatID != nil && model.activeChatID.flatMap { model.chatMeta[$0] } == nil)
+        .modifier(DrawerLock())
         .accessibilityIdentifier("composer.search")
     }
 
@@ -768,6 +852,7 @@ struct ComposerBar: View {
         } label: {
             toolIcon("lightbulb", active: !["off", "none"].contains(model.panelLevel))
         }
+        .modifier(DrawerLock())
         .accessibilityIdentifier("composer.reasoning")
     }
 
@@ -780,7 +865,7 @@ struct ComposerBar: View {
 
     /// «Повторить» в плашке — когда в поле снова то же неушедшее сообщение и его можно отправить.
     private func canRetry(_ error: String) -> Bool {
-        retryError == error && canSend && model.activeLive == nil && model.editing == nil
+        model.drafts.unsent == error && canSend && model.activeLive == nil && model.editing == nil
     }
 
     /// Плашка ошибки: касание по ней или крестик прячут её; у неушедшего сообщения есть «Повторить».
@@ -853,6 +938,7 @@ struct ComposerBar: View {
 
     private var attachButton: some View {
         Button {
+            guard !DrawerSwipe.blocksTaps else { return }
             // Карточка ввода держится, пока открыто меню, а после него возвращается клавиатура.
             returnFocus = true
             Keyboard.hide()
@@ -991,6 +1077,7 @@ struct ComposerBar: View {
         // Точка и ход загрузки — всегда настоящие: замораживаются только название и уровень.
         shown.memory = live.memory
         return Button {
+            guard !DrawerSwipe.blocksTaps else { return }
             // Состояние читается текущее (не снятое при отрисовке): капсула уже свернулась —
             // значит, это касание по тающему чипу, и оно должно открыть клавиатуру.
             guard self.expanded else { focused = true; return }
@@ -1012,6 +1099,7 @@ struct ComposerBar: View {
             // Смена не из окна выбора — без анимации: подпись и ширина чипа встают сразу.
             // Из окна выбора подпись отпускает `releaseChip`, когда `chipText` уже не меняется.
             .animation(nil, value: chipText)
+            .animation(Theme.appear, value: shown.memory)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
             .padding(.vertical, -7)
@@ -1056,48 +1144,21 @@ struct ComposerBar: View {
         }
     }
 
-    /// Кружок контекста с процентами: нажатие открывает окно «Контекст».
-    private func contextButton(_ share: Double, compact: Bool) -> some View {
-        Button {
-            guard self.expanded else { focused = true; return }
-            returnFocus = focused
-            Keyboard.hide()
-            Haptics.tap()
-            showContext = true
-        } label: {
-            HStack(spacing: 5) {
-                ContextRing(share: share, spinning: model.activeChatID.flatMap { model.compacting[$0] } != nil)
-                    .frame(width: 20, height: 20)
-                    // Модель предложила заметку и ждёт решения.
-                    .overlay(alignment: .topTrailing) {
-                        if model.activeChatID.flatMap({ model.contextInfos[$0]?.pending.isEmpty }) == false {
-                            Circle().fill(Theme.accent).frame(width: 7, height: 7).offset(x: 2, y: -2)
-                        }
-                    }
-                if !compact {
-                    Text(ContextSheet.percent(share))
-                        .font(.system(size: TextSize.caption).monospacedDigit())
-                        .foregroundStyle(Theme.muted)
-                        .contentTransition(.numericText())
-                        .animation(.easeOut(duration: 0.3), value: share)
-                }
-            }
-            .fixedSize()
-            // Зона нажатия — кружок вместе с процентами, 44 pt по высоте; место в ряду прежнее.
-            .padding(.horizontal, 4)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-            .padding(.horizontal, -4)
-            .padding(.vertical, -4)
-        }
-        .buttonStyle(PressScaleStyle())
-        .accessibilityLabel("Контекст: \(ContextSheet.percent(share))")
-        .accessibilityIdentifier("composer.context")
+    private func openContext() {
+        guard !DrawerSwipe.blocksTaps else { return }
+        guard self.expanded else { focused = true; return }
+        returnFocus = focused
+        Keyboard.hide()
+        Haptics.tap()
+        showContext = true
     }
 
     /// Микрофон: диктовка в поле ввода (речь распознаёт iOS).
     private var micButton: some View {
-        Button(action: toggleDictation) {
+        Button {
+            guard !DrawerSwipe.blocksTaps else { return }
+            toggleDictation()
+        } label: {
             Group {
                 if dictation.active {
                     // Живые столбики голоса — эффект системного символа, у рисунков набора его нет.
@@ -1119,11 +1180,13 @@ struct ComposerBar: View {
     }
 
     private func toggleDictation() {
+        // Замыкания записи держат только модель: с самой капсулой в них диктовка пережила бы уход с экрана.
+        let model = model
+        // Продиктованное идёт туда, где начали говорить: в черновик этой сессии или в эту правку.
+        let place = model.draftKey, edited = model.editing?.id
         Task {
-            let place = model.draftKey
-            await dictation.toggle(current: text) { value in
-                if model.draftKey == place { text = value }
-            }
+            await dictation.toggle(read: { model.draftKey == place && model.editing?.id == edited ? model.composerText : nil },
+                                   write: { model.composerText = $0 })
         }
     }
 
@@ -1135,8 +1198,15 @@ struct ComposerBar: View {
                              action: @escaping () -> Void) -> some View {
         let ink: Color = style == .stop ? Theme.ink : Theme.buttonPrimaryText.opacity(style == .idle ? 0.4 : 1)
         let face: Color = style == .stop ? Theme.capsuleControl : Theme.buttonPrimary
-        return Button(action: action) {
-            LineIcon(symbol, size: style == .stop ? IconSize.badge : IconSize.large, weight: style == .stop ? .bold : .medium)
+        return Button {
+            guard !DrawerSwipe.blocksTaps else { return }
+            action()
+        } label: {
+            ZStack {
+                LineIcon(symbol, size: style == .stop ? IconSize.badge : IconSize.large, weight: style == .stop ? .bold : .medium)
+                    .id(symbol)
+                    .transition(.opacity)
+            }
                 .foregroundStyle(ink)
                 .frame(width: 36, height: 36)
                 .background(face, in: Circle())
@@ -1218,7 +1288,7 @@ struct ComposerBar: View {
             text = ""
             model.draftPastes = []
             model.draftAttachments = []
-            retryError = nil
+            model.drafts.unsent = nil
             // Не ушло — текст и вложения возвращаются в поле, вместе с тем, что успели написать.
             let sent = await model.send(message, attachments: files)
             if !sent {
@@ -1235,9 +1305,64 @@ struct ComposerBar: View {
                                      for: home)
                 model.drafts.setAttachments(files + rest.flatMap(\.attachments) + added, for: home)
                 // «Повторить» отправит то, что в поле, — поэтому только если там одно это сообщение.
-                retryError = whole && home == model.draftKey ? model.sendError : nil
+                model.drafts.unsent = whole && home == model.draftKey ? model.sendError : nil
             }
         }
+    }
+}
+
+/// Перемены капсулы, у которых нет своей кривой. Одним значением: `body` длинный, и ещё пять модификаторов Xcode мог бы не вывести.
+private struct CapsuleParts: Equatable {
+    var busy, answering, dictating: Bool
+    var pastes: Int
+    var editing: String?
+    var problem: String?
+}
+
+/// Кружок контекста с процентами: нажатие открывает окно «Контекст». Занятость читает сам — она растёт с каждым куском
+/// ответа, и вместе с кружком пересчитывалась бы вся капсула.
+private struct ComposerContext: View {
+    @Environment(AppModel.self) private var model
+    let compact: Bool
+    let open: () -> Void
+
+    var body: some View {
+        if let fraction = model.activeContext?.fraction {
+            // Целыми процентами: от тысячных долей анимация кольца начиналась бы заново на каждом куске.
+            button((fraction * 100).rounded() / 100)
+        }
+    }
+
+    private func button(_ share: Double) -> some View {
+        Button(action: open) {
+            HStack(spacing: 5) {
+                ContextRing(share: share, spinning: model.activeChatID.flatMap { model.compacting[$0] } != nil)
+                    .frame(width: 20, height: 20)
+                    // Модель предложила заметку и ждёт решения.
+                    .overlay(alignment: .topTrailing) {
+                        if model.activeChatID.flatMap({ model.contextInfos[$0]?.pending.isEmpty }) == false {
+                            Circle().fill(Theme.accent).frame(width: 7, height: 7).offset(x: 2, y: -2)
+                        }
+                    }
+                if !compact {
+                    Text(ContextSheet.percent(share))
+                        .font(.system(size: TextSize.caption).monospacedDigit())
+                        .foregroundStyle(Theme.muted)
+                        .contentTransition(.numericText())
+                        .animation(.easeOut(duration: 0.3), value: share)
+                }
+            }
+            .fixedSize()
+            // Зона нажатия — кружок вместе с процентами, 44 pt по высоте; место в ряду прежнее.
+            .padding(.horizontal, 4)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .padding(.horizontal, -4)
+            .padding(.vertical, -4)
+        }
+        .buttonStyle(PressScaleStyle())
+        .accessibilityLabel("Контекст: \(ContextSheet.percent(share))")
+        .accessibilityIdentifier("composer.context")
     }
 }
 
@@ -1289,7 +1414,8 @@ private struct ModelChip: View {
 
     var body: some View {
         let loading = label.memory == .loading
-        let progress = loading ? model.phone.loadProgress : 0
+        // У загруженной полоса остаётся полной и гаснет на месте, а не убегает назад.
+        let progress: Double = loading ? model.phone.loadProgress : label.memory == .ready ? 1 : 0
         HStack(spacing: 7) {
             ModelPortrait(modelID: label.modelID, size: 20)
                 .overlay(alignment: .bottomTrailing) {
@@ -1339,6 +1465,7 @@ private struct ModelChip: View {
             .background(Theme.capsuleControl)
             .clipShape(Capsule())
             .animation(.linear(duration: 0.15), value: progress)
+            .animation(.easeOut(duration: 0.2), value: loading)
         }
     }
 

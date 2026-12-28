@@ -14,8 +14,11 @@ struct ContextNotes: View {
 
     let info: CompactInfo
     let locked: Bool
+    let busy: Bool
     /// Изменение состояния: действие сервера и его поля.
     let change: (String, [String: Any]) -> Void
+    /// То же для редактора: возвращает причину отказа.
+    let save: (String, [String: Any]) async -> String?
     @State private var editing: Editing?
 
     var body: some View {
@@ -24,6 +27,7 @@ struct ContextNotes: View {
                 ToggleRow(title: "Предлагать заметки", isOn: info.suggest) { change("suggest_notes", ["value": $0]) }
             }
             .disabled(locked)
+            .allowsHitTesting(!busy)
             if !info.pending.isEmpty {
                 SectionCaption(text: "Предложения модели")
                 ForEach(info.pending) { proposal($0) }
@@ -37,7 +41,7 @@ struct ContextNotes: View {
                         .frame(width: 44, height: 40)
                         .contentShape(Rectangle())
                 }
-                .disabled(locked)
+                .disabled(locked || busy)
                 .accessibilityLabel("Добавить заметку")
             }
             ForEach(info.notes) { note in
@@ -59,9 +63,9 @@ struct ContextNotes: View {
         .sheet(item: $editing) { value in
             switch value {
             case .new:
-                ContextTextEditor(title: "Новая заметка", text: "", limit: 1500) { change("add_note", ["text": $0]) }
+                ContextTextEditor(title: "Новая заметка", text: "", limit: 1500) { await save("add_note", ["text": $0]) }
             case .note(let note):
-                ContextTextEditor(title: "Заметка", text: note.text, limit: 1500) { change("edit_note", ["id": note.id, "text": $0]) }
+                ContextTextEditor(title: "Заметка", text: note.text, limit: 1500) { await save("edit_note", ["id": note.id, "text": $0]) }
             }
         }
     }
@@ -85,7 +89,7 @@ struct ContextNotes: View {
                 Button("Отклонить") { change("delete_note", ["id": note.id]) }
                     .buttonStyle(PillButtonStyle())
             }
-            .disabled(locked)
+            .disabled(locked || busy)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -110,7 +114,7 @@ struct ContextNotes: View {
                     .frame(width: 40, height: 36)
                     .contentShape(Rectangle())
             }
-            .disabled(locked)
+            .disabled(locked || busy)
         }
         .padding(.leading, 16)
         .padding(.trailing, 6)
@@ -119,18 +123,22 @@ struct ContextNotes: View {
     }
 }
 
-/// Правка заметки или выжимки.
+/// Правка заметки или выжимки. Закрывается, только когда ПК её принял: иначе набранное пропало бы.
 struct ContextTextEditor: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
     let limit: Int
-    let onSave: (String) -> Void
+    let onSave: (String) async -> String?
+    private let initial: String
     @State private var draft: String
+    @State private var saving = false
+    @State private var failure: String?
 
-    init(title: String, text: String, limit: Int, onSave: @escaping (String) -> Void) {
+    init(title: String, text: String, limit: Int, onSave: @escaping (String) async -> String?) {
         self.title = title
         self.limit = limit
         self.onSave = onSave
+        initial = text
         _draft = State(initialValue: text)
     }
 
@@ -143,18 +151,30 @@ struct ContextTextEditor: View {
             SheetBar(title: title, subtitle: draft.count > limit ? "Не больше \(limit) символов" : nil, symbol: "xmark", label: "Закрыть",
                      action: { dismiss() }) {
                 CircleIconButton(symbol: "checkmark", label: "Сохранить") {
-                    onSave(draft)
-                    dismiss()
+                    saving = true
+                    Task {
+                        failure = await onSave(draft)
+                        saving = false
+                        if failure == nil { dismiss() }
+                    }
                 }
-                .disabled(!ready)
+                .disabled(!ready || saving)
+            }
+            if let failure {
+                SettingsNote(text: failure, symbol: "exclamationmark.triangle")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
             }
             TextEditor(text: $draft)
+                .disabled(saving)
                 .font(.system(size: TextSize.reading))
                 .foregroundStyle(Theme.ink)
                 .scrollContentBackground(.hidden)
                 .padding(.horizontal, 16)
         }
         .background(Theme.sheet.ignoresSafeArea())
+        .interactiveDismissDisabled(saving || draft != initial)
         .presentationDetents([.medium, .large])
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(Radius.panel)

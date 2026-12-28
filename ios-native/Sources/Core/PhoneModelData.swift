@@ -396,24 +396,20 @@ enum ThinkSplitter {
         return rest.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let close = Needle("</think>")
+
+    /// Живой ответ делится заново на каждый показ, поэтому метка ищется по байтам.
     private static func splitTags(_ raw: String) -> (reasoning: String, text: String) {
-        var body = raw
-        let trimmed = body.drop { $0.isWhitespace }
-        guard trimmed.hasPrefix("<think>") else {
-            // Шаблон Qwen сам открывает размышление — в выводе остаётся только закрывающий тег.
-            if let close = body.range(of: "</think>") {
-                return (String(body[..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines),
-                        String(body[close.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines))
-            }
-            return ("", raw)
+        let trimmed = raw.drop { $0.isWhitespace }
+        let opened = trimmed.hasPrefix("<think>")
+        let body = opened ? String(trimmed.dropFirst("<think>".count)) : raw
+        guard let end = body.place(of: close) else {
+            // Открыто и не закрыто — размышление ещё идёт.
+            return opened ? (body.trimmingCharacters(in: .whitespacesAndNewlines), "") : ("", raw)
         }
-        body = String(trimmed.dropFirst("<think>".count))
-        if let close = body.range(of: "</think>") {
-            return (String(body[..<close.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines),
-                    String(body[close.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        // Размышление ещё идёт.
-        return (body.trimmingCharacters(in: .whitespacesAndNewlines), "")
+        // Шаблон Qwen сам открывает размышление — в выводе остаётся только закрывающий тег.
+        return (body[..<end].trimmingCharacters(in: .whitespacesAndNewlines),
+                body[body.utf8.index(end, offsetBy: close.bytes.count)...].trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }
 

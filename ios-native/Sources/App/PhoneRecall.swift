@@ -53,7 +53,9 @@ extension AppModel {
         guard !Task.isCancelled, let fact = answer.flatMap({ PhoneFacts.clean($0) }) ?? PhoneFacts.fallback(question) else { return PhoneFindings() }
         var event = PhoneToolEvent("remember_memory").done(results: 1)
         event["fact"] = fact
-        if !offline, let api {
+        let computer = await liveComputer()
+        guard !Task.isCancelled else { return PhoneFindings() }
+        if let api = computer {
             do {
                 _ = try await api.json("/api/memory", method: "POST", body: ["text": fact, "scope": ""])
                 Task { await refreshPhoneMemory() }
@@ -83,9 +85,11 @@ extension AppModel {
             return PhoneFindings(blocks: ["Служебно: подходящего факта в памяти нет, ничего не удалено. Скажи об этом."])
         }
         let fact = facts[number - 1]
+        let computer = await liveComputer()
+        guard !Task.isCancelled else { return PhoneFindings() }
         if store.forgetUnsent(fact) {
             // На ПК этого факта ещё нет.
-        } else if !offline, api != nil {
+        } else if computer != nil {
             do {
                 try await deleteMemory(fact)
                 Task { await refreshPhoneMemory() }
@@ -104,7 +108,7 @@ extension AppModel {
     /// Служебный вопрос модели посреди разговора: его начало в памяти остаётся. `nil` — не ответила.
     func askAside(_ id: String, model: String, upTo end: Int, request: String, maxTokens: Int, grammar: String) async -> String? {
         var prompt = phonePrompt(id, model: model, upTo: end)
-        guard prompt.images.isEmpty else { return nil }
+        guard !prompt.pictured else { return nil }
         prompt.messages.append((role: "user", content: request))
         // Два вопроса подряд понимают не все шаблоны: задание дописывается к последнему.
         if prompt.messages.count > 1, prompt.messages[prompt.messages.count - 2].role == "user" {
@@ -120,10 +124,10 @@ extension AppModel {
     // MARK: - Базы знаний
 
     /// Отрывки из подключённых баз: ищет ПК. `first` — с какого номера идут источники.
-    func knowledgeForPhone(_ id: String, question: String, upTo end: Int, free: Int) async -> PhoneFindings {
+    func knowledgeForPhone(_ id: String, question: String, upTo end: Int, free: PhoneRoom) async -> PhoneFindings {
         let selection = KnowledgeSelection(chatMeta[id]?.overrides["knowledge"])
         guard selection.enabled, !selection.collections.isEmpty, preview == nil, store.chats[id]?.isTemporary != true else { return PhoneFindings() }
-        guard !offline, let api else {
+        guard let api = await liveComputer() else {
             return PhoneFindings(blocks: ["Базы знаний пользователя сейчас недоступны: нет связи с ПК. Если вопрос про них, скажи об этом"
                                           + (selection.strict ? " и не отвечай по памяти." : ".")])
         }
@@ -137,7 +141,9 @@ extension AppModel {
             let json = try await api.json("/api/knowledge/search", method: "POST",
                                           body: ["query": query, "collections": selection.collections], timeout: 45)
             let found = ((json["results"] as? [[String: Any]]) ?? []).compactMap(KnowledgeHit.init(json:))
-            let hits = KnowledgeHit.trim(found, budget: max(400, min(2500, free * 40 / 100)))
+            let room = found.isEmpty ? 0 : await free.tokens()
+            guard !Task.isCancelled else { return PhoneFindings() }
+            let hits = KnowledgeHit.trim(found, budget: max(400, min(2500, room * 40 / 100)))
             guard !hits.isEmpty else {
                 return PhoneFindings(blocks: ["В подключённых базах знаний ничего подходящего не нашлось."
                                               + (selection.strict ? " Скажи об этом и не отвечай по памяти." : "")],

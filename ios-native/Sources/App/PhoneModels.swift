@@ -49,8 +49,14 @@ final class PhoneModels {
         didSet {
             let active = downloads.values.contains { !$0.isFailed }
             if active != hasActiveDownloads { hasActiveDownloads = active }
+            let keys = downloads.keys.sorted()
+            if keys != downloadKeys { downloadKeys = keys }
         }
     }
+    /// Какие загрузки есть — для окон: сами `downloads` меняются четыре раза в секунду.
+    private(set) var downloadKeys: [String] = []
+    /// Файл, который сейчас копируется из «Файлов».
+    private(set) var importing: String?
     /// Идёт хотя бы одна загрузка (упавшая не считается). Для шторки: она перерисовывается, только когда
     /// загрузки начались или кончились, а не на каждый кусок файла (аудит 20.11.2026).
     private(set) var hasActiveDownloads = false
@@ -81,8 +87,8 @@ final class PhoneModels {
     var generating: Bool { running > 0 }
     /// Какая модель отвечает: пока это не кончится, другую не загрузить.
     @ObservationIgnored private var runningFile: String?
-    /// Загрузку отменили, но движок её ещё не начал.
-    @ObservationIgnored private var loadCancelled = false
+    /// Пока читается заголовок, выбор пользователя может измениться.
+    @ObservationIgnored private var preloadToken: UUID?
     var notice: String?
     /// Сведения из заголовков файлов (шаблон, рассуждения, обучающий контекст).
     var infos: [String: GGUFInfo] = [:]
@@ -122,7 +128,7 @@ final class PhoneModels {
     @ObservationIgnored private var loadedKey = ""
     @ObservationIgnored private var loadTask: Task<Void, Error>?
     /// Модель уходит из памяти: новая загрузка ждёт, иначе замер памяти «до загрузки» был бы неверным.
-    @ObservationIgnored private var unloading = false
+    @ObservationIgnored private var unloadTask: Task<Void, Never>?
     @ObservationIgnored private var keepTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundToken = UIBackgroundTaskIdentifier.invalid
     /// Сколько приложение могло занять, когда модели в памяти не было.
@@ -167,7 +173,8 @@ final class PhoneModels {
         reloadInstalled()
         checkGuard()
         DownloadCenter.shared.owner = self
-        DownloadCenter.shared.reattach()
+        // Без начатых загрузок обращаться к системной службе незачем: каждая записана в `pending` ещё до старта.
+        if !pending.isEmpty { DownloadCenter.shared.reattach() }
         Task { await restoreDownloads() }
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
@@ -224,7 +231,8 @@ final class PhoneModels {
     /// Список сверяется с папкой: файлы без записи добавляются, записи без файлов убираются. Модель из частей —
     /// одна запись по первой части, если на месте все.
     func reloadInstalled() {
-        var list = (try? JSONDecoder().decode([PhoneModel].self, from: Data(contentsOf: Self.indexURL))) ?? []
+        let written = (try? JSONDecoder().decode([PhoneModel].self, from: Data(contentsOf: Self.indexURL))) ?? []
+        var list = written
         let names = Set((try? FileManager.default.contentsOfDirectory(atPath: Self.folder.path)) ?? [])
         // Файлы начатых загрузок моделью ещё не считаются: их сперва надо докачать и сверить.
         let unfinished = Set(pending.values.flatMap { $0.parts.map(\.file) })
@@ -246,7 +254,7 @@ final class PhoneModels {
         for name in projectors where !visionModels.contains(name) && pending[name] == nil && pending[Self.visionKey(for: name)] == nil {
             try? FileManager.default.removeItem(at: Self.visionPath(for: name))
         }
-        saveIndex()
+        if installed != written { saveIndex() }
     }
 
     nonisolated private static func modelSize(_ file: String) -> Int64 {
@@ -497,6 +505,7 @@ final class PhoneModels {
             URLQueryItem(name: "limit", value: "40"),
         ] + (text.isEmpty ? [] : [URLQueryItem(name: "search", value: text)])
         searching = true
+        searchError = nil
         defer { searching = false }
         do {
             let (data, response) = try await URLSession.shared.data(for: hfRequest(components.url!))
@@ -505,7 +514,7 @@ final class PhoneModels {
             guard query.trimmingCharacters(in: .whitespacesAndNewlines) == text else { return }
             results = list.compactMap(HFRepo.init(json:))
             searchError = results.isEmpty ? "Ничего не нашлось. Попробуйте другое название." : nil
-        } catch is CancellationError {
+        } catch where Self.wasCancelled(error) {
         } catch {
             searchError = (error as? PhoneEngineError)?.message ?? "Hugging Face недоступен. Проверьте интернет."
         }
@@ -518,6 +527,7 @@ final class PhoneModels {
         }
         let path = repo.split(separator: "/").map { String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }.joined(separator: "/")
         guard let url = URL(string: "https://huggingface.co/api/models/\(path)/tree/main?recursive=true") else { return }
+        filesError[repo] = nil
         do {
             let (data, response) = try await URLSession.shared.data(for: hfRequest(url))
             try Self.check(response, data: data)
@@ -526,10 +536,15 @@ final class PhoneModels {
             projectors[repo] = HFFile.projectors(tree)
             files[repo] = list
             filesError[repo] = list.isEmpty ? "В репозитории нет файлов GGUF, которые можно скачать на телефон." : nil
-        } catch is CancellationError {
+        } catch where Self.wasCancelled(error) {
         } catch {
             filesError[repo] = (error as? PhoneEngineError)?.message ?? "Не удалось получить список файлов."
         }
+    }
+
+    /// Ушли со страницы раньше ответа: это не сбой. `URLSession` сообщает об отмене своей ошибкой.
+    private static func wasCancelled(_ error: Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled
     }
 
     private static func check(_ response: URLResponse, data: Data) throws {
@@ -867,19 +882,39 @@ final class PhoneModels {
 
     // MARK: - Добавление и удаление
 
-    /// Файл из «Файлов»: копируется в папку моделей.
-    func importFile(_ source: URL) {
-        let scoped = source.startAccessingSecurityScopedResource()
-        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+    /// Файл из «Файлов»: копируется в папку моделей. С флешки или из облака это минуты, поэтому копия пишется в стороне и
+    /// встаёт на место готовой: сорвётся — прежняя модель с тем же именем останется.
+    func importFile(_ source: URL) async {
         let name = source.lastPathComponent
         guard name.lowercased().hasSuffix(".gguf") else {
             notice = "Нужен файл модели в формате GGUF."
             return
         }
+        guard importing == nil else { return }
+        importing = name
+        defer { importing = nil }
         let target = Self.path(of: name)
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gguf")
         do {
-            if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
-            try FileManager.default.copyItem(at: source, to: target)
+            try await Task.detached(priority: .userInitiated) {
+                let scoped = source.startAccessingSecurityScopedResource()
+                defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+                do {
+                    try FileManager.default.copyItem(at: source, to: copy)
+                } catch {
+                    try? FileManager.default.removeItem(at: copy)
+                    throw error
+                }
+            }.value
+            // Под этим именем в памяти ещё прежние веса.
+            if [loadedFile, loadingFile].compactMap({ $0 }).contains(where: { PhoneSplit.names($0).contains(name) }) { await unload() }
+            do {
+                if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
+                try FileManager.default.moveItem(at: copy, to: target)
+            } catch {
+                try? FileManager.default.removeItem(at: copy)
+                throw error
+            }
             if let part = PhoneSplit.parse(name), part.count > 1 {
                 // Часть модели: запись появится, когда добавят все.
                 reloadInstalled()
@@ -901,7 +936,8 @@ final class PhoneModels {
     func delete(_ model: PhoneModel) async {
         if loadedFile == model.file || loadingFile == model.file { await unload() }
         if !isPreview {
-            for name in PhoneSplit.names(model.file) { try? FileManager.default.removeItem(at: Self.path(of: name)) }
+            let files = PhoneSplit.names(model.file).map { Self.path(of: $0) }
+            await Task.detached(priority: .userInitiated) { for url in files { try? FileManager.default.removeItem(at: url) } }.value
         }
         dropVision(model.file)
         installed.removeAll { $0.file == model.file }
@@ -916,30 +952,41 @@ final class PhoneModels {
     // MARK: - Загрузка и выгрузка
 
     func unload() async {
+        preloadToken = nil
         if isPreview {
             loadedFile = nil
             contextSize = 0
             return
         }
-        guard loadedFile != nil || loadTask != nil else { return }
+        guard loadedFile != nil || loadTask != nil else {
+            await unloadTask?.value
+            return
+        }
         keepTask?.cancel()
         runner.cancelBackground()
         cancelLoad()
-        if let task = loadTask { _ = try? await task.value }
+        let previous = loadTask
+        let leaving = unloadTask
         // Сразу, а не после выгрузки: вопрос в эту долю секунды посчитал бы, что модель ещё в памяти.
         loadedFile = nil
         loadedKey = ""
         loadedCache = nil
         contextSize = 0
-        unloading = true
-        await runner.unload()
-        unloading = false
-        clearGuard()
+        let task = Task {
+            await leaving?.value
+            if let previous { _ = try? await previous.value }
+            await runner.unload()
+            clearGuard()
+        }
+        unloadTask = task
+        await task.value
+        if unloadTask == task { unloadTask = nil }
     }
 
     /// Отменяет идущую загрузку: вопрос, который её ждал, вернётся в поле.
     func cancelLoad() {
-        loadCancelled = true
+        preloadToken = nil
+        loadTask?.cancel()
         runner.cancelLoad()
     }
 
@@ -951,20 +998,33 @@ final class PhoneModels {
             contextSize = Self.autoContexts[1]
             return
         }
-        while unloading { try? await Task.sleep(for: .milliseconds(20)) }
+        preloadToken = nil
+        guard !Task.isCancelled else { throw PhoneLoadCancelled() }
         rearm()
-        if let task = loadTask {
-            if loadingFile == file { return try await task.value }
-            // Загружалась другая модель — в памяти всегда одна.
-            cancelLoad()
-            _ = try? await task.value
+        if loadTask == nil, unloadTask == nil, loadedFile == file, loadedKey == key(file) { return }
+        try await scheduleLoad(file, inspect: { await self.loadInfo(file) }) {
+            let wanted = self.key(file)
+            if self.loadedFile == file, self.loadedKey == wanted { return }
+            try await self.performLoad(file, key: wanted)
         }
-        await loadInfo(file)
-        let wanted = key(file)
-        if loadedFile == file, loadedKey == wanted { return }
-        if let task = loadTask, loadingFile == file { return try await task.value }
-        loadCancelled = false
-        let task = Task { try await self.performLoad(file, key: wanted) }
+    }
+
+    /// Занимаем место до первого ожидания. Повторный запрос ждёт ту же задачу,
+    /// смена модели отменяет предыдущую, даже если движок ещё не видел её файл.
+    func scheduleLoad(_ file: String, inspect: @escaping @MainActor () async -> Void,
+                      start: @escaping @MainActor () async throws -> Void) async throws {
+        let previous = loadTask
+        if let previous, loadingFile == file, !previous.isCancelled { return try await previous.value }
+        if previous != nil { cancelLoad() }
+        let leaving = unloadTask
+        let task = Task {
+            if let previous { _ = try? await previous.value }
+            await leaving?.value
+            guard !Task.isCancelled else { throw PhoneLoadCancelled() }
+            await inspect()
+            guard !Task.isCancelled else { throw PhoneLoadCancelled() }
+            try await start()
+        }
         loadTask = task
         loadingFile = file
         loadProgress = 0
@@ -991,7 +1051,7 @@ final class PhoneModels {
             contextSize = 0
         }
         // Пока уходила прежняя, загрузку могли отменить.
-        if loadCancelled { throw PhoneLoadCancelled() }
+        if Task.isCancelled { throw PhoneLoadCancelled() }
         let fresh = loadedFile == nil
         let before = PhoneMemoryProbe.sample()
         if fresh { idleAvailable = before.available }
@@ -1012,7 +1072,7 @@ final class PhoneModels {
                     if self?.loadingFile == file { self?.loadProgress = percent }
                 }
             }
-            if loadCancelled {
+            if Task.isCancelled {
                 await runner.unload()
                 throw PhoneLoadCancelled()
             }
@@ -1038,6 +1098,7 @@ final class PhoneModels {
 
     /// Загружает модель заранее: её выбрали или в её сессии поставили курсор. Ошибку покажет отправка.
     func preload(_ model: String) {
+        preloadToken = nil
         guard preloadEnabled, PhoneModelID.isPhone(model), !isPreview else { return }
         let file = PhoneModelID.file(of: model)
         let device = ProcessInfo.processInfo
@@ -1045,10 +1106,17 @@ final class PhoneModels {
         guard !device.isLowPowerModeEnabled, device.thermalState == .nominal || device.thermalState == .fair,
               loadTask == nil, !generating, checking == nil, let item = installed.first(where: { $0.file == file }),
               loadedFile != file || loadedKey != key(file), UIApplication.shared.applicationState == .active else { return }
+        let token = UUID()
+        preloadToken = token
         Task {
+            // Поле ввода и окно выбора в это время ещё движутся: чтение гигабайтов и смена вида чипа — после них.
+            try? await Task.sleep(for: .milliseconds(450))
+            guard preloadToken == token else { return }
             await loadInfo(file)
             // Не помещается — сама не грузится: вылет из-за одного касания поля хуже ожидания.
-            guard outlook(item).fit != .tooBig else { return }
+            guard preloadToken == token, preloadEnabled, loadTask == nil, unloadTask == nil,
+                  !generating, checking == nil, UIApplication.shared.applicationState == .active,
+                  outlook(item).fit != .tooBig else { return }
             try? await ensureLoaded(file)
         }
     }
@@ -1081,6 +1149,8 @@ final class PhoneModels {
     private func becameActive() {
         if let guarded { UserDefaults.standard.set(guarded, forKey: Self.guardKey) }
         runner.resume()
+        // Вернулись раньше, чем движок уложил память: следующий уход в фон должен начать это заново.
+        endBackground()
         rearm()
     }
 
@@ -1090,13 +1160,17 @@ final class PhoneModels {
         UserDefaults.standard.removeObject(forKey: Self.guardKey)
         app?.savePartialAnswers()
         app?.drafts.flush()
+        app?.store.flush()
         guard loadedFile != nil || loadTask != nil, backgroundToken == .invalid else { return }
-        backgroundToken = UIApplication.shared.beginBackgroundTask(withName: "phone.state") { [weak self] in
+        let token = UIApplication.shared.beginBackgroundTask(withName: "phone.state") { [weak self] in
             MainActor.assumeIsolated { self?.endBackground() }
         }
+        backgroundToken = token
         Task {
             await runner.suspend()
-            endBackground()
+            // Прерванный ответ записан уже после ухода в фон.
+            await app?.store.settled()
+            if backgroundToken == token { endBackground() }
         }
     }
 
@@ -1112,7 +1186,11 @@ final class PhoneModels {
         warnings = now.timeIntervalSince(lastWarning) < 60 ? warnings + 1 : 1
         lastWarning = now
         ImageStore.dropImages()
-        app?.trimCaches()
+        // Обычная уборка оставляет двадцать последних сессий — здесь нужна только открытая.
+        if let app {
+            app.recentChatIDs = Array(app.recentChatIDs.suffix(1))
+            app.trimCaches()
+        }
         let left = PhoneMemoryProbe.available()
         guard !generating, !loading, warnings > 1 || (left > 0 && left < 400_000_000) else { return }
         Task { await unload() }
@@ -1120,12 +1198,14 @@ final class PhoneModels {
 
     // MARK: - Ответ
 
+    private func engineSession(_ id: String) -> String { app?.store.engineSession(id) ?? id }
+
     /// Ответ модели кусками текста. В режиме снимков — заготовленный текст.
     func stream(session: String, messages: [(role: String, content: String)], images: [Data] = [], sampling: PhoneSampling,
                 background: Bool = false,
                 stats: @escaping @Sendable (PhoneRunStats) -> Void) -> AsyncThrowingStream<String, Error> {
         if isPreview { return Self.previewStream() }
-        return runner.stream(session: session, messages: messages, images: images, sampling: sampling,
+        return runner.stream(session: engineSession(session), messages: messages, images: images, sampling: sampling,
                              background: background, stats: stats)
     }
 
@@ -1137,7 +1217,7 @@ final class PhoneModels {
         let box = StatsBox()
         var text = ""
         do {
-            for try await piece in runner.stream(session: session, messages: messages, sampling: sampling, background: background,
+            for try await piece in runner.stream(session: engineSession(session), messages: messages, sampling: sampling, background: background,
                                                  stats: { box.set($0) }) {
                 text += piece
             }
@@ -1159,7 +1239,7 @@ final class PhoneModels {
     /// Читает новое начало переписки заранее: следующий ответ начнётся без паузы.
     func prime(_ session: String, messages: [(role: String, content: String)], thinking: Bool) async {
         guard idleReady else { return }
-        await runner.prime(session: session, messages: messages, thinking: thinking)
+        await runner.prime(session: engineSession(session), messages: messages, thinking: thinking)
     }
 
     func cancelBackground() {
@@ -1189,7 +1269,7 @@ final class PhoneModels {
     }
 
     func cancel(_ session: String? = nil) {
-        runner.cancel(session)
+        runner.cancel(session.map(engineSession))
     }
 
     /// Сколько токенов займёт переписка. `nil` — модель не в памяти или занята (`busy` — считать и тогда). `session` — чей это
@@ -1197,23 +1277,23 @@ final class PhoneModels {
     func count(_ file: String, session: String? = nil, messages: [(role: String, content: String)], thinking: Bool,
                busy: Bool = false) async -> Int? {
         guard !isPreview, loadedFile == file, !loading, busy || !generating else { return nil }
-        return await runner.count(session: session, messages: messages, thinking: thinking)
+        return await runner.count(session: session.map(engineSession), messages: messages, thinking: thinking)
     }
 
     /// Сколько токенов в каждом из текстов — словарём загруженной модели.
     func count(_ file: String, session: String? = nil, texts: [String]) async -> [Int]? {
         guard !isPreview, loadedFile == file, !loading else { return nil }
-        return await runner.count(session: session, texts: texts)
+        return await runner.count(session: session.map(engineSession), texts: texts)
     }
 
     /// Память удалённой сессии больше не нужна.
     func forget(_ session: String) {
-        runner.discard(session)
+        runner.discard(engineSession(session))
     }
 
     /// Сессия теперь под другим именем.
     func rename(_ old: String, to new: String) {
-        runner.rename(old, to: new)
+        runner.rename(engineSession(old), to: engineSession(new))
     }
 
     private static func previewStream() -> AsyncThrowingStream<String, Error> {

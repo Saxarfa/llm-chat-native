@@ -691,17 +691,8 @@ final class LlamaRunner: @unchecked Sendable {
 
     // MARK: - Память переписки в файле
 
-    private static func stateName(_ session: String) -> String {
-        var name = ""
-        for scalar in session.unicodeScalars {
-            let fits = CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
-            name.unicodeScalars.append(fits ? scalar : "_")
-        }
-        return name
-    }
-
     private func stateURL(_ session: String, _ kind: String) -> URL {
-        folder.appendingPathComponent(Self.stateName(session) + "." + kind)
+        folder.appendingPathComponent(PhoneStateFiles.name(session) + "." + kind)
     }
 
     /// Убирает файлы памяти сессии (её удалили); без имени — всех сессий.
@@ -710,8 +701,9 @@ final class LlamaRunner: @unchecked Sendable {
             try? FileManager.default.removeItem(at: folder)
             return
         }
+        let name = PhoneStateFiles.name(session)
         for kind in ["json", "kv", "mtp", "snap"] {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(stateName(session) + "." + kind))
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name + "." + kind))
         }
     }
 
@@ -790,7 +782,7 @@ final class LlamaRunner: @unchecked Sendable {
         }
         cached = Array(tokens.prefix(count))
         pendingAt = -1
-        let resumable = (try? Data(contentsOf: stateURL(id, "snap"))).map { unpackSnapshots($0) } ?? false
+        let resumable = (try? Data(contentsOf: stateURL(id, "snap"), options: .mappedIfSafe)).map { unpackSnapshots($0) } ?? false
         if let draft, state.draftTokens == count, resumable {
             var none = [llama_token](repeating: 0, count: 1)
             var ignored = 0
@@ -806,29 +798,40 @@ final class LlamaRunner: @unchecked Sendable {
     }
 
     /// Память ответа с картинками на время фона: токенов у картинок нет, заново её не прочитать.
-    private static let picturesName = "pictures"
+    private var picturesURL: URL { folder.appendingPathComponent("pictures.kv") }
 
     private func savePictures() {
+        try? FileManager.default.removeItem(at: picturesURL)
         guard let context, !broken else { return }
         llama_synchronize(context)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let none: [llama_token] = [0]
-        _ = llama_state_seq_save_file(context, stateURL(Self.picturesName, "kv").path, 0, none, 0)
+        if llama_state_seq_save_file(context, picturesURL.path, 0, none, 0) == 0 {
+            try? FileManager.default.removeItem(at: picturesURL)
+        }
     }
 
     private func loadPictures() -> Bool {
+        defer { try? FileManager.default.removeItem(at: picturesURL) }
         guard let context else { return false }
-        defer { Self.removeStates(Self.picturesName, folder: folder) }
         forget()
         var none = [llama_token](repeating: 0, count: 1)
         var ignored = 0
-        return llama_state_seq_load_file(context, stateURL(Self.picturesName, "kv").path, 0, &none, 1, &ignored) > 0
+        return llama_state_seq_load_file(context, picturesURL.path, 0, &none, 1, &ignored) > 0
     }
 
     /// Файлы без описания: приложение закрыли посреди записи или посреди ответа по картинке. Прочитать их нельзя.
     private func sweepStates() {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        let whole = Set(files.filter { $0.pathExtension == "json" }.map { $0.deletingPathExtension().lastPathComponent })
+        var whole = Set<String>()
+        for url in files where url.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: url),
+                  let state = try? JSONDecoder().decode(SavedState.self, from: data) else { continue }
+            let name = url.deletingPathExtension().lastPathComponent
+            // Старые неоднозначные ключи нельзя использовать даже для удаления другой сессии.
+            if name == PhoneStateFiles.name(state.session) { whole.insert(name) }
+            else { try? FileManager.default.removeItem(at: url) }
+        }
         for file in files where ["kv", "mtp", "snap"].contains(file.pathExtension)
             && !whole.contains(file.deletingPathExtension().lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
@@ -851,6 +854,8 @@ final class LlamaRunner: @unchecked Sendable {
         func put(_ value: Int) { withUnsafeBytes(of: Int64(value).littleEndian) { data.append(contentsOf: $0) } }
         let tail = Snapshot(tokens: cached.count, data: [], pending: pendingAt == cached.count ? pending : [])
         let all = snapshots + [tail]
+        // Снимков бывает на сотню мегабайт: растущий буфер занимал бы вдвое больше.
+        data.reserveCapacity(all.reduce(8) { $0 + 24 + $1.data.count + $1.pending.count * MemoryLayout<Float>.size })
         put(all.count)
         for item in all {
             put(item.tokens)
@@ -863,10 +868,9 @@ final class LlamaRunner: @unchecked Sendable {
     }
 
     /// `true` — вместе со снимками прочитано состояние для головы MTP.
-    private func unpackSnapshots(_ raw: Data) -> Bool {
-        let data = [UInt8](raw)
+    private func unpackSnapshots(_ data: Data) -> Bool {
         var offset = 0
-        func take(_ count: Int) -> ArraySlice<UInt8>? {
+        func take(_ count: Int) -> Data? {
             guard count >= 0, count <= data.count - offset else { return nil }
             defer { offset += count }
             return data[offset..<(offset + count)]
@@ -1078,8 +1082,12 @@ final class LlamaRunner: @unchecked Sendable {
 
     /// Следующий токен по вероятностям места `index` последнего пакета. `nil` — шаг не посчитался или грамматике
     /// не подходит ни один токен.
-    private func sample(_ picker: Picker, _ index: Int32) -> llama_token? {
-        guard settled(), let context, let vocab else { return nil }
+    private func sample(_ picker: Picker, _ index: Int32) -> llama_token? { settled() ? choose(picker, index) : nil }
+
+    /// То же после `settled`: второй раз сбой тут не спрашивают. Пришедший между двумя вопросами обрывал ответ молча, а так он
+    /// повторит следующий шаг.
+    private func choose(_ picker: Picker, _ index: Int32) -> llama_token? {
+        guard let context, let vocab else { return nil }
         picker.follow(vocab)
         guard let grammar = picker.grammar else { return llama_sampler_sample(picker.chain, context, index) }
         guard let logits = llama_get_logits_ith(context, index) else { return nil }
@@ -1121,7 +1129,7 @@ final class LlamaRunner: @unchecked Sendable {
         for _ in 0..<3 {
             let mark = locked { marks }
             if decode([token], at: cached.count, outputs: 1) == 0, settled() {
-                guard let next = sample(picker, -1) else { return nil }
+                guard let next = choose(picker, -1) else { return nil }
                 cached.append(token)
                 return next
             }

@@ -59,17 +59,18 @@ extension AppModel {
         guard offline else { return true }
         guard preview == nil, let api else { return false }
         do {
-            let auth = try await api.me(known: user)
+            let auth = try await api.me(known: user, timeout: 8)
             // Ответа ждали и цикл, и возвращение в приложение: связь восстанавливает первый.
             guard offline, phase == .ready, self.api === api else { return true }
             reconnectTask?.cancel()
             reconnectTask = nil
             offline = false
+            store.computerSeen = nil
             accept(auth)
             await refreshChats()
             guard self.api === api, phase == .ready else { return true }
             startSession()
-            if let id = activeChatID { threadCache[id] = nil }
+            // Показанная лента остаётся на месте, пока ПК её сверяет.
             await loadThread()
             return true
         } catch let error as APIError where error.status == 401 {
@@ -100,7 +101,7 @@ extension AppModel {
         let chosen = chat.flatMap { $0.modelID.isEmpty ? nil : $0.modelID }
         let title = chat?.title ?? entry.title ?? old?.title ?? "Новая сессия"
         let used = model ?? chosen ?? old?.model ?? ""
-        store.put(LocalChat(id: id, title: title, model: used, messages: entry.messages,
+        let next = LocalChat(id: id, title: title, model: used, messages: entry.messages,
                             overrides: chatMeta[id]?.overrides ?? old?.overrides ?? [:],
                             created: old?.created ?? now, serverUpdatedAt: entry.updatedAt,
                             changed: dirty ? now : max(entry.updatedAt, old?.changed ?? 0), dirty: dirty,
@@ -108,7 +109,39 @@ extension AppModel {
                             digest: old?.digest, autoCompact: old?.autoCompact ?? true, tree: old?.tree,
                             overridesDirty: old?.overridesDirty ?? false, synced: synced, sent: dirty ? old?.sent : nil,
                             unconfirmed: dirty ? old?.unconfirmed ?? [] : [], serverBranch: dirty ? old?.serverBranch : chatMeta[id]?.branch,
-                            serverTitle: dirty ? old?.serverTitle : title, serverModel: dirty ? old?.serverModel : used))
+                            serverTitle: dirty ? old?.serverTitle : title, serverModel: dirty ? old?.serverModel : used)
+        store.put(next, written: !dirty && old.map { Self.sameRecord($0, next) } == true)
+    }
+
+    /// Записано то же самое: переписка — по отпечатку и времени ПК, остальное — по полям. Открытая сессия с фото файл не переписывает.
+    private static func sameRecord(_ old: LocalChat, _ new: LocalChat) -> Bool {
+        guard !old.dirty, new.serverUpdatedAt > 0, old.serverUpdatedAt == new.serverUpdatedAt, old.synced == new.synced,
+              old.sent == new.sent, old.unconfirmed == new.unconfirmed, old.changed == new.changed else { return false }
+        guard old.title == new.title, old.model == new.model, old.pinned == new.pinned, old.serverBranch == new.serverBranch,
+              old.serverTitle == new.serverTitle, old.serverModel == new.serverModel else { return false }
+        return NSDictionary(dictionary: old.overrides).isEqual(to: new.overrides)
+    }
+
+    // MARK: - На месте ли ПК
+
+    /// ПК для запросов модели телефона; `nil` — не отвечает. Пропал он уже после запуска — `offline` этого не знает, и каждый запрос
+    /// ждал бы его десятки секунд: сперва уходит короткий вопрос, ответ на него помнится полминуты.
+    func liveComputer() async -> APIClient? {
+        guard !offline, let api else { return nil }
+        let store = store
+        if let seen = store.computerSeen, Date().timeIntervalSince(seen.date) < 30 { return seen.alive ? api : nil }
+        do {
+            _ = try await api.json("/api/auth/me?avatar=" + APIClient.pathSafe(user?.avatarTag ?? ""), timeout: 5)
+        } catch is CancellationError {
+            return nil
+        } catch let error as APIError where error.status == 0 {
+            store.computerSeen = (Date(), false)
+            return nil
+        } catch {
+            // Отказал — значит, на месте.
+        }
+        store.computerSeen = (Date(), true)
+        return self.api === api && !offline ? api : nil
     }
 
     /// ПК сообщил название и модель сессии, у которой есть копия на телефоне.
@@ -141,6 +174,16 @@ extension AppModel {
         rawChats[id] = RawChat(messages: local.messages, updatedAt: local.serverUpdatedAt, title: local.title)
         if chatMeta[id] == nil { chatMeta[id] = ChatMeta(overrides: local.overrides, branch: local.serverBranch ?? "main") }
         if !local.branches.isEmpty { showBranches(of: local) }
+        // Длинная переписка разбирается в стороне, иначе шторка встаёт посреди хода. До тех пор — прежняя лента или загрузка.
+        if local.messages.count >= 20, activeChatID == id, lives[id] == nil, settling[id] == nil, preview == nil, !local.isTemporary {
+            if threadChatID != id || thread.isEmpty {
+                thread = threadCache[id] ?? []
+                threadChatID = id
+                threadState = thread.isEmpty ? .loading : .loaded
+            }
+            Task { await settleMessages(id) }
+            return true
+        }
         let items = FeedMessage.build(from: local.messages.map { ChatMessage(json: $0) })
         threadCache[id] = items
         guard activeChatID == id else { return true }
@@ -456,6 +499,7 @@ extension AppModel {
             return item
         }
         outgoing[new] = outgoing.removeValue(forKey: old)
+        delivered[new] = delivered.removeValue(forKey: old)
         posts[new] = posts.removeValue(forKey: old)
         if handing.remove(old) != nil { handing.insert(new) }
         contextUsage[new] = contextUsage.removeValue(forKey: old)
@@ -470,24 +514,32 @@ extension AppModel {
         if activeChatID == old { activeChatID = new }
     }
 
-    /// Отправляет на ПК всё, что накопилось без связи.
-    func syncPhoneChats() async {
-        guard preview == nil, !offline, !syncing, user != nil else { return }
+    /// Отправляет на ПК всё, что накопилось без связи. `true` — что-то ушло, и список сессий обновлён; нечего было отправлять —
+    /// он и так только что загружен.
+    @discardableResult
+    func syncPhoneChats() async -> Bool {
+        guard preview == nil, !offline, !syncing, user != nil else { return false }
         syncing = true
         defer { syncing = false }
+        var sent = false
         for id in store.dirty.map(\.id) where !phoneRuns.contains(id) {
             let result = await push(id)
+            // Разошлась с ПК: в списке нужны обе.
+            if result.id != id { sent = true }
             switch result.outcome {
-            case .saved(let chat): await showSaved(result.id, chat)
-            case .unreachable: return
+            case .saved(let chat):
+                sent = true
+                await showSaved(result.id, chat)
+            case .unreachable: return false
             case .failed, .nothing: continue
             }
         }
         // Переписка уже на ПК, а поиск или базы сменили без связи: уходит только этот выбор.
         for id in store.chats.values.filter({ $0.overridesDirty && !$0.dirty && $0.serverUpdatedAt > 0 }).map(\.id) {
-            do { _ = try await sendOverrides(id) } catch { break }
+            do { if try await sendOverrides(id) != nil { sent = true } } catch { break }
         }
-        await refreshChats()
+        if sent { await refreshChats() }
+        return sent
     }
 
     /// Сессия сохранена на ПК: открытая показывается в том виде, в каком он её записал.

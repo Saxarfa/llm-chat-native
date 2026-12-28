@@ -59,12 +59,14 @@ struct ChatMatch: Identifiable, Equatable {
         var found: [ChatMatch] = []
         for chat in chats.sorted(by: { $0.changed > $1.changed }) where !chat.isTemporary {
             for message in chat.messages.reversed() {
+                if Task.isCancelled { return found }
                 guard let id = message["id"] as? String, let role = message["role"] as? String, role == "user" || role == "assistant",
                       let text = message["content"] as? String else { continue }
                 let flat = line(text)
-                guard let place = fold(flat).range(of: wanted) else { continue }
+                let low = fold(flat)
+                guard let place = low.range(of: wanted) else { continue }
                 // Замены не меняют длину строки, поэтому место в исходном тексте то же.
-                let start = fold(flat).distance(from: fold(flat).startIndex, to: place.lowerBound)
+                let start = low.distance(from: low.startIndex, to: place.lowerBound)
                 let from = max(0, start - 60)
                 let part = String(flat.dropFirst(from).prefix(180))
                 found.append(ChatMatch(chatID: chat.id, title: chat.title, branchID: chat.serverBranch ?? chat.branch, messageID: id,
@@ -113,13 +115,21 @@ extension AppModel {
     func searchChats(_ query: String) async throws -> [ChatMatch] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return [] }
-        if offline || preview != nil { return ChatMatch.local(text, in: Array(store.chats.values)) }
-        guard let api else { throw APIError.unreachable }
+        if offline || preview != nil { return await searchHere(text, in: Array(store.chats.values)) }
+        // Пропавший ПК поиск не держит: ищется в том, что лежит на телефоне.
+        guard let api = await liveComputer() else { return await searchHere(text, in: Array(store.chats.values)) }
         let json = try await api.json("/api/chats/search?q=\(APIClient.pathSafe(text))", timeout: 30)
         let remote = ((json["results"] as? [[String: Any]]) ?? []).compactMap(ChatMatch.init(json:))
         // Чего ПК ещё не видел, он не найдёт.
-        let here = ChatMatch.local(text, in: store.dirty).filter { item in !remote.contains { $0.id == item.id } }
+        let here = await searchHere(text, in: store.dirty).filter { item in !remote.contains { $0.id == item.id } }
         return here + remote
+    }
+
+    /// Перебор переписки — в стороне от главного потока; новая буква запроса прерывает его.
+    private func searchHere(_ text: String, in chats: [LocalChat]) async -> [ChatMatch] {
+        guard !chats.isEmpty else { return [] }
+        let work = Task.detached(priority: .userInitiated) { ChatMatch.local(text, in: chats) }
+        return await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
     }
 
     /// Открывает найденное: сессия, её ветка, затем лента подходит к сообщению. Сессию уже выбрал экран поиска.
@@ -129,6 +139,9 @@ extension AppModel {
         for _ in 0..<300 {
             guard activeChatID == match.chatID else { return }
             if case .failed = threadState { return }
+            // Сообщение уже на экране — сверку с ПК ждать незачем.
+            if threadChatID == match.chatID, threadState == .loaded, chatMeta[match.chatID] != nil, activeBranchID == match.branchID,
+               thread.contains(where: { $0.rawID == message }) { break }
             if threadChatID == match.chatID, threadState == .loaded, checkingThread[match.chatID] == nil,
                chatMeta[match.chatID] != nil { break }
             try? await Task.sleep(for: .milliseconds(50))
@@ -238,10 +251,16 @@ extension AppModel {
         }
     }
 
+    private static let needsComputer = "Нет связи с ПК. Изменить эту сессию можно, когда ПК будет доступен."
+
     /// `nil` — убрать из папки.
     func move(_ chat: ChatSummary, to folder: String?) async {
         guard preview == nil, let api, let index = chats.firstIndex(where: { $0.id == chat.id }), chats[index].folderID != folder else { return }
-        guard !offline, store.chats[chat.id].map({ $0.serverUpdatedAt > 0 }) ?? true else {
+        guard !offline else {
+            chatsNotice = Self.needsComputer
+            return
+        }
+        guard store.chats[chat.id].map({ $0.serverUpdatedAt > 0 }) ?? true else {
             chatsNotice = "Сессия ещё не сохранена на ПК."
             return
         }
@@ -273,12 +292,18 @@ extension AppModel {
 
     /// «Придумать название»: придумывает сервер по первому вопросу и ответу.
     func generateTitle(_ chat: ChatSummary) async {
-        guard preview == nil, !offline, let api else { return }
+        guard preview == nil, let api else { return }
+        guard !offline else {
+            chatsNotice = Self.needsComputer
+            return
+        }
         guard store.chats[chat.id].map({ $0.serverUpdatedAt > 0 }) ?? true else {
             chatsNotice = "Сессия ещё не сохранена на ПК."
             return
         }
-        let model = chat.modelID.isEmpty ? activeModelID : chat.modelID
+        let own = chat.modelID.isEmpty ? activeModelID : chat.modelID
+        // Модели телефона на ПК нет: называет обычная.
+        let model = PhoneModelID.isPhone(own) ? settings.usualModel : own
         let body = ChatConfig.payload(chatID: chat.id, model: model, settings: settings, overrides: chatMeta[chat.id]?.overrides,
                                       branch: "main", serverURL: serverURL, message: "", messageID: "")
         do {

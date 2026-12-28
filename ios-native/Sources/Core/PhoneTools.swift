@@ -93,12 +93,15 @@ enum PhoneToolFormat: Equatable {
         return (String(output[..<start.lowerBound]), inner)
     }
 
-    /// То, что можно показать: незаконченная метка вызова — нет.
+    private static let opening = Needle(open)
+
+    /// То, что можно показать: незаконченная метка вызова — нет. Идёт по всему ответу ~30 раз в секунду, поэтому по байтам.
     static func visible(_ output: String) -> String {
-        if let start = output.range(of: open) { return String(output[..<start.lowerBound]) }
+        if let start = output.place(of: opening) { return String(output[..<start]) }
         // Метка могла прийти не целиком.
-        for length in stride(from: min(open.count - 1, output.count), to: 0, by: -1) where open.hasPrefix(output.suffix(length)) {
-            return String(output.dropLast(length))
+        let tail = Array(output.utf8.suffix(opening.bytes.count - 1))
+        for length in stride(from: tail.count, to: 0, by: -1) where tail.suffix(length).elementsEqual(opening.bytes.prefix(length)) {
+            return String(output[..<output.utf8.index(output.endIndex, offsetBy: -length)])
         }
         return output
     }

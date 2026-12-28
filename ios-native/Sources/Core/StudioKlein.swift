@@ -19,6 +19,22 @@ enum StudioKlein {
         prompt.range(of: "<(?:ref_image_[0-9]+|obj_[0-9]+)>", options: .regularExpression) != nil
     }
 
+    struct Row: Identifiable {
+        let id: String
+        let index: Int
+        let reference: StudioReference
+    }
+
+    /// Строки списка референсов: ключ свой даже у двух одинаковых файлов. С номером вместо ключа при удалении гасла не та.
+    static func rows(_ list: [StudioReference]) -> [Row] {
+        var seen: [String: Int] = [:]
+        return list.enumerated().map { index, item in
+            let count = seen[item.id, default: 0]
+            seen[item.id] = count + 1
+            return Row(id: "\(item.id)#\(count)", index: index, reference: item)
+        }
+    }
+
     /// Доля кадра с точностью сайта.
     static func round(_ value: Double) -> Double {
         (min(1, max(0, value)) * 10000).rounded() / 10000

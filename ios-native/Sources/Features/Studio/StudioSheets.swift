@@ -100,8 +100,19 @@ private struct StudioFormatPanel: View {
     let done: () -> Void
 
     var body: some View {
+        ScrollViewReader { proxy in
+            formats
+                // Поля «Своего размера» стоят ниже края окна.
+                .onChange(of: model.studio.draft.size) { _, size in
+                    guard size == "custom" else { return }
+                    DispatchQueue.main.async { withAnimation(Theme.appear) { proxy.scrollTo("custom", anchor: .bottom) } }
+                }
+        }
+    }
+
+    private var formats: some View {
         let studio = model.studio
-        ScrollView {
+        return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 SheetHeader(title: "Формат изображения")
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
@@ -132,6 +143,7 @@ private struct StudioFormatPanel: View {
                     Button("Готово", action: done)
                         .buttonStyle(PrimaryButtonStyle())
                         .padding(.horizontal, RowMetrics.cardInset)
+                        .id("custom")
                 }
             }
             .padding(.bottom, 24)
@@ -247,6 +259,8 @@ private struct StudioSettingsPanel: View {
                     if showsCustom {
                         SettingsCard {
                             ParameterRow(spec: Self.steps, value: Double(studio.draft.steps)) { value in
+                                // Число совпало с пресетом — ползунки не сворачиваются из-под пальца.
+                                custom = true
                                 studio.edit { $0.steps = Int(value.rounded()) }
                             }
                             CardDivider()
@@ -273,7 +287,7 @@ private struct StudioSettingsPanel: View {
                     SeedCard()
                     SectionCaption(text: "Негативный промпт")
                     TextEditorCard(text: Binding(get: { studio.draft.negative },
-                                                 set: { value in studio.edit { $0.negative = String(value.prefix(16000)) } }),
+                                                 set: { value in studio.edit { $0.negative = value } }),
                                    placeholder: "Негатив")
                     if let problem = studio.problem {
                         SettingsNote(text: problem, symbol: "exclamationmark.triangle")
@@ -281,6 +295,7 @@ private struct StudioSettingsPanel: View {
                 }
                 .padding(.horizontal, RowMetrics.cardInset)
                 .animation(Theme.spring, value: showsCustom)
+                .animation(Theme.appear, value: rows)
             }
             .padding(.bottom, 32)
         }
@@ -295,7 +310,18 @@ private struct StudioSettingsPanel: View {
             photo = nil
             Task { await studio.importSettings(StudioFile(photo: item)) }
         }
-        .onDisappear { studio.importNotice = nil }
+        .onAppear { studio.settingsOpen = true }
+        .onDisappear {
+            studio.settingsOpen = false
+            studio.importNotice = nil
+        }
+    }
+
+    /// Строки, которые появляются и уходят сами: соседние под ними съезжают плавно.
+    private var rows: [String] {
+        let studio = model.studio
+        return [studio.draft.size == "custom" ? "size" : "", studio.klein ? "klein" : "", studio.upsamplerBlock ?? "",
+                studio.problem ?? "", studio.importNotice?.text ?? "", studio.undo == nil ? "" : "undo", studio.seedLocked ? "seed" : ""]
     }
 
     /// Итог импорта и возврат прежних настроек: полоса «Вернуть» самой студии закрыта этим окном.
@@ -539,7 +565,7 @@ private struct StudioLoraPanel: View {
                             Haptics.tap()
                             favorites.toggle()
                         } label: {
-                            LineIcon(favorites ? "star.fill" : "star", size: IconSize.action)
+                            IconSwap(favorites ? "star.fill" : "star", size: IconSize.action)
                                 .foregroundStyle(favorites ? Theme.ink : Theme.muted)
                                 .frame(width: 40, height: 40)
                                 .hitPadding(2)
@@ -553,6 +579,9 @@ private struct StudioLoraPanel: View {
                     catalog
                 }
                 .padding(.horizontal, RowMetrics.cardInset)
+                .animation(Theme.appear, value: studio.draft.loras.map(\.name))
+                .animation(Theme.appear, value: studio.loraSets.count)
+                .animation(Theme.appear, value: notice)
             }
             .padding(.bottom, 32)
         }
@@ -771,7 +800,7 @@ private struct LoraCatalogRow: View {
                 studio.toggleLora(entry.name)
             } label: {
                 HStack(spacing: 12) {
-                    LineIcon(selected ? "checkmark.circle.fill" : "plus.circle", size: IconSize.row)
+                    IconSwap(selected ? "checkmark.circle.fill" : "plus.circle", size: IconSize.row)
                         .foregroundStyle(selected ? Theme.ink : Theme.muted)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {

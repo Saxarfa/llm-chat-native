@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Типы движка моделей телефона: без интерфейса и сети, поэтому их собирают и тесты движка на Mac
@@ -11,6 +12,18 @@ struct PhoneEngineError: LocalizedError {
 
 /// Загрузку модели отменили: сообщение об ошибке не нужно.
 struct PhoneLoadCancelled: Error {}
+
+/// В каталоге состояния движка регистр имени файла может не различаться.
+/// Простые имена старого кеша оставляем. «pictures.kv» занят ответом с картинкой.
+enum PhoneStateFiles {
+    static func name(_ session: String) -> String {
+        if !session.isEmpty, session != "pictures", session.utf8.count <= 200,
+           session.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "-" || $0 == "_") }) {
+            return session
+        }
+        return "~" + SHA256.hash(data: Data(session.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
 
 /// Сводка одного ответа.
 struct PhoneRunStats: Equatable, Sendable {
@@ -264,9 +277,17 @@ enum PhoneChatFormat {
     static let endOfText = "</s>"
 
     /// Старый ответ без хвоста, где модель продолжала писать за собеседника (до 0.8.1).
+    /// Все метки начинаются с «<», поэтому ищутся по байтам за один проход: десять поисков на каждый ответ переписки
+    /// занимали главный поток на десятки миллисекунд.
     static func clean(_ text: String) -> String {
-        guard let cut = turnMarkers.compactMap({ text.range(of: $0)?.lowerBound }).min() else { return text }
-        return String(text[..<cut])
+        let bytes = text.utf8
+        var from = bytes.startIndex
+        while let start = bytes[from...].firstIndex(of: UInt8(ascii: "<")) {
+            let rest = bytes[start...]
+            if turnMarkers.contains(where: { rest.starts(with: $0.utf8) }) { return String(text[..<start]) }
+            from = bytes.index(after: start)
+        }
+        return text
     }
 }
 

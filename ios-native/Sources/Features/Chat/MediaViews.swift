@@ -10,27 +10,40 @@ struct AttachmentThumb: View {
     let item: FeedAttachment
     let side: CGFloat
     @State private var image: UIImage?
+    @State private var attempt = 0
     /// Место миниатюры на экране (отсюда картинка вылетает на весь экран) — берётся в момент нажатия.
     @State private var probe = FrameProbe()
+
+    /// Готовая картинка стоит с первого кадра: строка, построенная заново, иначе мигала значком.
+    private var picture: UIImage? { image ?? ImageStore.image(item.id + ":thumb") }
 
     var body: some View {
         Button {
             guard !DrawerSwipe.blocksTaps else { return }
+            // Не загрузилась — открывать нечего, загрузка повторяется.
+            guard let picture else {
+                attempt += 1
+                return
+            }
             Keyboard.hide()
             model.viewer = ViewerItem(source: .attachment(item.id),
-                                      origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.control, image: image))
+                                      origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.control, image: picture,
+                                                           place: { [probe] in probe.frame }))
         } label: {
             ZStack {
                 Theme.surface
-                if let image {
-                    Image(uiImage: image)
+                if let picture {
+                    Image(uiImage: picture)
                         .resizable()
                         .scaledToFill()
+                        .transition(.opacity)
                 } else {
                     LineIcon("photo", size: IconSize.large)
                         .foregroundStyle(Theme.subtle)
+                        .transition(.opacity)
                 }
             }
+            .animation(.easeOut(duration: 0.2), value: picture != nil)
             .frame(width: side, height: side)
             .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
@@ -39,7 +52,7 @@ struct AttachmentThumb: View {
         .buttonStyle(PressScaleStyle())
         .accessibilityLabel("Изображение \(item.name)")
         .accessibilityHint("Открыть на весь экран")
-        .task(id: item.id) {
+        .task(id: "\(item.id)-\(attempt)") {
             guard image == nil else { return }
             image = await model.attachmentImage(item.id, thumb: true)
         }
@@ -131,11 +144,23 @@ struct ArtView: View {
     @State private var image: UIImage?
     @State private var failed = false
     @State private var attempt = 0
-    /// Картинка уже резкая. Только что докачанная появляется из блюра и «наводится на резкость» —
+    /// Сколько размытия осталось: 0 — резкая. Только что докачанная появляется из блюра и «наводится на резкость» —
     /// единственный честный момент проявки: пока арт генерируется, самой картинки ещё нет (16.11.2026).
-    @State private var revealed = true
+    @State private var haze: Double
+    /// Картинки нет дольше мгновения — под ней живой фон. С диска она приходит раньше, и фон строился ради двух кадров.
+    @State private var waited = false
     /// Место плитки на экране (отсюда картинка вылетает на весь экран) — берётся в момент нажатия.
     @State private var probe = FrameProbe()
+
+    init(art: FeedArt) {
+        self.art = art
+        _haze = State(initialValue: ArtReveal.rest(art.id).haze)
+    }
+
+    private var key: String { "art:\(art.id):p" }
+
+    /// Готовая картинка стоит с первого кадра: в конце ответа и при возврате в сессию строка строится заново, и арт гас.
+    private var picture: UIImage? { image ?? ImageStore.image(key) }
 
     var body: some View {
         if art.isSVG {
@@ -154,60 +179,85 @@ struct ArtView: View {
         } else if art.ready {
             Button {
                 guard !DrawerSwipe.blocksTaps else { return }
-                if image != nil {
+                if let picture {
                     Keyboard.hide()
                     model.viewer = ViewerItem(source: .art(art.id),
-                                              origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.large, image: image))
+                                              origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.large, image: picture,
+                                                                   place: { [probe] in probe.frame }))
                 } else if failed {
                     attempt += 1
                 }
             } label: {
                 tile {
                     ZStack {
-                        if let image {
-                            Image(uiImage: image)
+                        if let picture {
+                            Image(uiImage: picture)
                                 .resizable()
                                 .scaledToFill()
-                                .blur(radius: revealed ? 0 : 24)
-                                .scaleEffect(revealed ? 1 : 1.08)
+                                .blur(radius: 24 * haze)
+                                .scaleEffect(1 + 0.08 * haze)
                                 .transition(.opacity)
                         } else if failed {
                             placeholder("Не удалось загрузить. Нажмите, чтобы повторить.", symbol: "arrow.clockwise")
-                        } else {
+                        } else if waited {
                             // Готовый арт ещё качается — тот же живой фон, что во время генерации.
                             GenerationAura()
                                 .opacity(0.8)
                                 .transition(.opacity)
                         }
                     }
-                    .animation(.easeOut(duration: 0.35), value: image != nil)
+                    .animation(.easeOut(duration: 0.35), value: picture != nil)
+                    .animation(.easeOut(duration: 0.35), value: waited)
                 }
                 .frameProbe(probe)
             }
             .buttonStyle(PressScaleStyle())
-            .accessibilityLabel(image == nil ? "Изображение загружается" : "Изображение модели")
-            .accessibilityHint(image == nil ? "" : "Открыть на весь экран")
-            .task(id: "\(art.id)-\(attempt)") {
-                guard image == nil else { return }
-                failed = false
-                let started = Date()
-                let loaded = await model.artImage(art.id, preview: true)
-                // Из кэша (прокрутка назад) — сразу резкая; докачанная — проявляется из блюра.
-                let fresh = Date().timeIntervalSince(started) > 0.15
-                revealed = !fresh
-                image = loaded
-                failed = loaded == nil
-                guard fresh, loaded != nil else { return }
-                // Кадр с размытой картинкой должен успеть отрисоваться, иначе анимации не будет.
-                try? await Task.sleep(nanoseconds: 40_000_000)
-                withAnimation(.easeOut(duration: 0.8)) { revealed = true }
-            }
+            .accessibilityLabel(picture == nil ? "Изображение загружается" : "Изображение модели")
+            .accessibilityHint(picture == nil ? "" : "Открыть на весь экран")
+            .task(id: "\(art.id)-\(attempt)") { await load() }
         } else if art.busy {
             GenerationTile(ratio: art.ratio, progress: art.progress, status: art.statusText)
                 .frame(maxWidth: 340)
+                // За плиткой генерации фон не прерывается.
+                .onAppear { waited = true }
         } else {
             note(art.statusText, symbol: "photo")
         }
+    }
+
+    private func load() async {
+        guard image == nil else { return }
+        if let ready = ImageStore.image(key) {
+            ArtReveal.fresh.remove(art.id)
+            image = ready
+            sharpen()
+            return
+        }
+        failed = false
+        haze = 1
+        ArtReveal.fresh.remove(art.id)
+        let late = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            if !Task.isCancelled { waited = true }
+        }
+        let loaded = await model.artImage(art.id, preview: true)
+        late.cancel()
+        guard !Task.isCancelled else { return }
+        // С диска — сразу резкая, докачанная с ПК — проявляется из блюра.
+        let fresh = ArtReveal.fresh.remove(art.id) != nil
+        if !fresh { haze = 0 }
+        image = loaded
+        failed = loaded == nil
+        guard fresh, loaded != nil else { return }
+        ArtReveal.begin(art.id)
+        // Кадр с размытой картинкой должен успеть отрисоваться, иначе анимации не будет.
+        try? await Task.sleep(for: .milliseconds(40))
+        sharpen()
+    }
+
+    private func sharpen() {
+        guard haze > 0 else { return }
+        withAnimation(.easeOut(duration: max(0.1, ArtReveal.rest(art.id).time))) { haze = 0 }
     }
 
     private func tile<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -255,7 +305,7 @@ private struct VideoArtView: View {
             } label: {
                 tile {
                     ZStack {
-                        if let poster {
+                        if let poster = poster ?? ImageStore.image("video:\(art.id):poster") {
                             Image(uiImage: poster)
                                 .resizable()
                                 .scaledToFill()
@@ -552,7 +602,8 @@ struct ImageViewer: View {
     @State private var backdrop: UIImage? = nil
     @State private var loading = true
     @State private var note: String? = nil
-    @State private var saving = false
+    /// Готовится файл для «Поделиться» или «Фото»: второе нажатие ничего не начинает.
+    @State private var working = false
     /// Какой арт показан сейчас (при листании и слежении за студией меняется).
     @State private var shownArt: String? = nil
     @State private var drag: CGSize = .zero
@@ -567,7 +618,20 @@ struct ImageViewer: View {
     /// Листание вбок: сдвиг за пальцем и соседний арт, который въезжает с края.
     @State private var pageX: CGFloat = 0
     @State private var neighbor: Neighbor? = nil
-    @State private var pageWidth: CGFloat = 400
+    /// Арт, который после взмаха доезжает до середины.
+    @State private var landing: Neighbor? = nil
+    /// Весь просмотр в координатах окна.
+    @State private var box = CGRect(x: 0, y: 0, width: 400, height: 800)
+    /// Полная копия, пришедшая посреди полёта: её загрузка в видеопамять роняла кадр, поэтому она ждёт его конца.
+    @State private var pending: UIImage? = nil
+    /// Картинка пришла в уже открытый просмотр — она проступает, а не выскакивает.
+    @State private var late = false
+    /// Для какой картинки готов фон: у копии и оригинала он один.
+    @State private var tinted = ""
+    @State private var scroll = ViewerScroll()
+    /// Откуда и куда улетает картинка при закрытии: рамка увеличенной и место миниатюры сейчас.
+    @State private var from: CGRect? = nil
+    @State private var home: CGRect? = nil
 
     /// Соседний арт студии: `delta` +1 — более старый (справа), −1 — более новый.
     private struct Neighbor: Equatable {
@@ -579,7 +643,16 @@ struct ImageViewer: View {
     /// Промежуток между артами при листании, как в «Фото».
     private static let pageGap: CGFloat = 20
     private static let openSpring = Animation.spring(response: 0.4, dampingFraction: 0.88)
-    private static let closeSpring = Animation.spring(response: 0.34, dampingFraction: 0.92)
+
+    /// Доводка листания: со скорости пальца и точно в срок — на месте картинку сразу сменяет прокрутка.
+    private static func settle(way: CGFloat, speed: CGFloat) -> Animation {
+        .timingCurve(ViewerSwipe.handle, ViewerSwipe.lift(way: Double(way), speed: Double(speed)), 0.4, 1, duration: ViewerSwipe.time)
+    }
+
+    /// Возврат и полёт в миниатюру подхватывают скорость пальца.
+    private static func back(way: CGFloat, speed: CGFloat, time: Double = 0.32, bounce: Double = 0.15) -> Animation {
+        .interpolatingSpring(duration: time, bounce: bounce, initialVelocity: ViewerSwipe.pull(way: Double(way), speed: Double(speed)))
+    }
 
     init(item: ViewerItem, followsStudio: Bool = false, onClose: @escaping () -> Void) {
         self.item = item
@@ -616,28 +689,38 @@ struct ImageViewer: View {
                 .opacity(expanded && !fading ? 1 - progress * 0.85 : 0)
                 .ignoresSafeArea()
             GeometryReader { geo in
-                stage(full: CGRect(origin: .zero, size: geo.size), box: geo.frame(in: .global))
-                    .onAppear { pageWidth = geo.size.width }
-                    .onChange(of: geo.size.width) { _, width in pageWidth = width }
+                let frame = geo.frame(in: .global)
+                stage(full: CGRect(origin: .zero, size: geo.size), box: frame)
+                    .onAppear { box = frame }
+                    .onChange(of: frame) { _, next in box = next }
             }
             .ignoresSafeArea()
             if image == nil {
-                if loading {
-                    ProgressView().tint(.white)
-                } else {
-                    Text("Не удалось открыть изображение.")
-                        .font(.system(size: TextSize.note))
-                        .foregroundStyle(Theme.muted)
+                Group {
+                    if loading {
+                        ProgressView().tint(.white)
+                    } else {
+                        Text("Не удалось открыть изображение.")
+                            .font(.system(size: TextSize.note))
+                            .foregroundStyle(Theme.muted)
+                    }
                 }
+                .opacity(expanded && !fading ? 1 : 0)
             }
             chrome
         }
         // Тёмный вид только у самого просмотра; preferredColorScheme перекрасил бы всё окно.
         .environment(\.colorScheme, .dark)
         .task { await load() }
+        .task {
+            // Быстрая картинка появится сама. Дольше — фон, колёсико и крестик уже на экране: просмотр можно закрыть.
+            try? await Task.sleep(for: .milliseconds(200))
+            if !Task.isCancelled { open(bare: true) }
+        }
         .onAppear {
             Keyboard.hide()
             DrawerSwipe.viewerOpen = true
+            if let image { tint(image) }
             // Через оборот: первый кадр должен успеть встать на место миниатюры.
             DispatchQueue.main.async { open() }
         }
@@ -655,9 +738,13 @@ struct ImageViewer: View {
     @ViewBuilder
     private func stage(full: CGRect, box: CGRect) -> some View {
         ZStack {
+            if followsStudio, settled {
+                PageCatcher(onBegin: { if let next = landing { land(next) } }, onPage: page, onPageEnd: finishPage)
+            }
             if let image {
                 if settled {
                     ZoomableImage(image: image,
+                                  holder: scroll,
                                   pageable: pageable,
                                   onDrag: { value in if !closing { drag = value } },
                                   onEnd: finishDrag,
@@ -666,7 +753,9 @@ struct ImageViewer: View {
                         // Свой вид на каждый арт: увеличение прежнего не переносится на новый.
                         .id(shownArt)
                         // Подмена летящей картинки — мгновенная, без растворения.
-                        .transition(.identity)
+                        .transition(.asymmetric(insertion: late ? .opacity : .identity, removal: .identity))
+                        // Уезжающий арт касаний не держит: следующий взмах ловит подложка.
+                        .allowsHitTesting(landing == nil)
                         .frame(width: full.width, height: full.height)
                         .position(x: full.midX + pageX, y: full.midY)
                 } else {
@@ -695,8 +784,8 @@ struct ImageViewer: View {
     /// Без миниатюры — проявляется на месте, чуть увеличиваясь.
     private func flying(_ picture: UIImage, full: CGRect, box: CGRect) -> some View {
         let target = ZoomScrollView.fitRect(picture.size, in: full.size)
-        let start = item.origin.map { $0.frame.offsetBy(dx: -box.minX, dy: -box.minY) }
-        let rect = expanded ? target : (start ?? target)
+        let start = (home ?? item.origin?.frame).map { $0.offsetBy(dx: -box.minX, dy: -box.minY) }
+        let rect = expanded ? (from ?? target) : (start ?? target)
         let radius = expanded ? 0 : (item.origin?.cornerRadius ?? 0)
         let appear = start == nil && !expanded
         return Image(uiImage: picture)
@@ -725,17 +814,20 @@ struct ImageViewer: View {
                             Haptics.tap()
                             Task { await share(image) }
                         }
+                        .disabled(working)
                         .accessibilityIdentifier("viewer.share")
                         CircleIconButton(symbol: "square.and.arrow.down", label: "Сохранить в Фото") {
                             Task { await save() }
                         }
-                        .disabled(saving)
+                        .disabled(working)
                     }
                 }
             }
             .padding(.horizontal, 12)
             .frame(height: 52)
-            .opacity(expanded && !closing ? 1 - min(1, progress * 2.5) : 0)
+            // Гаснут вместе с фоном, а нажатий уже не ловят.
+            .opacity(expanded && !fading ? 1 - min(1, progress * 2.5) : 0)
+            .allowsHitTesting(!closing)
             Spacer(minLength: 0)
             if let note {
                 Text(note)
@@ -778,29 +870,46 @@ struct ImageViewer: View {
 
     // MARK: - Открытие и закрытие
 
-    /// Полёт из миниатюры на весь экран. Без картинки ждёт её (`set` позовёт снова).
-    private func open() {
-        guard !started, !closing, image != nil else { return }
+    /// Полёт из миниатюры на весь экран. Без картинки ждёт её (`set` позовёт снова); `bare` — больше не ждёт: показать
+    /// нечего, но фон и крестик на месте.
+    private func open(bare: Bool = false) {
+        guard !started, !closing, bare || image != nil else { return }
         started = true
+        let empty = image == nil
         withAnimation(Self.openSpring) {
             expanded = true
         } completion: {
             guard !closing else { return }
             settled = true
+            guard let ready = pending else { return }
+            pending = nil
+            DispatchQueue.main.async { set(ready) }
         }
+        if empty { settled = true }
+    }
+
+    /// Место миниатюры сейчас. Её уже нет на экране — `nil`: картинка растает.
+    private func returnPlace() -> CGRect? {
+        guard returnable, image != nil, let origin = item.origin else { return nil }
+        guard let now = origin.place?() else { return origin.frame }
+        return now.width > 4 && now.intersects(box) ? now : nil
     }
 
     /// Закрыть: в миниатюру, если она есть и показан тот же арт; иначе уменьшиться и растаять.
-    /// direction — куда вели пальцем при смахивании.
-    private func close(direction: CGFloat = 0) {
+    /// direction — куда вели пальцем при смахивании, speed — его скорость.
+    private func close(direction: CGFloat = 0, speed: CGFloat = 0) {
         guard !closing else { return }
         closing = true
-        // Летящая картинка встаёт на место прокрутки (без увеличения) и улетает сама.
+        // Летящая картинка встаёт на место прокрутки — увеличенная там же, где её видно, — и улетает сама.
+        from = scroll.zoomed.map { $0.offsetBy(dx: -box.minX, dy: -box.minY) }
+        home = returnPlace()
         settled = false
         neighbor = nil
+        landing = nil
         pageX = 0
-        if returnable, image != nil {
-            withAnimation(Self.closeSpring) {
+        if let home {
+            let way = home.midY - box.midY - drag.height
+            withAnimation(Self.back(way: way, speed: speed, time: 0.34, bounce: 0.08)) {
                 expanded = false
                 drag = .zero
             } completion: {
@@ -820,11 +929,11 @@ struct ImageViewer: View {
 
     private func finishDrag(velocity: CGFloat, distance: CGFloat) {
         guard !closing else { return }
-        if abs(distance) > 110 || abs(velocity) > 900 {
+        if ViewerSwipe.closes(velocity: Double(velocity), distance: Double(distance)) {
             Haptics.tap()
-            close(direction: distance == 0 ? velocity : distance)
+            close(direction: distance == 0 ? velocity : distance, speed: velocity)
         } else {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { drag = .zero }
+            withAnimation(Self.back(way: -drag.height, speed: velocity)) { drag = .zero }
         }
     }
 
@@ -853,43 +962,56 @@ struct ImageViewer: View {
             return
         }
         let cached = ImageStore.image("art:\(id):o") ?? ImageStore.image("art:\(id):p")
-        neighbor = Neighbor(id: id, delta: delta, image: cached)
+        // Копии ещё нет — рядом едет миниатюра, а не пустота.
+        neighbor = Neighbor(id: id, delta: delta, image: cached ?? ImageStore.image("art:\(id):t"))
         guard cached == nil else { return }
         Task {
-            let loaded = await model.artImage(id, preview: true)
-            if neighbor?.id == id { neighbor?.image = loaded }
+            if let loaded = await model.artImage(id, preview: true), neighbor?.id == id { neighbor?.image = loaded }
         }
     }
 
     private func finishPage(velocity: CGFloat, distance: CGFloat) {
         guard !closing else { return }
-        let delta = distance < -60 || velocity < -500 ? 1 : (distance > 60 || velocity > 500 ? -1 : 0)
+        let delta = ViewerSwipe.page(velocity: Double(velocity), distance: Double(distance))
         guard delta != 0, let next = neighbor, next.delta == delta else {
-            withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) { pageX = 0 }
+            withAnimation(Self.back(way: -pageX, speed: velocity)) { pageX = 0 }
             return
         }
-        withAnimation(.easeOut(duration: 0.22)) {
-            pageX = -CGFloat(delta) * (pageWidth + Self.pageGap)
+        landing = next
+        let target = -CGFloat(delta) * (box.width + Self.pageGap)
+        withAnimation(Self.settle(way: target - pageX, speed: velocity)) {
+            pageX = target
         } completion: {
-            land(next)
+            // Следующий взмах мог посадить арт раньше.
+            if landing?.id == next.id { land(next) }
         }
     }
 
     /// Соседний арт доехал до середины: теперь он показанный, сцена студии — на нём же.
     private func land(_ next: Neighbor) {
+        // Копия могла прийти, пока арт доезжал: `next` снят раньше.
+        let sharp = ImageStore.image("art:\(next.id):o") ?? ImageStore.image("art:\(next.id):p")
+        let copy = sharp ?? next.image
         var instant = Transaction()
         instant.disablesAnimations = true
         withTransaction(instant) {
             shownArt = next.id
-            set(next.image)
-            loading = next.image == nil
+            // Мимо `set`: на этом месте уже стоит та же картинка, и проступать ей не нужно.
+            image = copy
+            if let copy { tint(copy) }
+            loading = copy == nil
             neighbor = nil
+            landing = nil
             pageX = 0
         }
         if let job = model.studio.sceneJobs.first(where: { $0.id == next.id }) {
             model.studio.selectNeighbor(job)
         }
-        Task { await upgrade(next.id, fallbackNote: false) }
+        Task {
+            // Оригинал — несколько мегабайт: до него встаёт уменьшенная копия.
+            if sharp == nil, let ready = await model.artImage(next.id, preview: true), shownArt == next.id { set(ready) }
+            await upgrade(next.id, fallbackNote: false)
+        }
     }
 
     // MARK: - Загрузка
@@ -908,13 +1030,18 @@ struct ImageViewer: View {
             if let cached = ImageStore.image("art:\(id):o") {
                 set(cached)
             } else if image == nil {
-                set(await model.artImage(id, preview: true))
+                let copy = await model.artImage(id, preview: true)
+                // Пока копия шла, на это место мог встать новый арт студии.
+                if shownArt == id, image == nil { set(copy) }
             }
             await upgrade(id, fallbackNote: true)
+            // Арт, до которого успели долистать, ждёт свою загрузку сам (`land`).
+            guard shownArt == id else { return }
         case .video:
             break
         }
         loading = false
+        if image == nil { open(bare: true) }
     }
 
     /// Оригинал на месте уменьшенной копии того же арта.
@@ -932,7 +1059,11 @@ struct ImageViewer: View {
 
     /// Новый арт студии на месте прежнего: сначала уменьшенная копия, потом оригинал.
     private func show(art id: String) async {
+        let before = shownArt
         guard let preview = await model.artImage(id, preview: true) else { return }
+        // Пока копия шла, просмотр закрыли или листают: новый арт не выдёргивает картинку из-под пальца.
+        // Не по `neighbor`: он остаётся и после отменённого листания.
+        guard !closing, shownArt == before, pageX == 0 else { return }
         Haptics.selection()
         var instant = Transaction()
         instant.disablesAnimations = true
@@ -947,36 +1078,64 @@ struct ImageViewer: View {
 
     /// Новая картинка. Если полёт ещё не начинался (миниатюры не было), он начинается с ней.
     private func set(_ picture: UIImage?) {
-        image = picture
-        guard let picture else { return }
+        guard let picture else {
+            image = nil
+            return
+        }
+        // Картинка улетает: менять её уже незачем.
+        guard !closing else { return }
+        if image != nil, started, !settled {
+            pending = picture
+            return
+        }
+        if image == nil, started {
+            late = true
+            withAnimation(.easeOut(duration: 0.2)) { image = picture }
+        } else {
+            image = picture
+        }
+        tint(picture)
         if !started { DispatchQueue.main.async { open() } }
-        // Фон — крошечная размытая копия, готовится вне главного потока; пришла другая картинка — не нужна.
+    }
+
+    /// Фон — крошечная размытая копия, готовится вне главного потока; показали другой арт — не нужна.
+    private func tint(_ picture: UIImage) {
+        let key = shownArt ?? item.id
+        guard tinted != key else { return }
+        tinted = key
         Task {
             let blurred = await Task.detached(priority: .userInitiated) { ImageStore.backdrop(picture) }.value
-            if image === picture { backdrop = blurred }
+            if tinted == key { backdrop = blurred }
         }
     }
 
-    /// Арт отдаётся исходным файлом, вложение — картинкой с экрана.
+    /// Арт и вложение отдаются исходным файлом, прочее — картинкой с экрана.
     private func share(_ image: UIImage) async {
-        guard case .art(let first) = item.source else {
-            ChatShare.present(items: [image])
-            return
+        guard !working else { return }
+        working = true
+        defer { working = false }
+        var things: [Any] = [image]
+        if case .attachment(let key) = item.source, let file = await model.attachmentFile(key) { things = [file] }
+        if case .art(let first) = item.source {
+            guard let file = await model.artFileURL(shownArt ?? first) else {
+                Haptics.error()
+                show("Не удалось загрузить арт.")
+                return
+            }
+            things = [file]
         }
-        guard let file = await model.artFileURL(shownArt ?? first) else {
-            Haptics.error()
-            show("Не удалось загрузить арт.")
-            return
-        }
-        ChatShare.present(items: [file])
+        // Просмотр уже закрыли — окно встало бы над другим экраном.
+        guard !closing else { return }
+        ChatShare.present(items: things)
     }
 
     private func save() async {
-        guard let image, !saving else { return }
-        saving = true
-        defer { saving = false }
+        guard let image, !working else { return }
+        working = true
+        defer { working = false }
         var original: Data?
         if case .agentPicture(_, let bytes) = item.source { original = bytes }
+        if case .attachment(let key) = item.source { original = await model.attachmentBytes(key) }
         if case .art(let first) = item.source {
             original = await model.artFile(shownArt ?? first)
             guard original != nil else {
@@ -1017,11 +1176,68 @@ struct ImageViewer: View {
     }
 }
 
+/// Прокрутка просмотра: при закрытии по ней видно, где стоит увеличенная картинка.
+@MainActor
+private final class ViewerScroll {
+    weak var view: ZoomScrollView?
+
+    /// Рамка картинки в координатах окна; `nil` — не увеличена.
+    var zoomed: CGRect? {
+        guard let view, view.window != nil, view.zoomScale > 1.01 else { return nil }
+        return view.convert(view.imageView.frame, to: nil)
+    }
+}
+
+/// Ловит взмах, начатый, пока прежний арт ещё уезжает: под пальцем тогда нет ни одной прокрутки, и быстрые взмахи терялись.
+private struct PageCatcher: UIViewRepresentable {
+    let onBegin: () -> Void
+    let onPage: (CGFloat) -> Void
+    let onPageEnd: (_ velocity: CGFloat, _ distance: CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
+        pan.delegate = context.coordinator
+        pan.maximumNumberOfTouches = 1
+        view.addGestureRecognizer(pan)
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) { context.coordinator.parent = self }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: PageCatcher
+        init(_ parent: PageCatcher) { self.parent = parent }
+
+        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let pan = gesture as? UIPanGestureRecognizer else { return true }
+            let velocity = pan.velocity(in: pan.view)
+            return abs(velocity.x) > abs(velocity.y) * 1.2
+        }
+
+        @objc func pan(_ gesture: UIPanGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                gesture.setTranslation(.zero, in: nil)
+                parent.onBegin()
+            case .changed: parent.onPage(gesture.translation(in: nil).x)
+            case .ended: parent.onPageEnd(gesture.velocity(in: nil).x, gesture.translation(in: nil).x)
+            case .cancelled, .failed: parent.onPageEnd(0, 0)
+            default: break
+            }
+        }
+    }
+}
+
 /// Картинка в системной прокрутке с увеличением. Пока картинка не увеличена, вертикальное
 /// движение пальца тащит её (`onDrag`), а отпускание сообщает скорость и расстояние (`onEnd`);
 /// горизонтальное — листает (`onPage`/`onPageEnd`), если `pageable`.
 private struct ZoomableImage: UIViewRepresentable {
     let image: UIImage
+    let holder: ViewerScroll
     var pageable = false
     var onDrag: (CGSize) -> Void = { _ in }
     var onEnd: (_ velocity: CGFloat, _ distance: CGFloat) -> Void = { _, _ in }
@@ -1032,6 +1248,7 @@ private struct ZoomableImage: UIViewRepresentable {
 
     func makeUIView(context: Context) -> ZoomScrollView {
         let scroll = ZoomScrollView(image: image)
+        holder.view = scroll
         scroll.delegate = context.coordinator
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
@@ -1119,6 +1336,9 @@ private struct ZoomableImage: UIViewRepresentable {
             let shift = gesture.translation(in: nil)
             let velocity = gesture.velocity(in: nil)
             switch gesture.state {
+            case .began:
+                // Путь до признания жеста не считается: картинка отскакивала на него разом.
+                gesture.setTranslation(.zero, in: nil)
             case .changed:
                 if axis == .horizontal {
                     onPage(shift.x)
@@ -1126,10 +1346,12 @@ private struct ZoomableImage: UIViewRepresentable {
                     onDrag(CGSize(width: shift.x * 0.35, height: shift.y))
                 }
             case .ended, .cancelled, .failed:
+                // Прерванный системой жест ничего не решает: картинка возвращается.
+                let done = gesture.state == .ended
                 if axis == .horizontal {
-                    onPageEnd(velocity.x, shift.x)
+                    onPageEnd(done ? velocity.x : 0, done ? shift.x : 0)
                 } else {
-                    onEnd(velocity.y, shift.y)
+                    onEnd(done ? velocity.y : 0, done ? shift.y : 0)
                 }
                 axis = nil
             default:
@@ -1210,8 +1432,11 @@ final class ZoomScrollView: UIScrollView {
     /// Меньше экрана по стороне — по центру этой стороны (и при увеличении тоже).
     func centerImage() {
         var frame = imageView.frame
-        frame.origin.x = frame.width < bounds.width ? ((bounds.width - frame.width) / 2).rounded() : 0
-        frame.origin.y = frame.height < bounds.height ? ((bounds.height - frame.height) / 2).rounded() : 0
+        // Под пальцами место не округляется: картинка шла ступеньками. Без увеличения — ровно `fitRect`.
+        let whole = zoomScale == 1
+        func middle(_ space: CGFloat) -> CGFloat { whole ? (space / 2).rounded() : space / 2 }
+        frame.origin.x = frame.width < bounds.width ? middle(bounds.width - frame.width) : 0
+        frame.origin.y = frame.height < bounds.height ? middle(bounds.height - frame.height) : 0
         if frame.origin != imageView.frame.origin { imageView.frame = frame }
     }
 }

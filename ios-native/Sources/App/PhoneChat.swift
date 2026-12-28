@@ -22,6 +22,8 @@ final class StatsBox: @unchecked Sendable {
 struct PhonePrompt {
     var messages: [(role: String, content: String)] = []
     var images: [Data] = []
+    /// У последнего вопроса есть картинка, которую модель увидит.
+    var pictured = false
     /// Инструкция (с инструментами) и выжимка начала переписки: вместе они — первое сообщение.
     var instruction = ""
     var head = ""
@@ -29,6 +31,23 @@ struct PhonePrompt {
     var covered = 0
     /// Инструменты, описанные в инструкции.
     var toolbox: PhoneToolbox?
+}
+
+/// Сколько места в контексте свободно для сведений к вопросу. Считается при первой надобности и один раз: обычному вопросу без
+/// поиска и баз знаний счёт по всей переписке только задерживал бы ответ.
+@MainActor
+final class PhoneRoom {
+    private var known: Int?
+    private let count: () async -> Int
+
+    init(_ count: @escaping () async -> Int) { self.count = count }
+
+    func tokens() async -> Int {
+        if let known { return known }
+        let value = await count()
+        known = value
+        return value
+    }
 }
 
 /// Что делает модель телефона.
@@ -167,6 +186,8 @@ extension AppModel {
         do {
             // До загрузки модели: файлы и она вместе могли бы не поместиться в памяти.
             await readFiles(id)
+            // Вопрос сперва на диске: загрузку модели приложение может и не пережить.
+            if phone.loadedFile != file { await store.settled() }
             if stopping(id) { throw PhoneLoadCancelled() }
             try await waitForPhone(id, file: file)
             held = true
@@ -294,19 +315,26 @@ extension AppModel {
     }
 
     /// Готовый ответ — в ленту. Разбор длинной сессии идёт вне главного потока; пока он шёл, переписку могли дописать.
-    func settleMessages(_ id: String) async {
+    func settleMessages(_ name: String) async {
+        // За это время сессию могли удалить — показывать нечего, а разошедшаяся с ПК живёт под новым именем.
+        func current() -> String? { [name, actualID(name)].first { rawChats[$0] != nil } }
         for _ in 0..<3 {
-            let raw = rawChats[id]?.messages ?? []
+            guard let id = current(), let raw = rawChats[id]?.messages else { return }
             let items = await Task.detached(priority: .userInitiated) { () -> [FeedMessage] in
                 let items = FeedMessage.build(from: raw.map { ChatMessage(json: $0) })
                 InlineMarkdown.warm(items.suffix(30))
                 return items
             }.value
-            guard rawChats[id]?.messages.count == raw.count else { continue }
+            guard let now = rawChats[id]?.messages, Self.untouched(now, since: raw) else { continue }
             showFeed(id, items)
             return
         }
-        showMessages(id)
+        if let id = current() { showMessages(id) }
+    }
+
+    /// Переписку не меняли с тех пор, как взяли эту копию: правка, вариант или ветка создают новый массив.
+    private static func untouched(_ now: [[String: Any]], since copy: [[String: Any]]) -> Bool {
+        now.count == copy.count && now.withUnsafeBufferPointer { a in copy.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress } }
     }
 
     private func showFeed(_ id: String, _ list: [FeedMessage]) {
@@ -319,7 +347,7 @@ extension AppModel {
         threadCache[id] = items
         guard activeChatID == id else { return }
         takeSettled(id, items: items)
-        thread = items
+        if items != thread { thread = items }
         threadChatID = id
         threadState = .loaded
     }
@@ -375,6 +403,7 @@ extension AppModel {
         var answer = PhoneAnswer()
         // Файл самого вопроса, который не прочитался при отправке: модель узнает о нём хотя бы это.
         if !stopping(id) { await readFiles(id) }
+        if !stopping(id) { await PhoneFiles.prepare(rawChats[id]?.messages ?? [], capacity: phone.contextSize) }
         // Переписка не помещается — сперва сжимается начало; не вышло — движок сам отбросит старое.
         if !stopping(id) { _ = try? await compactPhone(id, model: model) }
         // Где кончается переписка для этого ответа и с чего модель продолжает.
@@ -390,7 +419,7 @@ extension AppModel {
             answer.findings = await phoneFindings(id, model: model, upTo: end)
         }
         guard !stopping(id) else { return answer }
-        var request = phonePrompt(id, model: model, upTo: end, blocks: answer.findings.blocks)
+        var request = phonePrompt(id, model: model, upTo: end, blocks: answer.findings.blocks, images: true)
         // Продолжению инструменты не нужны: модель дописывает готовый текст.
         let toolbox = sampling.prefix.isEmpty ? request.toolbox : nil
         if toolbox != nil { sampling.stop.append(PhoneToolFormat.close) }
@@ -539,20 +568,22 @@ extension AppModel {
         guard let question = (rawChats[id]?.messages ?? []).prefix(end).last(where: { ($0["role"] as? String) == "user" })?["content"] as? String else {
             return PhoneFindings()
         }
-        let prompt = phonePrompt(id, model: model, upTo: end)
-        let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
-        let file = PhoneModelID.file(of: model)
-        let used = await phone.count(file, session: id, messages: prompt.messages, thinking: thinking, busy: true) ?? 0
-        // Подсчёт мог ждать чужого ответа.
-        guard !stopping(id) else { return PhoneFindings() }
-        let reserve = PhoneBudget.reserve(capacity: phone.contextSize, maxTokens: PhoneSampling(config: modelConfig(model)).maxTokens)
-        let free = max(0, phone.contextSize - used - reserve)
-        let work = Task { await collectForPhone(id, model: model, question: question, upTo: end, free: free) }
+        let room = PhoneRoom { [self] in await freeTokens(id, model: model, upTo: end) }
+        let work = Task { await collectForPhone(id, model: model, question: question, upTo: end, free: room) }
         phoneFinding[id] = work
         defer { phoneFinding[id] = nil }
         let findings = await work.value
         if !stopping(id) { lives[id]?.phase = "Генерация ответа…" }
         return findings
+    }
+
+    /// Сколько токенов контекста останется для сведений к вопросу.
+    private func freeTokens(_ id: String, model: String, upTo end: Int) async -> Int {
+        let prompt = phonePrompt(id, model: model, upTo: end)
+        let thinking = (phoneAnswerConfig(model, chat: id)["thinking"] as? Bool) ?? false
+        let used = await phone.count(PhoneModelID.file(of: model), session: id, messages: prompt.messages, thinking: thinking, busy: true) ?? 0
+        let reserve = PhoneBudget.reserve(capacity: phone.contextSize, maxTokens: PhoneSampling(config: modelConfig(model)).maxTokens)
+        return max(0, phone.contextSize - used - reserve)
     }
 
     /// Инструкция модели телефона: своя у модели, сегодняшняя дата (часов у модели нет) и память о пользователе.
@@ -565,8 +596,9 @@ extension AppModel {
 
     /// Переписка для модели телефона: инструкция с выжимкой начала, вопросы и ответы, картинки последнего вопроса — старые
     /// занимали бы весь контекст. `upTo` — сколько первых сообщений брать. `blocks` — сведения к последнему вопросу
-    /// (найденное, отрывки): они идут вместе с ним, чтобы начало переписки не менялось и не читалось заново.
-    func phonePrompt(_ id: String, model: String, upTo end: Int? = nil, blocks: [String] = []) -> PhonePrompt {
+    /// (найденное, отрывки): они идут вместе с ним, чтобы начало переписки не менялось и не читалось заново. `images` — достать
+    /// и сами картинки: подсчёту и служебным запросам они не нужны.
+    func phonePrompt(_ id: String, model: String, upTo end: Int? = nil, blocks: [String] = [], images: Bool = false) -> PhonePrompt {
         var prompt = PhonePrompt()
         prompt.instruction = phoneInstruction(id, model: model)
         let all = rawChats[id]?.messages ?? []
@@ -579,14 +611,17 @@ extension AppModel {
         let lastQuestion = messages.lastIndex { ($0["role"] as? String) == "user" }
         if let lastQuestion, phone.visionFile(for: PhoneModelID.file(of: model)) != nil {
             for file in (messages[lastQuestion]["attachments"] as? [[String: Any]]) ?? [] {
-                guard let url = file["dataUrl"] as? String, FeedAttachment.kind(ofDataURL: url) == .image,
-                      let bytes = ImageStore.decode(dataURL: url) else { continue }
-                prompt.images.append(bytes)
+                guard let url = file["dataUrl"] as? String, FeedAttachment.kind(ofDataURL: url) == .image else { continue }
+                if images {
+                    guard let bytes = ImageStore.decode(dataURL: url) else { continue }
+                    prompt.images.append(bytes)
+                }
+                prompt.pictured = true
             }
         }
         var system = [prompt.instruction, prompt.head].filter { !$0.isEmpty }.joined(separator: "\n\n")
         // С картинкой инструментов нет: каждый их шаг смотрел бы её заново.
-        if prompt.images.isEmpty, let toolbox = phoneToolbox(id, model: model) {
+        if !prompt.pictured, let toolbox = phoneToolbox(id, model: model) {
             prompt.toolbox = toolbox
             system = toolbox.format.instruction(system, tools: toolbox.tools)
             prompt.instruction = toolbox.format.instruction(prompt.instruction, tools: toolbox.tools)
@@ -604,7 +639,7 @@ extension AppModel {
                 }
                 content = Self.phoneQuestion(content, blocks: parts)
             }
-            let withImages = index == lastQuestion && !prompt.images.isEmpty
+            let withImages = index == lastQuestion && prompt.pictured
             guard withImages || !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             // Страницы, файлы, отрывки и вставленный текст — данные: служебные метки в них остаются текстом.
             prompt.messages.append((role: role, content: PhoneMarkup.plain(role == "assistant" ? PhoneChatFormat.clean(content) : content)))

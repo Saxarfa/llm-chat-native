@@ -177,10 +177,10 @@ enum ChatParameters {
         return nil
     }
 
-    /// Значение для сохранения: целое — как `Int`, дробное — округлённое до шага.
+    /// Значение для сохранения: целое — как `Int`, дробное — до тысячных. Ползунок выравнивает по шагу сам (`ParameterRow.snap`),
+    /// а набранное остаётся как набрали.
     static func stored(_ value: Double, spec: ParameterSpec) -> Any {
         if spec.isInteger { return Int(value.rounded()) }
-        let rounded = (value / spec.step).rounded() * spec.step
-        return (rounded * 1000).rounded() / 1000
+        return (value * 1000).rounded() / 1000
     }
 }

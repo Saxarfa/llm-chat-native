@@ -32,4 +32,22 @@ final class ReasoningStepsTests: XCTestCase {
         XCTAssertEqual(tail.first?.heading, "Готовлю пример")
         XCTAssertEqual(tail.first?.body, "")
     }
+
+    /// Растущие рассуждения (`ReasoningStream`) делятся так же, как целиком, на каждом шаге.
+    func testStreamMatchesFullParse() {
+        let samples = [
+            "**Разбираю вопрос**\n\nПользователь спрашивает.\nВторая строка.\n\n\n\n## Проверяю\nОдин писатель.\n\n**Готовлю**\n\n**Пишу**\n\nконец 🙂\n\n",
+            "\n\n  текст\n \n\n#\n\n****\n\n# Раз\n\n",
+            "**Раз**\r\n\r\nтекст\r\n\r\n**Два**\r\nещё",
+        ]
+        for sample in samples {
+            var stream = ReasoningStream()
+            var shown = ""
+            for scalar in sample.unicodeScalars {
+                shown.unicodeScalars.append(scalar)
+                XCTAssertEqual(stream.update(shown), ReasoningSteps.parse(shown), shown.debugDescription)
+            }
+            XCTAssertEqual(stream.update("Другое\n\n**Шаг**"), ReasoningSteps.parse("Другое\n\n**Шаг**"))
+        }
+    }
 }

@@ -174,7 +174,8 @@ struct ImageGeneratorSection: View {
             ChoiceRow(title: "Источник изображений", choices: ImageGenerator.sources, selected: value.source) { source in
                 save(value) {
                     $0.source = source
-                    if source == "local", $0.checkpoint.isEmpty { $0.checkpoint = checkpoints.first ?? "" }
+                    // Пустое имя сервер не принимает, а список мог ещё не прийти; запасное — как на сайте.
+                    if source == "local", $0.checkpoint.isEmpty { $0.checkpoint = checkpoints.first ?? "anima_baseV10.safetensors" }
                 }
             }
             if value.source == "local" {
@@ -383,10 +384,12 @@ struct DataPage: View {
 
     private func read(_ url: URL) {
         run(ChatArchive.invalid) {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            let data = try Data(contentsOf: url)
-            archive = try ChatArchive.read(data)
+            // Копия — десятки мегабайт: читается и разбирается вне главного потока.
+            archive = try await Task.detached(priority: .userInitiated) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                return try ChatArchive.read(try Data(contentsOf: url))
+            }.value
             return nil
         }
     }
@@ -434,13 +437,17 @@ struct KnowledgeUndoBar: View {
                     Spacer(minLength: 8)
                     Button("Восстановить") {
                         busy = true
+                        problem = nil
                         Task {
                             do {
                                 try await model.restoreKnowledge()
                                 Haptics.success()
                             } catch {
-                                problem = (error as? APIError)?.message ?? "Не удалось восстановить."
+                                let issue = error as? APIError
+                                problem = issue?.message ?? "Не удалось восстановить."
                                 Haptics.error()
+                                // Восстанавливать уже нечего.
+                                if issue?.status == 404, model.knowledgeUndo == undo { model.knowledgeUndo = nil }
                             }
                             busy = false
                         }
@@ -452,6 +459,8 @@ struct KnowledgeUndoBar: View {
                 }
                 .padding(.horizontal, RowMetrics.plainLeading)
             }
+            .onChange(of: undo) { _, _ in problem = nil }
+            .onDisappear { problem = nil }
         }
     }
 }
@@ -462,6 +471,10 @@ struct SettingsTextRow: View {
     let saved: String
     let onSave: (String) -> Void
     @State private var text = ""
+    /// Сохранённое, с которого начали править.
+    @State private var base = ""
+    /// Отправленное: отвергнутое не уходит второй раз при закрытии страницы.
+    @State private var sent: String?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -479,14 +492,24 @@ struct SettingsTextRow: View {
         }
         .padding(.horizontal, RowMetrics.plainLeading)
         .padding(.vertical, 12)
-        .onAppear { text = saved }
-        .onChange(of: saved) { _, value in if !focused { text = value } }
-        .onChange(of: focused) { _, on in if !on { commit() } }
+        .onAppear {
+            text = saved
+            base = saved
+        }
+        .onChange(of: saved) { _, value in
+            // Своё отправленное и возврат к прежнему после отказа ПК: набранное остаётся.
+            if value == sent || (sent != nil && value == base) { return }
+            if !focused { text = value }
+            base = value
+        }
+        .onChange(of: focused) { _, on in if on { sent = nil } else { commit() } }
         .onDisappear { commit() }
     }
 
     private func commit() {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value != saved { onSave(value) }
+        guard value != saved, value != sent else { return }
+        sent = value
+        onSave(value)
     }
 }

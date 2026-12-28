@@ -187,6 +187,40 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(AgentText.userWords("Проверь\n\n[Проверка] Найди ошибки в этих изменениях."), "Проверь")
         XCTAssertEqual(AgentText.userWords("Обычный [План] текст"), "Обычный [План] текст")
         XCTAssertEqual(AgentText.lastLines("а\nб\nв\n\n", 2), "б\nв")
+        XCTAssertEqual(AgentText.lastLines("а\n\nб", 2), "\nб")
+        XCTAssertEqual(AgentText.lastLines("одна", 6), "одна")
+        XCTAssertEqual(AgentText.lastLines("\n\n", 3), "")
+    }
+
+    /// Лента, собранная по кускам с конца, та же, что собранная целиком.
+    func testTailMatchesTheWholeFeed() {
+        var feed = AgentFeed(), shown: [AgentBlock] = []
+        func step(_ items: [[String: Any]], keep expected: Int) {
+            feed.apply(["type": "items", "items": items])
+            guard let (keep, tail) = feed.tail(after: shown) else { return XCTFail("изменения не замечены") }
+            XCTAssertEqual(keep, expected)
+            shown.replaceSubrange(keep..., with: tail)
+            XCTAssertEqual(shown, AgentBlock.blocks(feed.items))
+        }
+        step([["id": "u1", "kind": "user", "text": "Сделай"]], keep: 0)
+        step([["id": "r1", "kind": "reasoning", "text": "…"], command("c1", state: "run")], keep: 1)
+        step([command("c1"), command("c2", state: "run")], keep: 1)
+        step([["id": "d1", "kind": "todos"], command("c2"), command("c3")], keep: 1)
+        step([["id": "t1", "kind": "text", "text": "Готово"]], keep: 1)
+        step([["id": "u2", "kind": "user", "text": "Ещё"]], keep: 3)
+        step([command("c1", output: "Код выхода: 1 · 1 с")], keep: 1)
+        XCTAssertNil(feed.tail(after: shown))
+    }
+
+    func testOpeningIsMeasuredByHeight() {
+        let short = (0..<200).map { AgentBlock.item(item(["id": "t\($0)", "kind": "text", "text": "Да"])) }
+        let long = short.map { AgentBlock.item(item(["id": $0.id, "kind": "text", "text": String(repeating: "слово ", count: 2000)])) }
+        XCTAssertEqual(200 - AgentBudget.openingSkip(long), 3)
+        let taken = 200 - AgentBudget.openingSkip(short)
+        XCTAssertTrue(taken > 10 && taken < 40)
+        XCTAssertEqual(AgentBudget.openingSkip(Array(short.prefix(2))), 0)
+        XCTAssertEqual(AgentBudget.openingSkip([]), 0)
+        XCTAssertEqual(AgentBudget.count(short, before: 1, budget: AgentBudget.portion, least: 2, most: 30), 1)
     }
 
     func testFolders() {

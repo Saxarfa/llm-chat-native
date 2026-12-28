@@ -35,8 +35,13 @@ struct RecentsScreen: View {
     @State private var renaming: ChatSummary?
     @State private var deleting: ChatSummary?
 
+    /// Удалённая папка (из шторки или на сайте) возвращает прежний фильтр.
+    private var place: ChatFolder? {
+        folder.flatMap { id in model.folders.first { $0.id == id } }
+    }
+
     private var shown: [ChatSummary] {
-        if let folder { return model.listedChats.filter { $0.folderID == folder } }
+        if let place { return model.listedChats.filter { $0.folderID == place.id } }
         return filter == .pinned ? model.listedChats.filter(\.pinned) : model.listedChats
     }
 
@@ -47,7 +52,7 @@ struct RecentsScreen: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 let chats = shown
                 if chats.isEmpty {
-                    Text(folder != nil ? "Папка пуста" : filter == .pinned ? "Закрепленных сессий нет" : "Сессий пока нет")
+                    Text(place != nil ? "Папка пуста" : filter == .pinned ? "Закрепленных сессий нет" : "Сессий пока нет")
                         .font(.system(size: TextSize.note))
                         .foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity)
@@ -85,7 +90,7 @@ struct RecentsScreen: View {
         .refreshable { await model.refreshChats() }
         .softEdgeBar(edge: .top, tint: Theme.page) {
             ZStack {
-                Text(model.folders.first { $0.id == folder }?.name ?? "Недавние")
+                Text(place?.name ?? "Недавние")
                     .font(.system(size: TextSize.body, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
@@ -163,7 +168,7 @@ struct RecentsScreen: View {
 
     /// Фильтр и папка — один выбор в меню.
     private var shownPart: Binding<String> {
-        Binding(get: { folder.map { "folder:" + $0 } ?? filter.rawValue }, set: { value in
+        Binding(get: { place.map { "folder:" + $0.id } ?? filter.rawValue }, set: { value in
             if value.hasPrefix("folder:") {
                 folder = String(value.dropFirst("folder:".count))
             } else {
@@ -194,6 +199,7 @@ struct RecentsScreen: View {
                 .glassChrome(Circle())
                 .contentShape(Circle())
         }
+        .modifier(DrawerLock())
         .accessibilityLabel("Фильтр сессий")
         .accessibilityIdentifier("recents.filter")
     }

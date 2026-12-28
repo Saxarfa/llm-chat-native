@@ -49,11 +49,13 @@ extension AppModel {
     func makeDefault() async {
         let id = activeModelID
         guard !PhoneModelID.isPhone(id) else { return }
+        // Обе правки — сразу: отметка «по умолчанию» не ждёт ответа ПК на первую.
+        async let model = saveShared(["model": id])
         if let level = panelChoice?.level {
             if case .levels? = settings.reasoning(id) { await setModelValue("reasoning_strength", level, model: id) }
             else { await setModelValue("thinking", level == "on", model: id) }
         }
-        _ = await saveShared(["model": id])
+        _ = await model
     }
 
     /// «Мои модели» чата или «Агента»; `nil` — вернуть подобранный список.

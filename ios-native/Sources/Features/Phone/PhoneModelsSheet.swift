@@ -27,7 +27,7 @@ struct PhoneModelsSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     PhoneLoadedCard()
                     installedSection
-                    downloadsSection
+                    DownloadsSection()
                     if !phone.installed.isEmpty { memorySection }
                     searchSection
                     toolsSection
@@ -35,6 +35,10 @@ struct PhoneModelsSheet: View {
                 .padding(.horizontal, RowMetrics.cardInset)
                 .padding(.top, 4)
                 .padding(.bottom, 32)
+                // Карточка модели, загрузки и строки появляются плавно, а не сдвигают список одним кадром.
+                .animation(Theme.appear, value: (phone.loadingFile ?? phone.loadedFile) != nil)
+                .animation(Theme.appear, value: phone.downloadKeys)
+                .animation(Theme.appear, value: phone.installed.map(\.file))
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.sheet)
@@ -60,7 +64,7 @@ struct PhoneModelsSheet: View {
             if phone.results.isEmpty { await phone.search() }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: "gguf") ?? .data, .data]) { result in
-            if case .success(let url) = result { phone.importFile(url) }
+            if case .success(let url) = result { Task { await phone.importFile(url) } }
         }
         .alert("Токен Hugging Face", isPresented: $editingToken) {
             SecureField("hf_…", text: $tokenDraft)
@@ -244,21 +248,6 @@ struct PhoneModelsSheet: View {
         }
     }
 
-    // MARK: - Загрузки
-
-    @ViewBuilder private var downloadsSection: some View {
-        let items = phone.downloads.values.sorted { $0.file < $1.file }
-        if !items.isEmpty {
-            SectionCaption(text: "Загрузки")
-            SettingsCard {
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    if index > 0 { CardDivider() }
-                    DownloadRow(item: item)
-                }
-            }
-        }
-    }
-
     // MARK: - Поиск
 
     @ViewBuilder private var searchSection: some View {
@@ -339,6 +328,7 @@ struct PhoneModelsSheet: View {
                     Label("Добавить файл GGUF из «Файлов»", line: "folder", size: IconSize.row)
                         .foregroundStyle(Theme.ink)
                     Spacer()
+                    if phone.importing != nil { ProgressView().controlSize(.small).tint(Theme.muted) }
                 }
                 .font(.system(size: RowMetrics.text))
                 .padding(.horizontal, RowMetrics.plainLeading)
@@ -346,6 +336,7 @@ struct PhoneModelsSheet: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(PressScaleStyle())
+            .disabled(phone.importing != nil)
             CardDivider()
             Button {
                 tokenDraft = ""
@@ -516,12 +507,34 @@ private struct PhonePowerButton: View {
     }
 }
 
+/// Раздел «Загрузки». Отдельный вид, и ход читает только сама строка: он меняется четыре раза в секунду и перерисовывал бы всё окно.
+private struct DownloadsSection: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let keys = model.phone.downloadKeys
+        if !keys.isEmpty {
+            SectionCaption(text: "Загрузки")
+            SettingsCard {
+                ForEach(Array(keys.enumerated()), id: \.element) { index, file in
+                    if index > 0 { CardDivider() }
+                    DownloadRow(file: file)
+                }
+            }
+        }
+    }
+}
+
 /// Строка загрузки: ход, отмена или повтор.
 private struct DownloadRow: View {
     @Environment(AppModel.self) private var model
-    let item: PhoneModels.Download
+    let file: String
 
     var body: some View {
+        if let item = model.phone.downloads[file] { row(item) }
+    }
+
+    private func row(_ item: PhoneModels.Download) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             let projector = item.file.hasPrefix(PhoneModels.visionPrefix)
             let title = projector ? "Зрение · " + PhoneModelNames.title(String(item.file.dropFirst(PhoneModels.visionPrefix.count)))
@@ -676,7 +689,6 @@ struct PhoneRepoView: View {
 
     private func fileRow(_ file: HFFile) -> some View {
         let installed = phone.installed.contains { $0.file == file.file }
-        let download = phone.downloads[file.file]
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(file.quant ?? file.file)
@@ -702,16 +714,10 @@ struct PhoneRepoView: View {
                 Label("На телефоне", line: "checkmark", size: IconSize.badge)
                     .font(.system(size: TextSize.caption))
                     .foregroundStyle(Theme.muted)
-            } else if let download {
-                if download.isFailed {
-                    downloadButton(file, title: "Повторить")
-                } else {
-                    Text("\(Int(download.progress * 100))%")
-                        .font(.system(size: TextSize.caption).monospacedDigit())
-                        .foregroundStyle(Theme.muted)
-                }
+            } else if phone.downloadKeys.contains(file.file) {
+                RepoFileProgress(repo: repo, file: file)
             } else {
-                downloadButton(file, title: "Скачать")
+                RepoDownloadButton(repo: repo, file: file, title: "Скачать")
             }
         }
         .padding(.horizontal, RowMetrics.plainLeading)
@@ -720,10 +726,36 @@ struct PhoneRepoView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("phone.file")
     }
+}
 
-    private func downloadButton(_ file: HFFile, title: String) -> some View {
+/// Ход загрузки в строке файла: читает его только эта подпись, а не весь список.
+private struct RepoFileProgress: View {
+    @Environment(AppModel.self) private var model
+    let repo: String
+    let file: HFFile
+
+    var body: some View {
+        if let download = model.phone.downloads[file.file] {
+            if download.isFailed {
+                RepoDownloadButton(repo: repo, file: file, title: "Повторить")
+            } else {
+                Text("\(Int(download.progress * 100))%")
+                    .font(.system(size: TextSize.caption).monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+            }
+        }
+    }
+}
+
+private struct RepoDownloadButton: View {
+    @Environment(AppModel.self) private var model
+    let repo: String
+    let file: HFFile
+    let title: String
+
+    var body: some View {
         Button {
-            Task { await phone.download(repo: repo, file: file) }
+            Task { await model.phone.download(repo: repo, file: file) }
         } label: {
             Text(title)
                 .font(.system(size: TextSize.note, weight: .semibold))

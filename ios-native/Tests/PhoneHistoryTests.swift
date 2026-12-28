@@ -170,4 +170,36 @@ final class PhoneHistoryTests: XCTestCase {
         XCTAssertFalse(PhoneService.keeps(PhoneService.compact))
         XCTAssertTrue(PhoneService.keeps("chat_1"))
     }
+
+    /// Диск идёт в своей очереди: открытое заново хранилище видит последнее, поздняя запись не возвращает удалённое, а запись с тем
+    /// же содержимым файл не трогает.
+    @MainActor
+    func testStoreWritesAsideInOrder() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = PhoneStore(folder: folder)
+        func chat(_ id: String, _ title: String) -> LocalChat {
+            LocalChat(id: id, title: title, model: "phone/m.gguf", messages: dialog(), overrides: [:], created: 1, serverUpdatedAt: 0, changed: 2, dirty: true)
+        }
+        for index in 1...30 {
+            store.put(chat("a", "v\(index)"))
+            store.put(chat("b", "v\(index)"))
+        }
+        store.remove("b")
+        let next = PhoneStore(folder: folder)
+        XCTAssertEqual(next.chats["a"]?.title, "v30")
+        XCTAssertNil(next.chats["b"])
+
+        let file = folder.appendingPathComponent("chats").appendingPathComponent(PhoneStore.fileName("a"))
+        next.flush()
+        try FileManager.default.removeItem(at: file)
+        next.put(chat("a", "v30"), written: true)
+        next.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        next.put(chat("a", "v31"))
+        next.put(chat("c", "ещё пишется"))
+        next.clear()
+        next.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), "после выхода на диске ничего не остаётся")
+    }
 }

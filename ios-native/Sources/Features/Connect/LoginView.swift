@@ -54,6 +54,7 @@ struct LoginView: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
         }
+        .animation(Theme.appear, value: error)
     }
 
     private func submit() {

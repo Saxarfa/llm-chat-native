@@ -466,6 +466,7 @@ struct ParameterRow: View {
                 }
                 .font(.system(size: TextSize.caption))
                 .foregroundStyle(Theme.subtle)
+                .transition(.opacity)
             }
         }
         .padding(.horizontal, RowMetrics.plainLeading)
@@ -551,13 +552,25 @@ struct ParameterRow: View {
     }
 }
 
+/// Недописанные инструкции: уход со страницы модели и свёрнутый раздел текст не теряют. Живут до закрытия приложения.
+@MainActor
+private enum InstructionDrafts {
+    static var texts: [String: String] = [:]
+}
+
 /// Многострочный текст с кнопкой «Сохранить» — для инструкций модели.
 struct InstructionEditor: View {
     let placeholder: String
     let saved: String
+    /// Чья это инструкция: аккаунт и модель.
+    let key: String
+    /// Растёт, когда поставлена готовая инструкция: набранное уступает ей.
+    let replaced: Int
     let onSave: (String) async -> Bool
 
     @State private var text = ""
+    /// Сохранённое, от которого начали править.
+    @State private var base = ""
     @State private var saving = false
 
     var body: some View {
@@ -591,8 +604,13 @@ struct InstructionEditor: View {
                 Button {
                     Keyboard.hide()
                     saving = true
+                    let sent = text
                     Task {
-                        if await onSave(text) { Haptics.success() }
+                        if await onSave(sent) {
+                            base = sent
+                            InstructionDrafts.texts[key] = text == sent ? nil : text
+                            Haptics.success()
+                        }
                         saving = false
                     }
                 } label: {
@@ -613,9 +631,20 @@ struct InstructionEditor: View {
         .padding(12)
         // Несохранённый промпт не теряется от случайного свайпа окна вниз: есть «Сохранить» и «Отменить».
         .interactiveDismissDisabled(text != saved)
-        .onAppear { text = saved }
+        .onAppear {
+            text = InstructionDrafts.texts[key] ?? saved
+            base = saved
+        }
+        .onChange(of: text) { _, new in InstructionDrafts.texts[key] = new == saved ? nil : new }
         .onChange(of: saved) { _, new in
-            if !saving { text = new }
+            guard !saving else { return }
+            // Набранное остаётся и после отказа ПК, и если инструкцию сменили на сайте.
+            if text == base { text = new }
+            base = new
+        }
+        .onChange(of: replaced) { _, _ in
+            text = saved
+            base = saved
         }
     }
 }

@@ -16,6 +16,7 @@ struct ModelSettingsSheet: View {
                 VStack(alignment: .leading, spacing: 12) {
                     ModelParameters(modelID: id)
                 }
+                .animation(Theme.appear, value: ModelParameters.rows(model, id))
                 .id(id)
                 .padding(.horizontal, RowMetrics.plainLeading)
                 .padding(.bottom, 32)
@@ -68,6 +69,12 @@ struct ModelParameters: View {
     @State private var tools = false
     @State private var generator = false
     @State private var confirmReset = false
+    @State private var promptReplaced = 0
+
+    /// От чего появляются и исчезают строки: по нему их стек раздвигается плавно.
+    static func rows(_ model: AppModel, _ id: String) -> [String] {
+        model.savedModelValues(id).keys.sorted() + ["\(model.modelConfig(id)["thinking"] as? Bool ?? true)"]
+    }
 
     var body: some View {
         let config = model.modelConfig(modelID)
@@ -90,8 +97,11 @@ struct ModelParameters: View {
                         set("thinking", value)
                     }
                     if thinkingOn {
-                        CardDivider()
-                        reasoningLimit(config)
+                        Group {
+                            CardDivider()
+                            reasoningLimit(config)
+                        }
+                        .transition(.opacity)
                     }
                 } else if phoneThinking == .always {
                     reasoningLimit(config)
@@ -162,11 +172,13 @@ struct ModelParameters: View {
         }
         if showsInstruction && instruction {
             PromptPresetBar(current: ChatConfig.text(config["systemPrompt"]) ?? "") { text in
-                await model.saveModelInstruction(text, model: modelID)
+                let done = await model.saveModelInstruction(text, model: modelID)
+                if done { promptReplaced += 1 }
+                return done
             }
             SettingsCard {
-                InstructionEditor(placeholder: "Системный промпт",
-                                  saved: ChatConfig.text(config["systemPrompt"]) ?? "") { text in
+                InstructionEditor(placeholder: "Системный промпт", saved: ChatConfig.text(config["systemPrompt"]) ?? "",
+                                  key: (model.user.map { "\($0.id)" } ?? "") + "|" + modelID, replaced: promptReplaced) { text in
                     await model.saveModelInstruction(text, model: modelID)
                 }
             }
@@ -280,7 +292,8 @@ private struct PhoneAbilitiesSection: View {
         let hasMTP = phone.infos[file]?.hasMTP == true
         let sees = phone.visionFile(for: file) != nil
         let item = phone.installed.first { $0.file == file }
-        let fetching = phone.downloads[PhoneModels.visionKey(for: file)] != nil
+        // Сорвавшаяся загрузка остаётся в списке — «Добавить» должна вернуться.
+        let fetching = phone.downloads[PhoneModels.visionKey(for: file)].map { !$0.isFailed } ?? false
 
         SectionCaption(text: "Умения")
         SettingsCard {

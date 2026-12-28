@@ -158,15 +158,20 @@ struct WebPictureView: View {
     let caption: String
     let path: String
     @State private var image: UIImage?
+    /// Чья это картинка: у другого варианта ответа на том же месте — другая.
+    @State private var loadedPath: String?
     @State private var key: String?
     @State private var failed = false
     @State private var probe = FrameProbe()
 
     private var info: WebPicture? { pictures.first { $0.path == path } }
 
+    /// Загруженная раньше картинка стоит с первого кадра.
+    private var picture: UIImage? { (loadedPath == path ? image : nil) ?? ImageStore.image(Self.tileKey("web:" + path)) }
+
     private var ratio: CGFloat {
         if let info, info.width > 0, info.height > 0 { return CGFloat(info.width) / CGFloat(info.height) }
-        if let image, image.size.height > 0 { return image.size.width / image.size.height }
+        if let picture, picture.size.height > 0 { return picture.size.width / picture.size.height }
         return 1.5
     }
 
@@ -174,7 +179,7 @@ struct WebPictureView: View {
         VStack(alignment: .leading, spacing: 6) {
             Button(action: open) { frame }
                 .buttonStyle(PressScaleStyle())
-                .disabled(image == nil && !failed)
+                .disabled(picture == nil && !failed)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if !caption.isEmpty { Text(caption).foregroundStyle(Theme.muted) }
                 if let source = info?.source { Link("Источник", destination: source).foregroundStyle(Theme.accent) }
@@ -187,14 +192,14 @@ struct WebPictureView: View {
     private var frame: some View {
         ZStack {
             Theme.surface
-            if let image {
-                Image(uiImage: image).resizable().scaledToFit().transition(.opacity)
+            if let picture {
+                Image(uiImage: picture).resizable().scaledToFit().transition(.opacity)
             } else {
                 LineIcon(failed ? "arrow.clockwise" : "photo", size: IconSize.large)
                     .foregroundStyle(Theme.subtle)
             }
         }
-        .animation(Theme.appear, value: image == nil)
+        .animation(Theme.appear, value: picture == nil)
         .aspectRatio(min(max(ratio, 0.5), 3), contentMode: .fit)
         .frame(maxHeight: 420)
         .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
@@ -204,27 +209,44 @@ struct WebPictureView: View {
 
     private func open() {
         guard !DrawerSwipe.blocksTaps else { return }
-        guard let key, let image else {
+        guard let key, let picture else {
             failed = false
             Task { await load() }
             return
         }
         Keyboard.hide()
-        model.viewer = ViewerItem(source: .attachment(key), origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.control, image: image))
+        model.viewer = ViewerItem(source: .attachment(key), origin: ViewerOrigin(frame: probe.frame, cornerRadius: Radius.control, image: picture,
+                                                                                        place: { [probe] in probe.frame }))
     }
 
     private func load() async {
+        if loadedPath != path {
+            loadedPath = path
+            image = nil
+            key = nil
+            failed = false
+        }
         guard image == nil else { return }
         guard let loaded = await model.webPicture(path) else {
             if !Task.isCancelled { failed = true }
             return
         }
-        let picture = await Task.detached(priority: .userInitiated) { ImageStore.attachmentImage(loaded, thumb: false) }.value
+        let picture = await Task.detached(priority: .userInitiated) { Self.tile(loaded) }.value
         guard !Task.isCancelled else { return }
         key = loaded
         image = picture
         failed = picture == nil
     }
+
+    /// Для плитки хватает её размера; полный раскодирует просмотр.
+    private nonisolated static func tile(_ key: String) -> UIImage? {
+        if let ready = ImageStore.image(tileKey(key)) { return ready }
+        guard let bytes = ImageStore.data(key), let made = ImageStore.downsample(bytes, maxPixel: 1260) else { return nil }
+        ImageStore.put(made, key: tileKey(key))
+        return made
+    }
+
+    private nonisolated static func tileKey(_ key: String) -> String { key + ":feed" }
 }
 
 private struct WebPicturesKey: EnvironmentKey {
@@ -248,7 +270,7 @@ struct PasteCard: View {
     var body: some View {
         Button { editing = true } label: {
             VStack(alignment: .leading, spacing: 4) {
-                Text(String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120)))
+                Text(String(text.drop(while: \.isWhitespace).prefix(120)))
                     .font(.system(size: TextSize.micro))
                     .foregroundStyle(Theme.muted)
                     .lineLimit(3)
@@ -285,18 +307,20 @@ struct PasteCard: View {
 private struct PasteEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: String
+    private let initial: String
     let onSave: (String) -> Void
 
     init(text: String, onSave: @escaping (String) -> Void) {
         _draft = State(initialValue: text)
+        initial = text
         self.onSave = onSave
     }
 
-    private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var empty: Bool { !draft.contains { !$0.isWhitespace } }
 
     var body: some View {
         VStack(spacing: 0) {
-            SheetBar(title: "Вставленный текст", subtitle: AnswerStats.count(draft.count) + " символов", symbol: "xmark",
+            SheetBar(title: "Вставленный текст", subtitle: AnswerStats.count(draft.utf16.count) + " символов", symbol: "xmark",
                      label: "Закрыть", action: { dismiss() }) {
                 CircleIconButton(symbol: "checkmark", label: "Сохранить") {
                     onSave(draft)
@@ -316,5 +340,6 @@ private struct PasteEditor: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.sheet)
         .presentationCornerRadius(Radius.panel)
+        .interactiveDismissDisabled(draft != initial)
     }
 }
