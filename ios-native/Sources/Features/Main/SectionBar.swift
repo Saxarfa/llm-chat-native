@@ -125,7 +125,7 @@ struct SectionFace: View {
 struct SectionStage: View {
     @Environment(AppModel.self) private var model
 
-    private static let follow = Animation.interactiveSpring(response: 0.2, dampingFraction: 0.84)
+    static let follow = Animation.interactiveSpring(response: 0.2, dampingFraction: 0.84)
     /// Подпись чуть отстаёт от плашки.
     private static let trail = Animation.interactiveSpring(response: 0.3, dampingFraction: 0.82)
 
@@ -148,8 +148,10 @@ struct SectionStage: View {
             Theme.canvas
                 .opacity(touch.cover)
                 .animation(.easeOut(duration: 0.17), value: touch.cover)
-            glyph(touch)
-                .position(x: size.width / 2, y: size.height * 0.46)
+            SectionReel(tabs: touch.tabs, home: touch.home, opened: touch.opened, travel: touch.layout.travel, place: touch.place)
+                .animation(Self.follow, value: touch.place)
+                .opacity(touch.gone ? 0 : 1)
+                .animation(.easeOut(duration: 0.2), value: touch.gone)
             SectionFace(tabs: touch.tabs, selected: touch.target, plate: touch.plate - bar.minX, held: held, span: bar.width)
                 .frame(width: bar.width, height: 44)
                 .animation(Self.follow, value: touch.plate)
@@ -160,21 +162,6 @@ struct SectionStage: View {
                 .animation(Self.trail, value: touch.plate)
             menu(touch)
         }
-    }
-
-    /// Крупный значок вкладки под пальцем: прежний гаснет раньше, чем проступает новый.
-    private func glyph(_ touch: SectionTouch) -> some View {
-        ZStack {
-            if touch.cover == 1, let tab = touch.tab {
-                LineIcon(tab.icon + ".fill", size: 42)
-                    .foregroundStyle(Theme.ink.opacity(0.14))
-                    .id(tab.id)
-                    .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.13).delay(0.05)),
-                                            removal: .opacity.animation(.easeIn(duration: 0.08))))
-            }
-        }
-        .animation(.easeOut(duration: 0.13), value: touch.target)
-        .animation(.easeOut(duration: 0.17), value: touch.cover)
     }
 
     private func label(_ touch: SectionTouch) -> some View {
@@ -191,7 +178,8 @@ struct SectionStage: View {
                 .padding(.horizontal, 14)
                 .frame(height: 30)
                 .background(Theme.buttonPrimary, in: Capsule())
-                .transition(.scale(scale: 0.6, anchor: .bottom).combined(with: .opacity))
+                .transition(.asymmetric(insertion: .scale(scale: 0.6, anchor: .bottom).combined(with: .opacity),
+                                        removal: .scale(scale: 0.88, anchor: .bottom).combined(with: .opacity)))
             }
         }
         .animation(.smooth(duration: 0.2), value: touch.target)
@@ -219,6 +207,37 @@ struct SectionStage: View {
         .position(x: rect.midX, y: rect.midY)
         .animation(.smooth(duration: 0.22), value: touch.target)
         .animation(shown ? .spring(response: 0.3, dampingFraction: 0.76) : .easeOut(duration: 0.14), value: shown)
+    }
+}
+
+/// Страницы под пальцем: открытый раздел — сам экран (его сдвигает `MainView`, здесь он гаснет под цветом фона), остальные —
+/// бледные значки. Числа — с записи приложения Claude 27.12.2026: сдвиг и яркость зависят от плашки линейно.
+/// `Animatable`: рывок через несколько вкладок прокручивает и промежуточные.
+private struct SectionReel: View, Animatable {
+    let tabs: [SectionTab]
+    let home: Int
+    let opened: Bool
+    let travel: CGFloat
+    var place: CGFloat
+
+    var animatableData: CGFloat {
+        get { place }
+        set { place = newValue }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            Theme.canvas.opacity(opened ? 1 : 1 - SectionLayout.visible(CGFloat(home) - place))
+            ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
+                if index != home {
+                    let away = CGFloat(index) - place
+                    LineIcon(tab.icon + ".fill", size: 42)
+                        .foregroundStyle(Theme.ink)
+                        .opacity(0.14 * SectionLayout.visible(away))
+                        .position(x: geo.size.width / 2 + away * travel, y: geo.size.height * 0.46)
+                }
+            }
+        }
     }
 }
 

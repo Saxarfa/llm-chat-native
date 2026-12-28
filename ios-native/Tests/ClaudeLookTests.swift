@@ -57,6 +57,18 @@ final class ClaudeLookTests: XCTestCase {
         XCTAssertNil(AvatarCache.image("https://example.com/a.png"))
     }
 
+    /// Палец, который вёл шторку, строку не нажимает, а следующее касание — сразу (замечание 29.12.2026).
+    func testTapRightAfterDrawerSwipe() {
+        defer { DrawerSwipe.cancel() }
+        DrawerSwipe.begin()
+        DrawerSwipe.touchBegan()
+        XCTAssertTrue(DrawerSwipe.blocksTaps, "второй палец свайп не прерывает")
+        DrawerSwipe.end()
+        XCTAssertTrue(DrawerSwipe.blocksTaps, "отрыв пальца не нажимает строку под ним")
+        DrawerSwipe.touchBegan()
+        XCTAssertFalse(DrawerSwipe.blocksTaps, "новое касание принимается без паузы")
+    }
+
     func testReadAloudSkipsMarkdown() {
         XCTAssertEqual(ReadAloud.plain("## Итог\n**Жирный** и `код`"), " Итог\nЖирный и код")
     }

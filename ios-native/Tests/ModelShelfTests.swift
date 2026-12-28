@@ -62,6 +62,39 @@ final class ModelShelfTests: XCTestCase {
         XCTAssertFalse(layout.reaches(CGPoint(x: 100, y: 700)), "увели высоко вверх — выбор отменён")
     }
 
+    /// Числа с записи Claude: плашка на 25,6 pt правее вкладки — значок левее центра на 36 pt и виден на 0,43.
+    func testPagesFollowThePlate() {
+        for index in 0..<4 { XCTAssertEqual(layout.place(layout.center(index)), CGFloat(index), accuracy: 0.001) }
+        XCTAssertEqual(layout.place(0), 0)
+        XCTAssertEqual(layout.place(500), 3)
+        XCTAssertEqual(layout.place(layout.center(1) + 42), 1.5, accuracy: 0.001)
+        XCTAssertEqual(25.6 / 85.3 * layout.travel, 36.3, accuracy: 0.5)
+        XCTAssertEqual(SectionLayout.visible(25.6 / 85.3), 0.43, accuracy: 0.02)
+        XCTAssertEqual(SectionLayout.visible(0), 1)
+        XCTAssertEqual(SectionLayout.visible(-0.6), 0)
+    }
+
+    @MainActor
+    func testSlideMovesTheOpenScreenAndReleaseOpensAnother() {
+        let touch = SectionTouch(), tabs = SectionTab.shown(agent: true)
+        let start = CGPoint(x: layout.center(0), y: layout.bar.midY)
+        touch.move(to: start, from: start, layout: layout, tabs: tabs, home: 0)
+        XCTAssertEqual(touch.shift, 0)
+        touch.move(to: CGPoint(x: start.x + 21, y: start.y), from: start, layout: layout, tabs: tabs, home: 0)
+        XCTAssertEqual(touch.place, 0.25, accuracy: 0.001)
+        XCTAssertEqual(touch.shift, -layout.travel / 4, accuracy: 0.01, "открытый экран уезжает навстречу пальцу")
+        touch.move(to: CGPoint(x: layout.center(1), y: start.y), from: start, layout: layout, tabs: tabs, home: 0)
+        touch.end()
+        XCTAssertTrue(touch.opened && touch.covered)
+        XCTAssertEqual(touch.shift, 0, "новый раздел встаёт на место")
+        // Вернулись на открытую вкладку: ничего не открывается.
+        touch.move(to: start, from: start, layout: layout, tabs: tabs, home: 0)
+        touch.move(to: CGPoint(x: start.x + 30, y: start.y), from: start, layout: layout, tabs: tabs, home: 0)
+        touch.end()
+        XCTAssertFalse(touch.opened)
+        XCTAssertEqual(touch.shift, 0)
+    }
+
     func testMenuStaysOnScreenAndPicksRows() {
         for index in 0..<4 {
             let menu = layout.menu(index, rows: 5)

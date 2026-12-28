@@ -29,7 +29,8 @@ struct SectionAction: Identifiable {
 }
 
 /// Палец на нижней панели, как в приложении Claude (запись 27.12.2026).
-/// Протяжка: плашка идёт за пальцем, над ней подпись вкладки, экран гаснет до её значка; отпустили — вкладка открыта.
+/// Протяжка: плашка идёт за пальцем, над ней подпись вкладки, а экран прокручивается навстречу, как страницы: открытый
+/// раздел уезжает и гаснет, на его место приезжает бледный значок следующего. Отпустили — раздел проступает.
 /// Удержание открытой вкладки: меню быстрых действий; отпустили на строке — она выполнена, мимо — меню закрыто.
 /// Панель стоит внутри каждого экрана, а гаснуть должен весь экран, поэтому рисует это слой поверх (`SectionStage`).
 @MainActor
@@ -45,11 +46,19 @@ final class SectionTouch {
     private(set) var target = 0
     /// Середина плашки на экране.
     private(set) var plate: CGFloat = 0
-    /// Насколько закрыт экран: 1 — виден только значок вкладки.
+    /// Какая страница в центре (`SectionLayout.place`) и насколько из-за этого сдвинут сам открытый экран.
+    private(set) var place: CGFloat = 0
+    private(set) var shift: CGFloat = 0
+    /// Выбран другой раздел: его экран строится под слоем, потом слой тает (`gone`).
+    private(set) var opened = false
+    private(set) var gone = false
+    /// Затемнение под меню быстрых действий.
     private(set) var cover = 0.0
     private(set) var actions: [SectionAction] = []
     private(set) var row: Int?
 
+    /// То же, что `opened`, но без подписки: `MainView` спрашивает при смене раздела, нужно ли ему своё проявление.
+    @ObservationIgnored private(set) var covered = false
     @ObservationIgnored weak var app: AppModel?
     @ObservationIgnored private var timer: Task<Void, Never>?
 
@@ -96,11 +105,16 @@ final class SectionTouch {
         actions = []
         row = nil
         cover = 0
+        covered = false
+        opened = false
+        gone = false
+        place = CGFloat(home)
+        if shift != 0 { shift = 0 }
         plate = layout.center(home)
         mode = .press
-        let place = layout.center(target)
+        let spot = layout.center(target)
         // Следующим тактом: слой уже нарисовал плашку на прежнем месте, и она оттуда едет.
-        DispatchQueue.main.async { if self.mode == .press { self.plate = place } }
+        DispatchQueue.main.async { if self.mode == .press { self.plate = spot } }
         if target != home { Haptics.tap() }
         timer = Task {
             try? await Task.sleep(for: target == home ? Self.holdDelay : Self.labelDelay)
@@ -112,7 +126,15 @@ final class SectionTouch {
     private func slide() {
         timer?.cancel()
         mode = .slide
-        dim()
+        turn()
+    }
+
+    /// Страницы идут за плашкой. Пока палец лежит меньше `labelDelay`, они стоят: короткое нажатие открывает раздел без значка.
+    private func turn() {
+        place = layout.place(plate)
+        // Дальше экран уже погас, и двигать его незачем.
+        let next = min(max((CGFloat(home) - place) * layout.travel, -layout.travel * 0.6), layout.travel * 0.6)
+        if next != shift { withAnimation(SectionStage.follow) { shift = next } }
     }
 
     private func hold() {
@@ -126,6 +148,7 @@ final class SectionTouch {
     private func drag(_ point: CGPoint) {
         let inside = layout.reaches(point)
         plate = inside ? layout.plate(point.x) : layout.center(home)
+        turn()
         aim(inside ? layout.index(point.x) : home)
     }
 
@@ -133,22 +156,18 @@ final class SectionTouch {
         guard index != target else { return }
         target = index
         Haptics.selection()
-        if mode == .menu { actions = app?.sectionActions(tabs[index].screen) ?? [] } else { dim() }
-    }
-
-    /// Открытую вкладку закрывать нечем: её экран и так под пальцем.
-    private func dim() {
-        let next = target == home ? 0.0 : 1.0
-        if cover != next { cover = next }
+        if mode == .menu { actions = app?.sectionActions(tabs[index].screen) ?? [] }
     }
 
     func end() {
         timer?.cancel()
         switch mode {
         case .press, .slide:
+            covered = mode == .slide && target != home
             leave(to: target)
             if let screen = tab?.screen, let app, app.screen != screen { app.screen = screen }
         case .menu:
+            covered = false
             let picked = row.flatMap { actions.indices.contains($0) ? actions[$0] : nil }
             leave(to: picked == nil ? home : target)
             picked?.run()
@@ -162,6 +181,7 @@ final class SectionTouch {
         DispatchQueue.main.async {
             guard [.press, .slide, .menu].contains(self.mode) else { return }
             self.timer?.cancel()
+            self.covered = false
             self.leave(to: self.home)
         }
     }
@@ -170,14 +190,24 @@ final class SectionTouch {
         target = index
         row = nil
         plate = layout.center(index)
+        if covered {
+            place = CGFloat(index)
+            opened = true
+            // Новый экран встаёт сразу на своё место: под слоем этого не видно.
+            shift = 0
+        } else if mode == .slide {
+            turn()
+        }
         mode = .leaving
         timer = Task {
             // Новый экран строится под слоем, поэтому его сборка не видна.
-            try? await Task.sleep(for: .milliseconds(cover == 1 ? 70 : 0))
+            if opened { try? await Task.sleep(for: .milliseconds(60)) }
             guard !Task.isCancelled else { return }
+            gone = opened
             cover = 0
             try? await Task.sleep(for: .milliseconds(260))
             guard !Task.isCancelled else { return }
+            covered = false
             mode = .idle
         }
     }

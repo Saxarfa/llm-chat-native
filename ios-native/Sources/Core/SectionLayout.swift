@@ -25,6 +25,17 @@ struct SectionLayout: Equatable {
     /// Середина плашки: она идёт за пальцем, но с панели не съезжает.
     func plate(_ x: CGFloat) -> CGFloat { min(max(x, center(0) - 6), center(max(0, count - 1)) + 6) }
 
+    /// Место прокрутки в центре экрана: 1.5 — ровно между второй и третьей вкладкой.
+    func place(_ plate: CGFloat) -> CGFloat {
+        min(max((plate - center(0)) / max(stride, 1), 0), CGFloat(max(0, count - 1)))
+    }
+
+    /// Замер записи 27.12.2026: за один шаг по панели страница уезжает на 121 pt при экране 420.
+    var travel: CGFloat { screen * 0.288 }
+
+    /// Насколько видна страница на расстоянии `away` вкладок от центра: чуть дальше середины её уже нет.
+    static func visible(_ away: CGFloat) -> Double { Double(max(0, 1 - 1.9 * abs(away))) }
+
     func reaches(_ point: CGPoint) -> Bool {
         point.y > bar.minY - Self.reach && point.y < bar.maxY + 60 && point.x > bar.minX - 30 && point.x < bar.maxX + 30
     }

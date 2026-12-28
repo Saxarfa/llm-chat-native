@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 /// Чат и боковое меню под ним, как у Claude: меню открывается кнопкой или движением пальца вправо,
 /// чат при этом уезжает вправо карточкой со скруглёнными углами и тускнеет; меню стоит на месте.
@@ -11,8 +13,6 @@ struct MainView: View {
     @State private var axis: DragAxis?
     /// Сколько палец прошёл, пока движение признавали боковым: карточка трогается с места, а не прыгает на этот путь.
     @State private var grip: CGFloat = 0
-    /// Сразу после свайпа нажатия в меню не принимаются — палец ещё «едет».
-    @State private var settling = false
     /// Номера последнего свайпа и последнего хода шторки: отложенное от прежних нового не касается.
     @State private var swipe = 0
     @State private var glides = 0
@@ -51,7 +51,8 @@ struct MainView: View {
                             .allowsHitTesting(false)
                     }
                     .offset(x: -28 * (1 - progress))
-                    .allowsHitTesting(isOpen && !swiping)
+                    // Только пока палец ведёт: с паузой после свайпа пропадало первое нажатие по сессии.
+                    .allowsHitTesting(isOpen && axis != .horizontal)
                     .accessibilityHidden(!isOpen)
                     // Закрытая шторка целиком под чатом — её анимации стоят.
                     .environment(\.motionLayer, .menu)
@@ -76,8 +77,10 @@ struct MainView: View {
                             .transition(.opacity)
                     }
                 }
-                    .animation(.easeOut(duration: 0.24), value: model.screen)
+                    .animation(model.sections.covered ? nil : .easeOut(duration: 0.24), value: model.screen)
                     .frame(width: geo.size.width)
+                    // Протяжка по нижней панели: экран уезжает навстречу пальцу. До подложки, иначе у края открылась бы шторка.
+                    .offset(x: model.sections.shift)
                     // Под открытой шторкой анимации стоят (`MotionLayer`).
                     .environment(\.motionLayer, .card)
                     .background(Theme.canvas.ignoresSafeArea())
@@ -98,6 +101,7 @@ struct MainView: View {
             .simultaneousGesture(drag(width: width))
             .overlay { SectionStage() }
             .background { AgentLink() }
+            .background { TouchWatch().frame(width: 0, height: 0).accessibilityHidden(true) }
             #if DEBUG
             // Итог замера рывков для UI-теста (`--measure-hitches`).
             .overlay(alignment: .topLeading) {
@@ -106,7 +110,7 @@ struct MainView: View {
             #endif
             .onAppear {
                 // Экран закрылся посреди свайпа (истёк вход) — его конец уже не придёт.
-                DrawerSwipe.swiping = false
+                DrawerSwipe.cancel()
                 DrawerMotion.shared.set(covered: isOpen, shown: isOpen, moving: false)
                 toggle.run = {
                     // Свайп, начатый на самой кнопке меню, уже открыл шторку.
@@ -127,8 +131,7 @@ struct MainView: View {
                     let horizontal = axis == .horizontal
                     axis = nil
                     guard horizontal else { return }
-                    settling = false
-                    DrawerSwipe.swiping = false
+                    DrawerSwipe.end()
                     TouchMark.release()
                     setOpen(isOpen)
                 }
@@ -136,22 +139,12 @@ struct MainView: View {
         }
     }
 
-    private var swiping: Bool { axis == .horizontal || settling }
-
     private func settle() {
-        settling = true
-        DrawerSwipe.lastMove = Date()
+        DrawerSwipe.end()
         let swipe = swipe
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
             // Уже начали новый свайп — его кнопка остаётся выключенной.
-            guard swipe == self.swipe else { return }
-            settling = false
-            TouchMark.release()
-        }
-        // Кнопка под пальцем может сработать на отрыве чуть позже этого кадра: окно в 0,4 с
-        // (`lastMove`) её уже закрывает, а флаг снимаем только после него.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-            if swipe == self.swipe { DrawerSwipe.swiping = false }
+            if swipe == self.swipe { TouchMark.release() }
         }
     }
 
@@ -200,12 +193,14 @@ struct MainView: View {
                         || (!TouchMark.inGap(value.startLocation) && HorizontalScrollGuard.scrollsSideways(at: value.startLocation)))
                     let horizontal = !scrollingBlock
                         && abs(value.translation.width) > abs(value.translation.height) * 1.3
+                    // Открытой шторке вправо ехать некуда: чуть съехавший палец — это нажатие на строку, а не свайп.
+                    if horizontal, isOpen, (0..<30).contains(value.translation.width) { return }
                     axis = horizontal ? .horizontal : .vertical
                     if horizontal {
                         swipe += 1
                         grip = value.translation.width
                         DrawerMotion.shared.set(covered: false, shown: true, moving: true)
-                        DrawerSwipe.swiping = true
+                        DrawerSwipe.begin()
                         // Лента под пальцем больше не листается вверх-вниз, а «⋯» под ним не откроется.
                         HorizontalScrollGuard.stopScrolling(at: value.startLocation)
                         TouchMark.hold(at: value.startLocation)
@@ -213,7 +208,6 @@ struct MainView: View {
                     }
                 }
                 guard axis == .horizontal else { return }
-                DrawerSwipe.lastMove = Date()
                 dragX = value.translation.width - grip
             }
             .onEnded { value in
@@ -233,17 +227,68 @@ struct MainView: View {
 /// отпускается внутри неё же — и кнопка картинки срабатывала. Кнопки, открывающие что-то
 /// на весь экран, спрашивают `blocksTaps` и в это время ничего не делают.
 enum DrawerSwipe {
-    static var lastMove = Date.distantPast
-    /// Палец сейчас ведёт шторку (горизонтальный жест идёт). Поднимается в начале жеста и опускается в
-    /// его конце: если палец стоял неподвижно дольше 0,4 с и только потом оторвался, одного `lastMove`
-    /// не хватало, и строка под пальцем срабатывала (замечание 16.11.2026: закрываю шторку, а открывается
-    /// чат, на котором лежал палец).
-    static var swiping = false
+    /// Палец сейчас ведёт шторку.
+    private static var leading = false
+    /// Когда он оторвался. Кнопка под ним может сработать чуть позже отрыва (замечание 16.11.2026: закрываю шторку,
+    /// а открывается чат, на котором лежал палец).
+    private static var ended = Date.distantPast
+
+    static func begin() { leading = true }
+
+    static func end() {
+        leading = false
+        ended = Date()
+    }
+
+    static func cancel() {
+        leading = false
+        ended = .distantPast
+    }
+
+    /// Новое касание — уже не тот палец. Одной паузы мало: после открытия свайпом она съедала первое нажатие по сессии.
+    static func touchBegan() {
+        if !leading { ended = .distantPast }
+    }
+
     /// Открыт просмотр картинки поверх экрана: свайп вбок не открывает меню.
     static var viewerOpen = false
 
     static var blocksTaps: Bool {
-        swiping || Date().timeIntervalSince(lastMove) < 0.4
+        leading || Date().timeIntervalSince(ended) < 0.4
+    }
+}
+
+/// Сообщает `DrawerSwipe` о каждом новом касании окна. Сам касаний не забирает: сразу сдаётся.
+private struct TouchWatch: UIViewRepresentable {
+    func makeUIView(context: Context) -> Probe {
+        let view = Probe()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Probe, context: Context) {}
+
+    final class Probe: UIView {
+        private let watcher = Watcher(target: nil, action: nil)
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            watcher.view?.removeGestureRecognizer(watcher)
+            window?.addGestureRecognizer(watcher)
+        }
+    }
+
+    final class Watcher: UIGestureRecognizer {
+        override init(target: Any?, action: Selector?) {
+            super.init(target: target, action: action)
+            cancelsTouchesInView = false
+            delaysTouchesEnded = false
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            DrawerSwipe.touchBegan()
+            state = .failed
+        }
     }
 }
 
