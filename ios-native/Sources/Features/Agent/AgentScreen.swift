@@ -673,12 +673,13 @@ private struct AgentComposer: View {
                     }
                     .allowsHitTesting(focused)
                     // Палец в тексте ведёт курсор, а не шторку.
+                    // Имя поля — до метки: иначе его получает и она.
+                    .accessibilityIdentifier("agent.input")
                     .background { if focused, !agent.draft.isEmpty { TouchMarker() } }
                     .padding(.leading, expanded ? 13 : 58)
                     .padding(.trailing, expanded ? 13 : 96)
                     .padding(.top, expanded ? 16 : 17.5)
                     .padding(.bottom, expanded ? 61 : 17.5)
-                    .accessibilityIdentifier("agent.input")
                 controls(expanded: expanded)
             }
         }

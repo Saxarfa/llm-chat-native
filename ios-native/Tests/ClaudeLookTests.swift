@@ -48,6 +48,12 @@ final class ClaudeLookTests: XCTestCase {
         let decoded = AvatarCache.image(encoded)
         XCTAssertEqual(decoded?.size.width, decoded?.size.height, "квадрат из середины")
         XCTAssertNil(AvatarCache.image(""))
+        // Прозрачное остаётся прозрачным.
+        let round = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 300)).image { context in
+            UIColor.orange.setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: 0, y: 0, width: 300, height: 300))
+        }
+        XCTAssertEqual(AvatarCache.encode(round)?.hasPrefix("data:image/png;base64,"), true)
         XCTAssertNil(AvatarCache.image("https://example.com/a.png"))
     }
 

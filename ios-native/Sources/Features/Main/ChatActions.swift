@@ -247,6 +247,21 @@ enum AvatarCache {
         return Data(base64Encoded: String(source[source.index(after: comma)...]), options: .ignoreUnknownCharacters)
     }
 
+    /// Есть ли прозрачные точки. Одного канала прозрачности мало: он бывает и у сплошного снимка, а PNG в разы тяжелее.
+    private static func transparent(_ image: UIImage) -> Bool {
+        guard let picture = image.cgImage else { return false }
+        let side = 256
+        var alpha = [UInt8](repeating: 255, count: side * side)
+        return alpha.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(data: bytes.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return false }
+            let area = CGRect(x: 0, y: 0, width: side, height: side)
+            context.clear(area)
+            context.draw(picture, in: area)
+            return bytes.contains { $0 < 250 }
+        }
+    }
+
     /// Квадрат 256×256 из середины снимка, как `avatarFile` на сайте; JPEG, чтобы строка была короткой, а прозрачное — PNG.
     static func encode(_ image: UIImage) -> String? {
         let side = min(image.size.width, image.size.height)
@@ -260,8 +275,7 @@ enum AvatarCache {
             let width = image.size.width * scale, height = image.size.height * scale
             image.draw(in: CGRect(x: (256 - width) / 2, y: (256 - height) / 2, width: width, height: height))
         }
-        let clear: [CGImageAlphaInfo] = [.first, .last, .premultipliedFirst, .premultipliedLast]
-        if let alpha = image.cgImage?.alphaInfo, clear.contains(alpha), let data = square.pngData() {
+        if transparent(square), let data = square.pngData() {
             return "data:image/png;base64," + data.base64EncodedString()
         }
         guard let data = square.jpegData(compressionQuality: 0.85) else { return nil }

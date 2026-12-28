@@ -723,6 +723,8 @@ struct ComposerBar: View {
                     // UIKit уже показывает первый символ — подсказка не должна таять поверх него.
                     .animation(nil, value: text.isEmpty)
                     // Палец ведёт курсор или край выделения, а не шторку. Из пустого поля свайп её по-прежнему открывает.
+                    // Имя поля — до метки: иначе его получает и она.
+                    .accessibilityIdentifier("chat.input")
                     .background { if focused, !text.isEmpty { TouchMarker() } }
                     // Пока поле не в фокусе, текст подсказки не ловит касания: иначе палец «таскал»
                     // её вверх-вниз (внутренняя прокрутка поля). Нажатие ловит подложка карточки.
@@ -731,7 +733,6 @@ struct ComposerBar: View {
                     .padding(.trailing, expanded ? 13 : (model.panel.layout.tools.contains(.mic) ? 96 : 54))
                     .padding(.top, expanded ? 16 : 18)
                     .padding(.bottom, expanded ? 65 : 18)
-                    .accessibilityIdentifier("chat.input")
                 controls(live: live, expanded: expanded)
             }
         }
