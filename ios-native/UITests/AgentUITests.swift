@@ -277,7 +277,7 @@ final class AgentUITests: XCTestCase {
         sleep(1)
         fresh.tap()
         XCTAssertTrue(app.staticTexts["Задача для агента"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 12), "в новой сессии сразу набирают задачу")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 12), "в новой сессии сразу набирают задачу\n" + app.debugDescription)
         XCTAssertTrue(element(app, "agent.sessions").label.contains("Погода"))
         snap("ui-agent-06-new")
     }

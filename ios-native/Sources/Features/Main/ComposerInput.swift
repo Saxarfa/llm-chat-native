@@ -59,7 +59,8 @@ struct ComposerInput: UIViewRepresentable {
         if focused, !view.isFirstResponder {
             // Пока закрывается окно поверх чата (выбор модели, меню «+», системный выбор фото), поле
             // может не принять фокус сразу — тогда пробуем ещё (до ~1,2 с); не вышло — «без фокуса».
-            if !view.becomeFirstResponder() { context.coordinator.retryFocus(view, left: Coordinator.attempts) }
+            // Поле, созданное в этом же кадре, ещё не в окне: фокус там не приживается, а ответ об этом не говорит.
+            if view.window == nil || !view.becomeFirstResponder() { context.coordinator.retryFocus(view, left: Coordinator.attempts) }
         } else if !focused, view.isFirstResponder {
             view.resignFirstResponder()
         }
@@ -99,7 +100,7 @@ struct ComposerInput: UIViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak view] in
                 guard let self, let view else { return }
                 guard self.parent.focused, !view.isFirstResponder else { self.retrying = false; return }
-                if view.becomeFirstResponder() {
+                if view.window != nil, view.becomeFirstResponder() {
                     self.retrying = false
                 } else if left > 1 {
                     self.retryFocus(view, left: left - 1)
