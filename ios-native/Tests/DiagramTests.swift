@@ -26,7 +26,7 @@ final class DiagramTests: XCTestCase {
             let text = #"{"find":"\#(find)","plot":{"x":40,"y":30,"width":200,"height":100},"spots":[\#(spots)],"head":["Год","км"],"rows":[["Нил","6 650"]]}"#
             return try JSONDecoder().decode(ChartValues.self, from: Data(text.utf8))
         }
-        let row = #"{"name":"","color":"#338ced","value":"5 км"}"#
+        let row = ##"{"name":"","color":"#338ced","value":"5 км"}"##
         let line = try chart("x", #"{"x":60,"y":50,"title":"1","rows":[\#(row)]},{"x":160,"y":50,"title":"2","rows":[\#(row)]}"#)
         XCTAssertEqual(line.spot(at: CGPoint(x: 100, y: 60)), 0)
         XCTAssertEqual(line.spot(at: CGPoint(x: 130, y: 60)), 1)
