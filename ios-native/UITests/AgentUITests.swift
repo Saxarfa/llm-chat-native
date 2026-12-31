@@ -96,11 +96,12 @@ final class AgentUITests: XCTestCase {
         }
         let input = element(app, "agent.input")
         XCTAssertTrue(input.exists)
-        app.staticTexts["Задача для агента"].firstMatch.tap()
+        app.staticTexts["Уточнить задачу"].firstMatch.tap()
         app.skipKeyboardTip()
         input.typeText("и в заголовках")
         XCTAssertTrue(element(app, "agent.send").waitForExistence(timeout: 3), "во время работы сообщение встаёт в очередь")
         XCTAssertTrue(element(app, "agent.stop").exists)
+        XCTAssertTrue(app.staticTexts["Чем выделять найденные слова?"].isHittable, "вопрос стоит над полем и с клавиатурой")
         // Поле стоит над клавиатурой: обёртка экрана однажды лишила его безопасной зоны.
         XCTAssertTrue(element(app, "agent.send").isHittable, "кнопка не закрыта клавиатурой")
         snap("ui-agent-03-typing")
@@ -161,7 +162,7 @@ final class AgentUITests: XCTestCase {
         snap("ui-agent-drawer")
         app.buttons["Закрыть"].firstMatch.tap()
         sleep(1)
-        app.staticTexts["Задача для агента"].firstMatch.tap()
+        app.staticTexts["Уточнить задачу"].firstMatch.tap()
         app.skipKeyboardTip()
         let input = element(app, "agent.input")
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 12))
@@ -237,7 +238,8 @@ final class AgentUITests: XCTestCase {
     /// Нажатая сессия открывается сразу: её название, затем лента, а возврат в прежнюю не ждёт.
     func testSwitchSession() {
         let app = launch("agent")
-        let menu = app.buttons["Меню"].firstMatch
+        // В сессии вместо «Меню» — «Назад», шторку открывает название.
+        let menu = element(app, "agent.sessions")
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         for (title, words) in [("Тёмная тема", "Вопрос 24"), ("Поправить поиск по заметкам", "Добавь подсветку найденного")] {
             sleep(1)
@@ -253,11 +255,38 @@ final class AgentUITests: XCTestCase {
         }
     }
 
-    func testSessionsSheet() {
+    /// Проекты → сессия → назад → новая сессия с готовым к набору полем.
+    func testProjectsHome() {
         let app = launch("agentSessions")
-        XCTAssertTrue(app.staticTexts["Тёмная тема"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["График температуры"].exists)
+        func row(_ title: String) -> XCUIElement {
+            app.buttons.matching(identifier: "agent.home.session").matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        }
+        XCTAssertTrue(row("Тёмная тема").waitForExistence(timeout: 10))
+        XCTAssertTrue(row("График температуры").exists)
+        XCTAssertTrue(element(app, "tab.chat").exists)
         sleep(1)
         snap("ui-agent-04-sessions")
+        row("Тёмная тема").tap()
+        XCTAssertTrue(app.staticTexts["Вопрос 24"].waitForExistence(timeout: 5))
+        XCTAssertFalse(element(app, "tab.chat").exists, "в сессии вкладок нет")
+        XCTAssertTrue(element(app, "agent.model").exists, "модель видна без клавиатуры")
+        snap("ui-agent-05-from-home")
+        element(app, "agent.back").tap()
+        let fresh = app.buttons.matching(identifier: "agent.home.new").matching(NSPredicate(format: "label CONTAINS %@", "Погода")).firstMatch
+        XCTAssertTrue(fresh.waitForExistence(timeout: 5))
+        sleep(1)
+        fresh.tap()
+        XCTAssertTrue(app.staticTexts["Задача для агента"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 12), "в новой сессии сразу набирают задачу")
+        XCTAssertTrue(element(app, "agent.sessions").label.contains("Погода"))
+        snap("ui-agent-06-new")
+    }
+
+    /// Идущий ход: этап, команда и «Стоп» над полем.
+    func testProgressBar() {
+        let app = launch("agentLive")
+        XCTAssertTrue(element(app, "agent.status").waitForExistence(timeout: 10))
+        XCTAssertTrue(element(app, "agent.stop").isHittable)
+        snap("ui-agent-07-progress")
     }
 }

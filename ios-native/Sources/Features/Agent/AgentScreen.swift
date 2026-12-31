@@ -2,16 +2,18 @@ import PhotosUI
 import UniformTypeIdentifiers
 import SwiftUI
 
-/// «Агент» ПК на телефоне: общая история проектов, свой выбор сессии.
+/// «Агент» ПК на телефоне: проекты (`AgentHome`), из них — в сессию и обратно. История общая, выбор сессии свой.
 struct AgentScreen: View {
     enum Panel: String, Identifiable {
-        case sessions, model, folders, context, tree, preferences
+        case model, folders, context, tree, preferences
         var id: String { rawValue }
     }
 
     @Environment(AppModel.self) private var model
     let onMenu: DrawerAction
     @State private var focused = false
+    /// Пишут свой ответ на вопрос агента.
+    @State private var answering = false
     @State private var panel: Panel?
     /// Вопрос о папке показывается, когда закрылось окно, из которого её выбрали: два окна разом iOS не откроет.
     @State private var asked: AgentQuestion?
@@ -22,62 +24,76 @@ struct AgentScreen: View {
     @State private var skillSession = ""
     @State private var browsing = false
 
+    /// Открыта сессия, а не список проектов.
+    private var inside: Bool {
+        let agent = model.agent
+        return !agent.home && agent.folder != nil && !agent.denied
+    }
+
     private var screen: some View {
         let agent = model.agent
-        let feed = agent.folder != nil && (agent.started || agent.loading)
+        let inside = self.inside
         return Group {
-            if feed, agent.loading {
+            if !inside {
+                AgentHome(onFolders: { open(.folders) }, onPreferences: { open(.preferences) })
+                    .transition(.opacity)
+            } else if agent.loading {
                 DelayedSpinner().transition(.identity)
-            } else if feed {
+            } else if agent.started {
                 AgentFeedView()
                     .id((agent.session ?? "") + (agent.detailed ? "|+" : ""))
                     .contentShape(Rectangle())
                     .onTapGesture { Keyboard.hide() }
                     .transition(.identity)
             } else {
-                start
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Новая сессия. Прокрутка — чтобы полосы сверху и снизу были те же, что у ленты: их смена сбивала бы фокус поля.
+                ScrollView { Color.clear.frame(maxWidth: .infinity).frame(height: 1) }
+                    .scrollDismissesKeyboard(.interactively)
                     .contentShape(Rectangle())
                     .onTapGesture { Keyboard.hide() }
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.18), value: feed)
-        .softEdgeBar(edge: .top, tint: Theme.canvas, hasScrollContent: feed) { header }
-        .softEdgeBar(edge: .bottom, tint: Theme.canvas, hasScrollContent: feed) {
+        .animation(.easeOut(duration: 0.18), value: inside)
+        .softEdgeBar(edge: .top, tint: Theme.canvas) { header }
+        .softEdgeBar(edge: .bottom, tint: Theme.canvas) {
             inputArea
-                .modifier(KeyboardClearance(active: focused))
+                .modifier(KeyboardClearance(active: focused || answering))
         }
         // Схема из ответа — на весь экран, как в чате.
         .overlay { ViewerLayer() }
         // Сам поток держит `AgentLink`: он живёт и после ухода с раздела.
         .onAppear { agent.show() }
         .onDisappear { agent.hide() }
+        // В пустой новой сессии сразу набирают задачу.
+        .onChange(of: agent.blank) { _, _ in focused = true }
+        // Сессию могли закрыть и без кнопки «Назад»: следующая не должна открыться с клавиатурой.
+        .onChange(of: inside) { _, now in
+            guard !now else { return }
+            focused = false
+            answering = false
+        }
     }
 
     @ViewBuilder
     private var inputArea: some View {
         let agent = model.agent
-        if agent.folder != nil, !agent.denied {
-            VStack(spacing: 0) {
-                AgentComposer(focused: $focused, onModel: { open(.model) }, onCommand: command)
-                if !focused { SectionBar().transition(.opacity) }
-            }
-            .animation(Theme.keyboardMorph, value: focused)
+        if inside {
+            AgentComposer(focused: $focused, answering: $answering, onModel: { open(.model) }, onCommand: command)
         } else {
-            VStack(spacing: 0) {
-                if let problem = agent.problem {
-                    AgentProblem(text: problem).padding(.horizontal, 16)
-                }
+            // Вкладки — у списка проектов: в сессии их место занимают поле и ход работы.
+            VStack(spacing: 8) {
+                if let problem = agent.problem { AgentProblem(text: problem).padding(.horizontal, 16) }
+                AgentUndoBar().padding(.horizontal, 16)
                 SectionBar()
             }
+            .animation(AgentMotion.appear, value: agent.removed)
         }
     }
 
     private func panelContent(_ panel: Panel) -> some View {
         Group {
             switch panel {
-            case .sessions: AgentSessionsSheet(onFolders: { self.panel = .folders })
             case .model: AgentModelSheet()
             case .context: AgentContextSheet().id(model.agent.session)
             case .tree: AgentTreeSheet()
@@ -138,7 +154,6 @@ struct AgentScreen: View {
         .fullScreenCover(isPresented: $browsing) { AgentBrowserScreen() }
         .onAppear {
             if model.preview == .agentBrowser { browsing = true }
-            if model.preview == .agentSessions { panel = .sessions }
             if model.preview == .agentModel { panel = .model }
             if model.preview == .agentTrust { asked = agent.question }
         }
@@ -152,44 +167,50 @@ struct AgentScreen: View {
 
     // MARK: - Шапка
 
+    @ViewBuilder
     private var header: some View {
         let agent = model.agent
-        return HStack(spacing: 8) {
-            CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
-            if agent.folder != nil, agent.started || agent.loading {
+        HStack(spacing: 8) {
+            if inside {
+                CircleIconButton(symbol: "chevron.left", label: "Проекты") {
+                    Haptics.tap()
+                    focused = false
+                    Keyboard.hide()
+                    agent.goHome()
+                }
+                .accessibilityIdentifier("agent.back")
                 Button { if !DrawerSwipe.blocksTaps { onMenu() } } label: {
-                    Text(agent.title)
-                        .font(.system(size: TextSize.body, weight: .semibold))
-                        .foregroundStyle(Theme.ink)
-                        .id(agent.title)
-                        .transition(.opacity)
-                        .lineLimit(1)
-                        .animation(AgentMotion.appear, value: agent.title)
-                        .frame(minHeight: Theme.headerButton)
-                        .padding(.leading, 4)
-                        .contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(agent.title)
+                            .font(.system(size: TextSize.reading, weight: .semibold))
+                            .foregroundStyle(Theme.ink)
+                            .id(agent.title)
+                            .transition(.opacity)
+                            .animation(AgentMotion.appear, value: agent.title)
+                        AgentPlace()
+                    }
+                    .lineLimit(1)
+                    .frame(minHeight: Theme.headerButton)
+                    .padding(.leading, 4)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(PressScaleStyle())
                 .accessibilityIdentifier("agent.sessions")
-            }
-            Spacer(minLength: 0)
-            if agent.folder != nil, agent.started || agent.loading {
-                AgentSpeed()
+                Spacer(minLength: 0)
                 capsule
-            } else if !agent.denied {
-                Menu {
-                    Button("Указания и память", icon: "doc.text") { open(.preferences) }
-                    Button("Все сессии", icon: "text.bubble") { open(.sessions) }
-                    Button("Открыть папку", icon: "folder") { open(.folders) }
-                } label: {
-                    LineIcon("ellipsis", size: Theme.headerGlyph)
-                        .foregroundStyle(Theme.ink)
-                        .frame(width: Theme.headerButton, height: Theme.headerButton)
-                        .glassChrome(Circle())
+            } else {
+                CircleIconButton(symbol: "line.3.horizontal", label: "Меню", action: { onMenu() })
+                Text("Проекты")
+                    .font(.system(size: TextSize.screen, weight: .bold))
+                    .foregroundStyle(Theme.ink)
+                    .padding(.leading, 6)
+                Spacer(minLength: 0)
+                if !agent.denied, !model.offline {
+                    AgentOpeningMoon()
+                    CircleIconButton(symbol: "folder.badge.plus", label: "Открыть папку") { open(.folders) }
+                        .disabled(agent.opening)
+                        .accessibilityIdentifier("agent.home.folder")
                 }
-                .accessibilityLabel("Действия агента")
-                .disabled(model.offline || agent.opening)
-                .modifier(DrawerLock())
             }
         }
         .padding(.horizontal, Theme.headerInset)
@@ -202,9 +223,6 @@ struct AgentScreen: View {
         return HStack(spacing: 0) {
             AgentContextButton { open(.context) }
             Menu {
-                AgentPlace()
-                Button("Указания и память", icon: "doc.text") { open(.preferences) }
-                Button("Дерево сессии", icon: "arrow.triangle.branch") { open(.tree) }
                 Button("Браузер", icon: "globe") {
                     Keyboard.hide()
                     Haptics.tap()
@@ -212,23 +230,13 @@ struct AgentScreen: View {
                 }
                 .disabled(!agent.ready)
                 .accessibilityIdentifier("agent.browser.open")
-                Button("Новая сессия", icon: "square.and.pencil") {
-                    Haptics.tap()
-                    Task { await agent.renew() }
-                }
-                .disabled(!agent.ready || !agent.started)
-                .accessibilityIdentifier("agent.new")
                 Button(agent.detailed ? "Краткая лента" : "Подробная лента", icon: agent.detailed ? "eye.slash" : "eye") {
                     Haptics.tap()
                     agent.toggleDetailed()
                 }
                 .accessibilityIdentifier("agent.detailed")
                 Divider()
-                Button("Скопировать последний ответ", icon: "doc.on.doc") {
-                    UIPasteboard.general.string = agent.lastAnswer
-                    Haptics.success()
-                }
-                .disabled(agent.lastAnswer.isEmpty)
+                Button("Дерево сессии", icon: "arrow.triangle.branch") { open(.tree) }
                 Button("Новая ветка", icon: "arrow.triangle.branch") { Task { await agent.fork() } }
                     .disabled(locked || !agent.started)
                 Divider()
@@ -241,7 +249,7 @@ struct AgentScreen: View {
                     guard let folder = agent.folder, let session = agent.session else { return }
                     Task { await agent.remove([AgentSessionRef(folder: folder, session: session)]) }
                 }
-                    .disabled(locked || !agent.started)
+                .disabled(locked || !agent.started)
             } label: {
                 LineIcon("ellipsis", size: Theme.headerGlyph)
                     .foregroundStyle(Theme.ink.opacity(0.92))
@@ -319,137 +327,6 @@ struct AgentScreen: View {
         let title = name
         Task { await agent.rename(session, in: folder, to: title) }
     }
-
-    // MARK: - Начало
-
-    @ViewBuilder
-    private var start: some View {
-        let agent = model.agent
-        if agent.denied {
-            notice("Агент доступен только владельцу сайта.")
-        } else if model.offline {
-            notice("Нет связи с компьютером.")
-        } else if !agent.known, model.preview == nil {
-            if agent.problem == nil { DelayedSpinner() } else { Color.clear }
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Агент")
-                        .font(.system(size: TextSize.screen, weight: .bold))
-                        .foregroundStyle(Theme.ink)
-                        .accessibilityAddTraits(.isHeader)
-                    sectionHeading("Рабочая папка")
-                    Button { if !DrawerSwipe.blocksTaps { open(.sessions) } } label: {
-                        HStack(spacing: 14) {
-                            LineIcon("folder", size: IconSize.tab).foregroundStyle(Theme.muted)
-                            Text(agent.folder.map(AgentText.folderName) ?? "Выбрать папку").lineLimit(1)
-                            Spacer(minLength: 0)
-                            LineIcon("chevron.down", size: IconSize.inline)
-                        }
-                        .font(.system(size: TextSize.body))
-                        .foregroundStyle(Theme.ink)
-                        .frame(minHeight: 56)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(RowPressStyle())
-                    .accessibilityIdentifier("agent.start.sessions")
-                    if let place = agent.noFolder, !AgentText.sameFolder(place, agent.folder) {
-                        Button {
-                            guard !DrawerSwipe.blocksTaps else { return }
-                            Haptics.tap()
-                            Task { await agent.renew(in: place) }
-                        } label: {
-                            HStack(spacing: 14) {
-                                LineIcon("text.bubble", size: IconSize.tab).foregroundStyle(Theme.muted)
-                                Text("Без папки").lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .font(.system(size: TextSize.body))
-                            .foregroundStyle(Theme.ink)
-                            .frame(minHeight: 56)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(RowPressStyle())
-                        .disabled(agent.opening)
-                        .accessibilityIdentifier("agent.start.none")
-                    }
-                    let rows = recent
-                    if !rows.isEmpty {
-                        sectionHeading("Недавние сессии")
-                        ForEach(rows) { item in
-                            recentSession(item)
-                        }
-                    }
-                }
-                .padding(.horizontal, 28)
-                .padding(.top, 24)
-                .padding(.bottom, 32)
-            }
-            .scrollIndicators(.hidden)
-            .task { if agent.folder == nil { await agent.loadProjects() } }
-            .refreshable { await agent.loadProjects() }
-        }
-    }
-
-    private struct Recent: Identifiable {
-        let folder: String
-        let session: AgentSession
-        var id: String { folder + "\0" + session.id }
-    }
-
-    private var recent: [Recent] {
-        let agent = model.agent
-        let rows = agent.projects.flatMap { project in
-            project.sessions.compactMap { session -> Recent? in
-                if session.id == agent.session, AgentText.sameFolder(project.folder, agent.folder) { return nil }
-                return Recent(folder: project.folder, session: session)
-            }
-        }
-        return Array(rows.sorted { $0.session.changed > $1.session.changed }.prefix(8))
-    }
-
-    private func sectionHeading(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: TextSize.note))
-            .foregroundStyle(Theme.muted)
-            .padding(.top, 32)
-            .padding(.bottom, 6)
-    }
-
-    private func recentSession(_ item: Recent) -> some View {
-        let agent = model.agent
-        return Button {
-            guard !DrawerSwipe.blocksTaps else { return }
-            Haptics.tap()
-            Task { await agent.open(item.folder, session: item.session.id) }
-        } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item.session.title)
-                        .font(.system(size: TextSize.body))
-                        .foregroundStyle(Theme.ink)
-                    Text(AgentText.folderName(item.folder))
-                        .font(.system(size: TextSize.note))
-                        .foregroundStyle(Theme.muted)
-                }
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if agent.running.contains(item.session.id) { MoonIndicator(size: 16) }
-            }
-            .frame(minHeight: 72)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(RowPressStyle())
-        .disabled(agent.opening)
-    }
-
-    private func notice(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: TextSize.note))
-            .foregroundStyle(Theme.muted)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 32)
-    }
 }
 
 /// Кружок контекста в шапке. Отдельный вид: `status` меняется с каждым шагом, и читай его сам экран — он
@@ -475,27 +352,17 @@ private struct AgentContextButton: View {
     }
 }
 
-/// Скорость модели на ПК. Отдельный вид: меняется несколько раз в секунду.
-private struct AgentSpeed: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        if let speed = model.agent.live.speed {
-            Text(speed)
-                .font(.system(size: TextSize.caption).monospacedDigit())
-                .foregroundStyle(Theme.muted)
-                .fixedSize()
-        }
-    }
-}
-
-/// Папка и ветка git первой строкой меню.
+/// Проект и ветка git под названием сессии. Отдельный вид: `status` меняется с каждым шагом.
 private struct AgentPlace: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if let folder = model.agent.folder {
-            Text(AgentText.folderName(folder) + (model.agent.status?.branch.map { " · " + $0 } ?? ""))
+        let agent = model.agent
+        if let folder = agent.folder {
+            let name = AgentText.sameFolder(folder, agent.noFolder) ? "Без папки" : AgentText.folderName(folder)
+            Text(name + (agent.status?.branch.map { " · " + $0 } ?? ""))
+                .font(.system(size: TextSize.caption))
+                .foregroundStyle(Theme.muted)
         }
     }
 }
@@ -607,11 +474,11 @@ struct AgentProblem: View {
     }
 }
 
-/// Поле «Агента»: очередь и фоновые команды над ним. Без клавиатуры — строка-капсула, как в чате; с клавиатурой,
-/// текстом или картинками — карточка с моделью.
+/// Поле «Агента»: ход работы или вопрос, очередь и фоновые команды над ним. Всегда карточка: модель видна и без клавиатуры.
 private struct AgentComposer: View {
     @Environment(AppModel.self) private var model
     @Binding var focused: Bool
+    @Binding var answering: Bool
     let onModel: () -> Void
     let onCommand: (SlashCommand) -> Void
     @State private var pickingFiles = false
@@ -624,13 +491,11 @@ private struct AgentComposer: View {
     @State private var dictation = Dictation()
     @State private var caret = ComposerCaret()
 
-    private var expanded: Bool {
-        focused || dictation.active || !model.agent.draft.isEmpty || !model.agent.pictures.isEmpty || !model.agent.documents.isEmpty
-    }
+    /// Новая задача или дополнение к идущему разговору.
+    private var hint: String { model.agent.started ? "Уточнить задачу" : "Задача для агента" }
 
     private var composer: some View {
         let agent = model.agent
-        let expanded = self.expanded
         let choices = agent.draft.first == "/" && focused ? SlashCommand.suggestions(agent.draft, from: commands) : []
         return VStack(spacing: 8) {
             if let problem = agent.problem { AgentProblem(text: problem) }
@@ -647,14 +512,16 @@ private struct AgentComposer: View {
             if !agent.connected, agent.known, model.preview == nil { AgentLost() }
             AgentLimitLine()
             AgentUndoBar()
+            // Пока набирают команду, на этом месте список команд.
+            if choices.isEmpty { AgentTurnBar(tight: focused || answering, answering: $answering) }
             AgentWaiting()
             if !choices.isEmpty { CommandMenu(commands: choices, choose: onCommand) }
             if focused { AgentMentionMenu(caret: caret) }
-            card(expanded: expanded)
+            card
         }
-        .padding(.horizontal, expanded ? 7 : 16)
+        .padding(.horizontal, 7)
         .padding(.top, 6)
-        .padding(.bottom, focused ? 8 : 0)
+        .padding(.bottom, focused || answering || Screen.bottomInset == 0 ? 8 : 0)
         .animation(.easeOut(duration: 0.18), value: agent.problem)
         .animation(AgentMotion.appear, value: agent.pictures)
         .animation(AgentMotion.appear, value: agent.removed)
@@ -672,7 +539,6 @@ private struct AgentComposer: View {
                 if !url.hasDirectoryPath { agent.documents.append(.init(name: url.lastPathComponent, file: url)) }
             }
         }
-        .animation(Theme.keyboardMorph, value: self.expanded)
         .animation(Theme.keyboardMorph, value: focused)
         .onChange(of: agent.session) { _, _ in dictation.stop() }
         .onDisappear { dictation.cancel() }
@@ -685,9 +551,9 @@ private struct AgentComposer: View {
         }
     }
 
-    private func card(expanded: Bool) -> some View {
+    private var card: some View {
         let agent = model.agent
-        let shape = RoundedRectangle(cornerRadius: expanded ? Radius.panel : Radius.composer, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             if !agent.documents.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -710,13 +576,12 @@ private struct AgentComposer: View {
                 .modifier(DrawerFreeZone())
             }
             if !agent.pictures.isEmpty { pictures }
-            // Одно и то же поле в обоих видах (меняются только отступы) — фокус не теряется.
             ZStack(alignment: .bottom) {
                 ComposerInput(text: Binding(get: { agent.draft }, set: { agent.draft = $0 }), focused: $focused,
-                              placeholder: "Задача для агента", maximumLines: expanded ? 8 : 1, caret: caret)
+                              placeholder: hint, maximumLines: 8, caret: caret)
                     .overlay(alignment: .topLeading) {
                         if agent.draft.isEmpty {
-                            Text("Задача для агента")
+                            Text(hint)
                                 .font(.system(size: TextSize.reading))
                                 .foregroundStyle(Theme.muted)
                                 .lineLimit(1)
@@ -728,19 +593,18 @@ private struct AgentComposer: View {
                     // Имя поля — до метки: иначе его получает и она.
                     .accessibilityIdentifier("agent.input")
                     .background { if focused, !agent.draft.isEmpty { TouchMarker() } }
-                    .padding(.leading, expanded ? 13 : 58)
-                    .padding(.trailing, expanded ? 13 : 96)
-                    .padding(.top, expanded ? 16 : 17.5)
-                    .padding(.bottom, expanded ? 61 : 17.5)
-                controls(expanded: expanded)
+                    .padding(.horizontal, 13)
+                    .padding(.top, 16)
+                    .padding(.bottom, 61)
+                controls
             }
         }
-        .background { shape.fill(expanded ? Theme.capsuleOpen : Theme.capsule).onTapGesture { focused = true } }
+        .background { shape.fill(Theme.capsuleOpen).onTapGesture { focused = true } }
         .overlay(shape.strokeBorder(Theme.capsuleLine).allowsHitTesting(false))
         .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
     }
 
-    private func controls(expanded: Bool) -> some View {
+    private var controls: some View {
         let agent = model.agent
         return HStack(spacing: 8) {
             Menu {
@@ -755,19 +619,13 @@ private struct AgentComposer: View {
             }
             .modifier(DrawerLock())
             .accessibilityLabel("Добавить")
-            if expanded { AgentModelChip(action: onModel).transition(.opacity) }
+            AgentModelChip(action: onModel)
             Spacer(minLength: 0)
             round(dictation.active ? "waveform" : "mic", label: dictation.active ? "Остановить диктовку" : "Диктовка",
                   ink: dictation.active ? Theme.accent : Theme.ink.opacity(0.75),
                   face: dictation.active ? Theme.accent.opacity(0.16) : Theme.capsuleControl) { dictate() }
                 .accessibilityIdentifier("agent.mic")
-            if agent.busy, agent.card == nil {
-                round("stop.fill", label: "Остановить", ink: Theme.ink, face: Theme.capsuleControl, size: IconSize.badge) {
-                    Task { await agent.stop() }
-                }
-                .accessibilityIdentifier("agent.stop")
-                .transition(AgentMotion.button)
-            }
+            // «Стоп» — над полем, у хода работы (`AgentTurnBar`).
             if !agent.busy || agent.canSend {
                 round("arrow.up", label: agent.busy ? "Добавить в очередь" : "Отправить",
                       ink: agent.canSend ? Theme.buttonPrimaryText : Theme.muted,
@@ -779,8 +637,8 @@ private struct AgentComposer: View {
         }
         .animation(.easeOut(duration: 0.18), value: agent.busy)
         .animation(.easeOut(duration: 0.18), value: agent.canSend)
-        .padding(.horizontal, expanded ? 8 : 10)
-        .padding(.bottom, expanded ? 7 : 10)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 7)
     }
 
     private func dictate() {

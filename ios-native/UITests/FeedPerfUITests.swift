@@ -87,7 +87,8 @@ final class FeedPerfUITests: XCTestCase {
             let app = XCUIApplication()
             app.launchArguments = ["--preview=\(scene)", "--measure-hitches"]
             app.launch()
-            let menu = app.buttons["Меню"].firstMatch
+            // В сессии «Агента» шторку открывает её название.
+            let menu = scene == "agent" ? element(app, "agent.sessions") : app.buttons["Меню"].firstMatch
             XCTAssertTrue(menu.waitForExistence(timeout: 10))
             sleep(2)
             for _ in 0..<4 {
@@ -106,7 +107,7 @@ final class FeedPerfUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--preview=agent", "--measure-hitches"]
         app.launch()
-        let menu = app.buttons["Меню"].firstMatch
+        let menu = element(app, "agent.sessions")
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         sleep(2)
         for title in ["Тёмная тема", "Поправить поиск по заметкам", "Тёмная тема", "График температуры"] {

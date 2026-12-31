@@ -101,7 +101,8 @@ struct AgentFeedView: View {
                     .transition(AgentMotion.card)
             }
             if let failure = agent.failure { AgentNote(text: failure, bad: true).transition(.opacity) }
-            AgentStatusLine()
+            // Ход и вопрос стоят над полем (`AgentTurnBar`), в ленте — только сцена сжатия.
+            AgentSqueezing()
             Color.clear
                 .frame(height: 1)
                 .background(GeometryReader { mark in
@@ -404,36 +405,6 @@ private struct AgentLiveThought: View {
     }
 }
 
-private struct AgentStatusLine: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        // Сжатие показано своей сценой вместо строки хода.
-        let phase = model.agent.squeezing == nil ? model.agent.live.phase : nil
-        ZStack(alignment: .leading) {
-            AgentSqueezing()
-            if let phase { line(phase).transition(.asymmetric(insertion: .opacity, removal: .identity)) }
-        }
-        .animation(AgentMotion.appear, value: phase == nil)
-    }
-
-    private func line(_ phase: String) -> some View {
-        HStack(spacing: FeedMetrics.statusSpacing) {
-                MoonIndicator(size: FeedMetrics.statusLine)
-                ZStack(alignment: .leading) {
-                    WaveText(text: phase)
-                        .id(phase)
-                        .transition(StatusSwap.transition)
-                }
-                .clipped()
-                .animation(StatusSwap.animation, value: phase)
-            }
-            .frame(height: FeedMetrics.statusLine)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("agent.status")
-    }
-}
-
 struct AgentNote: View {
     let text: String
     var bad = false
@@ -477,7 +448,10 @@ private struct AgentBlockView: View {
             let agent = model.agent
             AgentSummary(item: item, live: agent.squeezed.flatMap { $0.item == item.id ? $0.from : nil })
         case "question":
-            if item.state == "run" { AgentAskForm(item: item, saved: model.agent.replies[model.agent.replyKey(item)]) } else { answered(item) }
+            // Открытый вопрос стоит над полем. Здесь он виден, только когда ответить некому: в копии или после обрыва.
+            if item.state != "run" { answered(item) } else if model.agent.asked?.id == item.id { Color.clear.frame(height: 0) } else {
+                AgentNote(text: item.questions.map(\.question).joined(separator: "\n"))
+            }
         case "reasoning": AgentThought(text: item.text)
         case "end": AgentTurnEnd(item: item)
         case "note": AgentNote(text: item.text, bad: item.bad)
@@ -1019,100 +993,6 @@ private struct AgentApproval: View {
         Haptics.tap()
         Task {
             if await model.agent.answer(card, approve: approve) { Haptics.success() }
-            busy = false
-        }
-    }
-}
-
-/// Вопрос модели: один ответ уходит сразу, несколько — кнопкой.
-private struct AgentAskForm: View {
-    @Environment(AppModel.self) private var model
-    let item: AgentItem
-    @State private var answers: [AgentReply]
-    @State private var busy = false
-
-    /// `saved` — недописанные ответы: они переживают уход в другой раздел или сессию.
-    init(item: AgentItem, saved: [AgentReply]?) {
-        self.item = item
-        let kept = saved?.count == item.questions.count ? saved : nil
-        _answers = State(initialValue: kept ?? item.questions.map { _ in AgentReply() })
-    }
-
-    private var single: Bool { item.questions.count == 1 && item.questions.first?.multiple == false }
-
-    var body: some View {
-        let complete = !answers.contains(where: \.isEmpty)
-        VStack(alignment: .leading, spacing: 16) {
-            ForEach(Array(item.questions.enumerated()), id: \.offset) { index, asked in
-                question(index, asked)
-            }
-            if !single || complete {
-                Button("Ответить") { send(answers) }
-                    .buttonStyle(PillButtonStyle(fill: Theme.fillActive))
-                    .disabled(!complete)
-                    .accessibilityIdentifier("agent.reply")
-            }
-        }
-        .disabled(busy || !model.agent.ready)
-        .padding(14)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Radius.large, style: .continuous).strokeBorder(Theme.line))
-        .onChange(of: answers) { _, list in model.agent.replies[model.agent.replyKey(item)] = list }
-    }
-
-    private func question(_ index: Int, _ asked: AgentAsk) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(asked.question).font(.system(size: TextSize.reading)).foregroundStyle(Theme.ink)
-            ForEach(Array(asked.options.enumerated()), id: \.offset) { option, title in
-                let chosen = answers[index].choices.contains(option)
-                Button { choose(index, option, multiple: asked.multiple) } label: {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title).font(.system(size: TextSize.reading)).foregroundStyle(Theme.ink)
-                            if !asked.details[option].isEmpty {
-                                Text(asked.details[option]).font(.system(size: TextSize.caption)).foregroundStyle(Theme.muted)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        if chosen { SelectedMark() }
-                    }
-                    .multilineTextAlignment(.leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .frame(minHeight: 48)
-                    .background(chosen ? Theme.fillActive : Theme.fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-                    .animation(.easeOut(duration: 0.15), value: chosen)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressScaleStyle())
-            }
-            TextField("Свой ответ", text: Binding(get: { answers[index].words }, set: { answers[index].words = $0 }), axis: .vertical)
-                .font(.system(size: TextSize.reading))
-                .foregroundStyle(Theme.ink)
-                .lineLimit(1...4)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
-        }
-    }
-
-    private func choose(_ index: Int, _ option: Int, multiple: Bool) {
-        guard !DrawerSwipe.blocksTaps else { return }
-        Haptics.selection()
-        if single, answers[index].words.isEmpty {
-            send([AgentReply(choices: [option])])
-        } else if answers[index].choices.contains(option) {
-            answers[index].choices.removeAll { $0 == option }
-        } else {
-            answers[index].choices = multiple ? answers[index].choices + [option] : [option]
-        }
-    }
-
-    private func send(_ list: [AgentReply]) {
-        busy = true
-        Keyboard.hide()
-        Task {
-            if await model.agent.reply(item, list) { Haptics.success() }
             busy = false
         }
     }

@@ -1,11 +1,10 @@
 import SwiftUI
 
-/// Общий каталог для шторки и окна сессий. Выбор сессии на ПК независим.
+/// Шторка «Агента»: все сессии, поиск и действия с несколькими. Выбор сессии на ПК независим.
 struct AgentSessionsSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
     let onFolders: () -> Void
-    var onClose: DrawerAction? = nil
+    let onClose: DrawerAction
     var visible = true
     @Environment(\.scenePhase) private var phase
     @State private var query = ""
@@ -31,7 +30,7 @@ struct AgentSessionsSheet: View {
 
     private func finish() {
         Keyboard.hide()
-        if let onClose { onClose() } else { dismiss() }
+        onClose()
     }
 
     private var search: some View {
@@ -99,19 +98,15 @@ struct AgentSessionsSheet: View {
         let agent = model.agent
         let list = filtered
         return VStack(spacing: 0) {
-            if onClose != nil {
-                HStack {
-                    Text("Агент").font(Theme.display(27)).foregroundStyle(Theme.ink)
-                    Spacer()
-                    AgentOpeningMoon()
-                    CircleIconButton(symbol: "folder", label: "Открыть папку", action: onFolders)
-                    CircleIconButton(symbol: "xmark", label: "Закрыть", action: finish)
-                }
-                .padding(.horizontal, 18).padding(.vertical, 10)
-                .accessibilityIdentifier("agent.drawer")
-            } else {
-                SheetHeader(title: "Сессии агента", busy: agent.opening)
+            HStack {
+                Text("Агент").font(Theme.display(27)).foregroundStyle(Theme.ink)
+                Spacer()
+                AgentOpeningMoon()
+                CircleIconButton(symbol: "folder", label: "Открыть папку", action: onFolders)
+                CircleIconButton(symbol: "xmark", label: "Закрыть", action: finish)
             }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            .accessibilityIdentifier("agent.drawer")
             search
             ScrollView {
                 // Ленивый: шторка строится в кадре входа в раздел.
@@ -123,7 +118,7 @@ struct AgentSessionsSheet: View {
                         Text(needle.isEmpty ? "Откройте папку проекта" : "Ничего не найдено")
                             .foregroundStyle(Theme.muted).padding(.top, 18)
                     }
-                    if let problem = agent.problem, onClose != nil { AgentProblem(text: problem) }
+                    if let problem = agent.problem { AgentProblem(text: problem) }
                     ForEach(list) { project in
                         section(project)
                     }
@@ -368,7 +363,7 @@ struct AgentSessionsSheet: View {
                         .foregroundStyle(Theme.subtle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                AgentWorkingMoon(session: session.id, current: current)
+                AgentSessionMark(session: session.id, current: current)
                 if current, chosen == nil { SelectedMark() }
             }
             .padding(.horizontal, RowMetrics.plainLeading)
@@ -394,7 +389,7 @@ struct AgentSessionsSheet: View {
     }
 }
 
-private struct AgentOpeningMoon: View {
+struct AgentOpeningMoon: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -402,17 +397,7 @@ private struct AgentOpeningMoon: View {
     }
 }
 
-private struct AgentWorkingMoon: View {
-    @Environment(AppModel.self) private var model
-    let session: String
-    let current: Bool
-
-    var body: some View {
-        if model.agent.working(session, current: current) { MoonIndicator(size: 16) }
-    }
-}
-
-private struct AgentForgetButton: View {
+struct AgentForgetButton: View {
     @Environment(AppModel.self) private var model
     let session: String
     let current: Bool
@@ -481,7 +466,7 @@ struct AgentUndoBar: View {
     }
 }
 
-private extension AgentModel {
+extension AgentModel {
     func working(_ id: String, current: Bool) -> Bool { running.contains(id) || (current && busy) }
 }
 

@@ -541,6 +541,69 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(item.text, "первая")
     }
 
+    /// Список проектов уступает место новой сессии, только когда пришёл её снимок: набранное не достаётся прежней.
+    @MainActor
+    func testHomeAndNewSession() async {
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        let server = StubServer { _, path, _ in path == "/api/agent/open" ? ["folder": "D:\\b"] : ["ok": true] }
+        app.api = server.api
+        let agent = app.agent
+        XCTAssertTrue(agent.home)
+        agent.receive(sample("a", [["id": "u1", "kind": "user", "text": "первая"]]))
+        XCTAssertTrue(agent.home, "снимок сам сессию не открывает")
+        await agent.open("D:\\a", session: "a")
+        XCTAssertFalse(agent.home)
+        agent.goHome()
+        XCTAssertTrue(agent.home)
+        await agent.renew(in: "D:\\b")
+        XCTAssertTrue(agent.home)
+        let before = agent.blank
+        agent.receive(sample("b", []))
+        XCTAssertFalse(agent.home)
+        XCTAssertEqual(agent.blank, before + 1)
+        agent.goHome()
+        agent.receive(sample("b", []))
+        XCTAssertTrue(agent.home, "повторный снимок со списка не уводит")
+        // Та же папка: сервер начинает сессию на месте, и прежняя ещё может прислать снимок.
+        agent.receive(sample("b", [["id": "u1", "kind": "user", "text": "вторая"]]))
+        await agent.renew(in: "D:\\a")
+        agent.receive(sample("b", [["id": "u1", "kind": "user", "text": "вторая"]]))
+        XCTAssertTrue(agent.home)
+        agent.receive(sample("c", []))
+        XCTAssertFalse(agent.home)
+    }
+
+    /// Отказ сервера возвращает к списку, если открывали с него.
+    @MainActor
+    func testFailedOpenReturnsHome() async {
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        let server = StubServer { _, _, _ in throw APIError(status: 500, message: "Нет") }
+        app.api = server.api
+        await app.agent.open("D:\\a", session: "a")
+        XCTAssertTrue(app.agent.home)
+        XCTAssertEqual(app.agent.problem, "Нет")
+    }
+
+    /// Вопрос и часы хода над полем: в копии без связи и после конца хода их нет.
+    @MainActor
+    func testQuestionAndClockOfTheTurn() {
+        let agent = AppModel(preview: nil, store: PhoneStore(folder: nil)).agent
+        let asked: [[String: Any]] = [["id": "u1", "kind": "user", "text": "а"],
+                                      ["id": "c2.0", "kind": "question", "state": "run", "questions": [["question": "Какой?"]]]]
+        func update(_ busy: Bool, _ ms: Int) -> [String: Any] {
+            ["type": "snapshot", "items": asked, "status": ["session": "s", "folder": "D:\\a", "busy": busy, "busyMs": ms] as [String: Any]]
+        }
+        agent.receive(update(true, 60_000))
+        XCTAssertEqual(agent.asked?.id, "c2.0")
+        XCTAssertEqual(agent.began.map { Date().timeIntervalSince($0) } ?? 0, 60, accuracy: 5)
+        let first = agent.began
+        agent.receive(update(true, 60_500))
+        XCTAssertEqual(agent.began, first, "мелкая разница часы не дёргает")
+        agent.receive(update(false, 0))
+        XCTAssertNil(agent.asked)
+        XCTAssertNil(agent.began)
+    }
+
     @MainActor
     func testCompactionIsFollowed() {
         let agent = AppModel(preview: nil, store: PhoneStore(folder: nil)).agent

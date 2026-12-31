@@ -553,6 +553,8 @@ struct AgentFeed {
     var detailed = false
     private(set) var error: String?
     private(set) var running: [String] = []
+    /// Когда начался идущий ход: сервер говорит, сколько он уже длится.
+    private(set) var began: Date?
     /// Скорость ответа, токенов в секунду. Отдельно от `status`: она приходит несколько раз в секунду.
     private(set) var speed: Double?
     /// Последнее обновление начало ответ сначала: прежние слова на экране уже не дописываются.
@@ -582,6 +584,7 @@ struct AgentFeed {
         status?.queued = []
         status?.jobs = []
         status?.undoTurn = nil
+        began = nil
         card = nil
         outputs = [:]
         live = ""
@@ -602,6 +605,10 @@ struct AgentFeed {
             if (update["text"] as? String ?? "").isEmpty { return }
         }
         if kind == "snapshot" || kind == "status" { speed = (ChatConfig.dict(update["status"])["tokensPerSecond"] as? NSNumber)?.doubleValue }
+        if kind == "snapshot" || kind == "status" {
+            let state = ChatConfig.dict(update["status"])
+            began = state["busy"] as? Bool == true ? AgentText.int(state["busyMs"]).map { now.addingTimeInterval(-Double($0) / 1000) } : nil
+        }
         restarted = false
         switch kind {
         case "snapshot":

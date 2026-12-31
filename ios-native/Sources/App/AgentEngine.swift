@@ -16,6 +16,8 @@ final class AgentLive {
     var thought = ""
     /// Скорость модели на ПК.
     var speed: String?
+    /// Файл или команда идущего шага.
+    var step = ""
 }
 
 extension AppModel {
@@ -50,6 +52,10 @@ final class AgentModel {
     var blocks: [AgentBlock] = []
     var status: AgentStatus? { didSet { mark() } }
     var card: AgentCard?
+    /// Вопрос, на котором агент ждёт человека: он стоит над полем, а не в ленте.
+    private(set) var asked: AgentItem?
+    /// Когда начался идущий ход.
+    private(set) var began: Date?
     var running: [String] = []
     var started = false
     /// Ошибка хода из потока.
@@ -155,6 +161,13 @@ final class AgentModel {
     var preferred: Preferred?
     /// Открывают другую сессию, а её ленты ещё нет: на её месте пустая страница.
     private(set) var loading = false
+    /// На экране проекты, а не сессия.
+    private(set) var home = true
+    /// Растёт, когда открылась пустая новая сессия: поле готово к набору.
+    private(set) var blank = 0
+    /// Ждём снимок новой сессии: до него на экране ещё прежняя, и набранное досталось бы ей.
+    @ObservationIgnored private var entering = false
+    @ObservationIgnored private var leavingSession: String?
     /// Идущее сжатие контекста: какое по счёту, сколько было занято и когда его увидели.
     struct Squeeze: Equatable {
         let id: String
@@ -229,6 +242,17 @@ final class AgentModel {
             refreshPhase()
         }
         expire()
+    }
+
+    /// К списку проектов. Связь с сессией остаётся, слова её ответа по шагам больше не выводятся.
+    func goHome() {
+        entering = false
+        guard !home else { return }
+        home = true
+        guard pacing != nil || closing else { return }
+        settle()
+        showBlocks()
+        refreshPhase()
     }
 
     /// Запуск приложения: связь с сессией поднимается заранее, если «Агентом» здесь уже пользовались.
@@ -326,6 +350,8 @@ final class AgentModel {
         wanted = false
         hidden = false
         archive.reset()
+        home = true
+        entering = false
         rooms = []
         squeezeTimes = [:]
         clear()
@@ -509,6 +535,11 @@ final class AgentModel {
             switchDraft()
         }
         if let ready { markdown = ready.words }
+        if kind == "snapshot", entering, feed.status?.session != leavingSession {
+            entering = false
+            home = false
+            if !feed.started { blank += 1 }
+        }
         // Название сессии и список меняются с концом хода.
         if kind == "snapshot" || kind == "runningSessions" || feed.status?.session != before || (wasBusy == true && feed.status?.busy == false) { Task { await loadProjects() } }
         schedule()
@@ -526,6 +557,15 @@ final class AgentModel {
         if status != feed.status { status = feed.status }
         if kind == "snapshot" || kind == "items", samples != feed.samples { samples = feed.samples }
         if card != feed.card { card = feed.card }
+        if ["snapshot", "items", "status"].contains(kind) {
+            // В копии и после обрыва отвечать некому: такой вопрос остаётся строкой ленты.
+            let question = feed.status?.busy == true ? feed.question : nil
+            if asked != question { asked = question }
+            // Время хода приходит с каждым состоянием и чуть гуляет: мелкая разница часы не дёргает.
+            if (began == nil) != (feed.began == nil) || abs((began ?? .distantPast).timeIntervalSince(feed.began ?? .distantPast)) > 2 {
+                began = feed.began
+            }
+        }
         if running != feed.running { running = feed.running }
         if failure != feed.error { failure = feed.error }
         if started != feed.started { started = feed.started }
@@ -585,7 +625,7 @@ final class AgentModel {
     private func speak() {
         let content = live.content
         let words = spoken
-        guard !hidden else {
+        guard !hidden, !home else {
             if content.source != words { settle() }
             return
         }
@@ -672,6 +712,8 @@ final class AgentModel {
         if live.thought != thought { live.thought = thought }
         let speed = feed.speedWords
         if live.speed != speed { live.speed = speed }
+        let step = feed.activeCall?.title ?? ""
+        if live.step != step { live.step = step }
         refreshPhase()
     }
 
@@ -776,19 +818,27 @@ final class AgentModel {
     @discardableResult
     func open(_ folder: String, resume: Bool = true, session: String? = nil) async -> Bool {
         guard !opening, let app else { return false }
-        if resume, let session, session == self.session, AgentText.sameFolder(folder, status?.folder) { return true }
+        entering = false
+        if resume, let session, session == self.session, AgentText.sameFolder(folder, status?.folder) {
+            home = false
+            return true
+        }
         if app.preview != nil { return await openSample(folder, session) }
         guard let api = app.api else { return false }
         let owner = owner
         opening = true
         problem = nil
         let before = Page(ready: Ready(feed: feed, words: markdown), folder: self.folder, loading: loading)
-        let turned = resume && session != nil
-        if turned, let session { turn(to: session, in: folder) }
+        let turned = resume && session != nil, wasHome = home
+        if turned, let session {
+            turn(to: session, in: folder)
+            home = false
+        }
         // Сервер остался при прежней сессии: экран возвращается к ней и читает её заново.
         func turnBack() {
             guard turned else { return }
             show(before)
+            home = wasHome
             epoch += 1
         }
         defer { if owner == self.owner { opening = false } }
@@ -814,6 +864,7 @@ final class AgentModel {
             self.folder = ChatConfig.text(json["folder"]) ?? folder
             // Папка без сессий тоже начинается с новой.
             fresh = !resume || session == nil
+            if !turned { (entering, leavingSession) = (true, nil) }
             epoch += 1
             return true
         } catch {
@@ -840,10 +891,15 @@ final class AgentModel {
         guard let target = folder ?? self.folder else { return }
         problem = nil
         if AgentText.sameFolder(target, status?.folder), !busy {
-            guard started else { return }
+            guard started else {
+                home = false
+                blank += 1
+                return
+            }
             // Сервер оставил бы модель открытой сессии.
             fresh = preferred != nil
-            if !(await run { _ = try await $0.json("/api/agent/new", method: "POST", body: [:]) }) { fresh = false }
+            (entering, leavingSession) = (true, session)
+            if !(await run { _ = try await $0.json("/api/agent/new", method: "POST", body: [:]) }) { (fresh, entering) = (false, false) }
         } else {
             await open(target, resume: false)
         }
@@ -884,6 +940,7 @@ final class AgentModel {
         guard !sessions.isEmpty else { return }
         if sessions.contains(where: { $0.session == session && AgentText.sameFolder($0.folder, folder) }) {
             guard !busy, await run({ _ = try await $0.json("/api/agent/new", method: "POST", body: [:]) }) else { return }
+            goHome()
         }
         // Строки уходят сразу; последнее слово — за списком, прочитанным после.
         parting += sessions
@@ -944,6 +1001,7 @@ final class AgentModel {
         folders.removeAll { AgentText.sameFolder($0, place) }
         if closed, AgentText.sameFolder(folder, place) {
             folder = nil
+            goHome()
             clear()
             // Состояние читается заново новым потоком.
             epoch += 1
@@ -1249,8 +1307,14 @@ final class AgentModel {
 
     /// Длинная вымышленная сессия, которая приходит не сразу, — для проверки перехода.
     private func openSample(_ folder: String, _ session: String?) async -> Bool {
-        guard let session else { return false }
+        guard let session else {
+            (entering, leavingSession) = (true, nil)
+            receive(["type": "snapshot", "items": [[String: Any]](),
+                     "status": ["folder": folder, "session": "new", "model": "claude-opus-5-6", "models": ["claude-opus-5-6"]] as [String: Any]])
+            return true
+        }
         turn(to: session, in: folder)
+        home = false
         guard loading else { return true }
         try? await Task.sleep(for: .milliseconds(120))
         let items = (1...24).flatMap { turn -> [[String: Any]] in
@@ -1269,6 +1333,7 @@ final class AgentModel {
 
     /// Вымышленная сессия для `--preview=agent…`.
     func showSample(_ scene: PreviewScene) {
+        home = scene == .agentSessions
         let folder = "D:\\projects\\Заметки"
         projects = [["folder": folder, "sessions": [
             ["name": "s1", "title": "Поправить поиск по заметкам", "changedMs": 1_700_000_300_000.0, "pinned": true],
@@ -1280,7 +1345,7 @@ final class AgentModel {
                                                        [13, "+", "const found = notes.filter(note => matches(note, words))"]] as [[Any]]] as [String: Any]]]
         let status: [String: Any] = ["folder": folder, "session": "s1", "busy": true, "model": "claude-opus-5-6", "effort": "high",
                                      "models": ["claude-opus-5-6"], "efforts": ["low", "medium", "high"], "context": 48_000, "contextWindow": 200_000,
-                                     "branch": "main"]
+                                     "branch": "main", "busyMs": 252_000]
         known = true
         if ProcessInfo.processInfo.arguments.contains("--sample-art") {
             var art = status
