@@ -223,10 +223,12 @@ final class AgentUITests: XCTestCase {
         sleep(1)
         snap("ui-agent-visual")
         app.buttons["Развернуть пример"].tap()
-        XCTAssertTrue(app.buttons["Закрыть"].waitForExistence(timeout: 5))
+        // «Закрыть» есть и у шторки за краем экрана.
+        let close = app.buttons.matching(NSPredicate(format: "label == 'Закрыть' AND identifier != 'agent.drawer'")).firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
         sleep(1)
         snap("ui-agent-visual-large")
-        app.buttons["Закрыть"].tap()
+        close.tap()
         let old = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Версия 1")).firstMatch
         XCTAssertTrue(old.waitForExistence(timeout: 5))
         XCTAssertTrue(app.webViews.sliders.firstMatch.waitForExistence(timeout: 5))
