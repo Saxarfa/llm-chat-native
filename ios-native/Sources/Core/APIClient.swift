@@ -230,8 +230,9 @@ final class APIClient: @unchecked Sendable {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    /// Видео с сервера — во временный файл (ролики крупные, в память их не кладём).
-    func download(_ path: String, to destination: URL, timeout: TimeInterval = 300) async throws {
+    /// Видео или файл с сервера — на диск: они крупные, в память их не кладём.
+    func download(_ path: String, to destination: URL, timeout: TimeInterval = 300, missing: String = "Видео недоступно на сервере.",
+                  failed: String = "Не удалось загрузить видео.") async throws {
         var request = try makeRequest(path, method: "GET", json: nil)
         request.setValue("*/*", forHTTPHeaderField: "Accept")
         request.timeoutInterval = timeout
@@ -247,7 +248,7 @@ final class APIClient: @unchecked Sendable {
         }
         guard (200..<300).contains(status) else {
             try? FileManager.default.removeItem(at: location)
-            throw APIError(status: status, message: status == 404 ? "Видео недоступно на сервере." : "Не удалось загрузить видео.")
+            throw APIError(status: status, message: status == 404 ? missing : failed)
         }
         try? FileManager.default.removeItem(at: destination)
         try FileManager.default.moveItem(at: location, to: destination)

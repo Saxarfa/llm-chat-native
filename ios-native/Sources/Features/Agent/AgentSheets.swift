@@ -81,14 +81,24 @@ struct AgentSessionsSheet: View {
     @State private var renaming: AgentSession?
     @State private var folder = ""
     @State private var name = ""
-    @State private var deleting: AgentSession?
+    /// Отмеченные сессии; `nil` — выбора нет.
+    @State private var chosen: Set<AgentSessionRef>?
+    /// Проект, в котором начали выбирать: в нём работает «Все».
+    @State private var reach = ""
+    @State private var asking: Doomed?
+
+    /// Проект, о котором спрашивают: удалить его сессии или убрать его из списка.
+    private struct Doomed {
+        let project: AgentProject
+        let whole: Bool
+    }
 
     private static let limit = 5
 
-    var body: some View {
+    private var catalog: some View {
         let agent = model.agent
         let list = filtered
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             if onClose != nil {
                 HStack {
                     Text("Агент").font(Theme.display(27)).foregroundStyle(Theme.ink)
@@ -132,13 +142,23 @@ struct AgentSessionsSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await agent.loadProjects() }
+            VStack(spacing: 8) {
+                AgentUndoBar()
+                if let chosen { selection(chosen) }
+            }
+            .padding(.horizontal, RowMetrics.cardInset)
+            .padding(.vertical, agent.removed.isEmpty && chosen == nil ? 0 : 8)
         }
         .animation(AgentMotion.appear, value: folded)
+        .animation(AgentMotion.appear, value: agent.removed)
+        .animation(AgentMotion.appear, value: chosen == nil)
         .task(id: visible) {
             // Полный список встаёт, когда шторка уже закрылась, а не посреди её хода.
-            guard !visible, !query.isEmpty else { return }
+            guard !visible, !query.isEmpty || chosen != nil else { return }
             try? await Task.sleep(for: .milliseconds(450))
-            if !Task.isCancelled { query = "" }
+            guard !Task.isCancelled else { return }
+            query = ""
+            chosen = nil
         }
         // Шторка уведомлений (`inactive`) опрос не перезапускает.
         .task(id: visible && phase != .background) {
@@ -150,6 +170,16 @@ struct AgentSessionsSheet: View {
                 try? await Task.sleep(for: .seconds(6))
             }
         }
+    }
+
+    private var question: String {
+        guard let asking else { return "" }
+        return asking.whole ? "Убрать «\(asking.project.name)» из списка?" : "Удалить все сессии «\(asking.project.name)»?"
+    }
+
+    var body: some View {
+        let agent = model.agent
+        catalog
         .alert("Название сессии", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("", text: $name)
             Button("Сохранить") {
@@ -160,13 +190,72 @@ struct AgentSessionsSheet: View {
             }
             Button("Отмена", role: .cancel) {}
         }
-        .confirmationDialog("Удалить сессию?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-                            titleVisibility: .visible) {
-            Button("Удалить", role: .destructive) {
-                if let id = deleting?.id { Task { await agent.forget(id) } }
+        .confirmationDialog(question,
+                            isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
+                            titleVisibility: .visible, presenting: asking) { doomed in
+            Button(doomed.whole ? "Убрать" : "Удалить", role: .destructive) {
+                Task {
+                    if doomed.whole { await agent.removeProject(doomed.project.folder) } else { await agent.remove(removable(doomed.project)) }
+                }
             }
             Button("Отмена", role: .cancel) {}
+        } message: { doomed in
+            if doomed.whole {
+                Text((AgentText.sameFolder(doomed.project.folder, agent.folder) ? "Проект закроется. " : "") + "Файлы и история сессий останутся.")
+            }
         }
+    }
+
+    // MARK: - Выбор нескольких
+
+    /// Сессии проекта, которые можно удалить: идущую сервер не отдаст.
+    private func removable(_ project: AgentProject) -> [AgentSessionRef] {
+        let agent = model.agent
+        let own = AgentText.sameFolder(project.folder, agent.folder)
+        return project.sessions.filter { !agent.working($0.id, current: own && $0.id == agent.session) }
+            .map { AgentSessionRef(folder: project.folder, session: $0.id) }
+    }
+
+    private func choose(in project: AgentProject, _ session: AgentSession? = nil) {
+        Haptics.tap()
+        reach = project.folder
+        folded.remove(project.id)
+        expanded.insert(project.id)
+        chosen = Set([session].compactMap { $0 }.map { AgentSessionRef(folder: project.folder, session: $0.id) })
+    }
+
+    private func toggle(_ ref: AgentSessionRef) {
+        guard var next = chosen else { return }
+        if next.remove(ref) == nil { next.insert(ref) }
+        Haptics.selection()
+        chosen = next
+    }
+
+    private func selection(_ marked: Set<AgentSessionRef>) -> some View {
+        let all = filtered.filter { AgentText.sameFolder($0.folder, reach) }.flatMap(removable)
+        let full = !all.isEmpty && marked.isSuperset(of: all)
+        return HStack(spacing: 12) {
+            CircleIconButton(symbol: "xmark", label: "Отменить выбор") { chosen = nil }
+            Text(String(marked.count)).monospacedDigit().foregroundStyle(Theme.ink).contentTransition(.numericText())
+            Spacer(minLength: 0)
+            Button(full ? "Снять все" : "Все") {
+                Haptics.selection()
+                chosen = full ? marked.subtracting(all) : marked.union(all)
+            }
+            .foregroundStyle(Theme.ink)
+            .frame(minHeight: 44)
+            .disabled(all.isEmpty)
+            Button("Удалить") {
+                chosen = nil
+                Task { await model.agent.remove(Array(marked)) }
+            }
+            .foregroundStyle(marked.isEmpty ? Theme.subtle : Theme.danger)
+            .frame(minHeight: 44)
+            .disabled(marked.isEmpty)
+            .accessibilityIdentifier("agent.selection.delete")
+        }
+        .font(.system(size: TextSize.note, weight: .medium))
+        .transition(.opacity)
     }
 
     @ViewBuilder
@@ -193,6 +282,9 @@ struct AgentSessionsSheet: View {
                 .lineLimit(1)
                 .padding(.leading, RowMetrics.plainLeading)
             Spacer(minLength: 0)
+            AgentProjectMenu(project: project, onChoose: { choose(in: project) },
+                             onClear: { asking = Doomed(project: project, whole: false) },
+                             onRemove: { asking = Doomed(project: project, whole: true) })
             Button {
                 guard !DrawerSwipe.blocksTaps, !agent.opening else { return }
                 Haptics.tap()
@@ -238,8 +330,14 @@ struct AgentSessionsSheet: View {
         // `running`, `busy` и `opening` читают маленькие виды: иначе от каждой их смены пересчитывался бы весь список.
         let own = AgentText.sameFolder(project.folder, agent.folder)
         let current = own && session.id == agent.session
+        let ref = AgentSessionRef(folder: project.folder, session: session.id)
         return Button {
-            guard !DrawerSwipe.blocksTaps, !agent.opening else { return }
+            guard !DrawerSwipe.blocksTaps else { return }
+            if chosen != nil {
+                if !agent.working(session.id, current: current) { toggle(ref) }
+                return
+            }
+            guard !agent.opening else { return }
             Haptics.tap()
             Task { await agent.open(project.folder, session: session.id) }
             // Лента выбранной сессии встаёт до того, как шторка тронется, а не посреди её хода.
@@ -249,6 +347,12 @@ struct AgentSessionsSheet: View {
             }
         } label: {
             HStack(spacing: 10) {
+                if let chosen {
+                    let marked = chosen.contains(ref)
+                    LineIcon(marked ? "checkmark.circle.fill" : "circle", size: IconSize.row)
+                        .foregroundStyle(marked ? Theme.accent : Theme.subtle)
+                        .transition(.opacity)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         if session.pinned { LineIcon("pin.fill", size: IconSize.badge).foregroundStyle(Theme.subtle) }
@@ -265,7 +369,7 @@ struct AgentSessionsSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 AgentWorkingMoon(session: session.id, current: current)
-                if current { SelectedMark() }
+                if current, chosen == nil { SelectedMark() }
             }
             .padding(.horizontal, RowMetrics.plainLeading)
             .frame(minHeight: 58)
@@ -274,16 +378,18 @@ struct AgentSessionsSheet: View {
         .buttonStyle(RowPressStyle())
         .accessibilityIdentifier("agent.session")
         .contextMenu {
-            Button("Переименовать", icon: "pencil") {
-                name = session.title
-                folder = project.folder
-                renaming = session
+            if chosen == nil {
+                Button("Переименовать", icon: "pencil") {
+                    name = session.title
+                    folder = project.folder
+                    renaming = session
+                }
+                Button(session.pinned ? "Открепить" : "Закрепить", icon: session.pinned ? "pin.slash" : "pin") {
+                    Task { await agent.togglePin(session, in: project.folder) }
+                }
+                Button("Выбрать", icon: "checklist") { choose(in: project, session) }
+                AgentForgetButton(session: session.id, current: current) { Task { await agent.remove([ref]) } }
             }
-            Button(session.pinned ? "Открепить" : "Закрепить", icon: session.pinned ? "pin.slash" : "pin") {
-                Task { await agent.togglePin(session, in: project.folder) }
-            }
-            // Удалять сервер умеет только сессии открытой папки.
-            if own { AgentForgetButton(session: session.id, current: current) { deleting = session } }
         }
     }
 }
@@ -318,6 +424,63 @@ private struct AgentForgetButton: View {
     }
 }
 
+/// Действия проекта. Отдельный вид: он читает, что сейчас работает.
+private struct AgentProjectMenu: View {
+    @Environment(AppModel.self) private var model
+    let project: AgentProject
+    let onChoose: () -> Void
+    let onClear: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        let agent = model.agent
+        let own = AgentText.sameFolder(project.folder, agent.folder)
+        let working = project.sessions.filter { agent.working($0.id, current: own && $0.id == agent.session) }.count
+        Menu {
+            Button("Выбрать сессии", icon: "checklist", action: onChoose)
+                .disabled(working == project.sessions.count)
+            Button("Удалить все сессии", icon: "trash", role: .destructive, action: onClear)
+                .disabled(working == project.sessions.count)
+            Divider()
+            Button("Убрать из списка", icon: "folder.badge.minus", role: .destructive, action: onRemove)
+                .disabled(working > 0 || (own && (agent.busy || agent.opening)))
+        } label: {
+            LineIcon("ellipsis", size: IconSize.action)
+                .foregroundStyle(Theme.muted)
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
+        }
+        .modifier(DrawerLock())
+        .accessibilityLabel("Действия проекта \(project.name)")
+    }
+}
+
+/// «Сессия удалена · Вернуть».
+struct AgentUndoBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let count = model.agent.removed.count
+        if count > 0 {
+            HStack(spacing: 12) {
+                Text(count == 1 ? "Сессия удалена" : "Удалено: " + AgentText.sessions(count))
+                    .font(.system(size: TextSize.note))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("Вернуть") { Task { await model.agent.restoreRemoved() } }
+                    .font(.system(size: TextSize.note, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .frame(minHeight: 40)
+                    .accessibilityIdentifier("agent.sessions.undo")
+            }
+            .padding(.horizontal, 16)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            .transition(.opacity)
+        }
+    }
+}
+
 private extension AgentModel {
     func working(_ id: String, current: Bool) -> Bool { running.contains(id) || (current && busy) }
 }
@@ -328,7 +491,7 @@ struct AgentModelSheet: View {
     @State private var showAll = false
     @State private var showShelf = false
 
-    private var groups: [(title: String, models: [String])] { model.agent.status?.groups(model.pickerPreferences.agentModels) ?? [] }
+    private var groups: [(source: String, title: String, models: [String])] { model.agent.status?.groups(model.pickerPreferences.agentModels) ?? [] }
 
     var body: some View {
         let agent = model.agent
@@ -394,7 +557,13 @@ struct AgentModelSheet: View {
                         }
                     } else {
                         ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
-                            if !group.title.isEmpty { SectionCaption(text: group.title) }
+                            if !group.title.isEmpty {
+                                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                                    SectionCaption(text: group.title).fixedSize()
+                                    Spacer(minLength: 0)
+                                    AgentLimitsTag(source: group.source)
+                                }
+                            }
                             SettingsCard {
                                 ForEach(Array(group.models.enumerated()), id: \.element) { index, id in
                                     if index > 0 { CardDivider() }
@@ -467,6 +636,14 @@ struct AgentFoldersSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if let problem = problem ?? agent.problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
+                    if path == nil, let place = agent.noFolder {
+                        SettingsCard {
+                            ToolRow(title: "Без папки", symbol: "text.bubble") {
+                                Task { if await agent.open(place, resume: false) { dismiss() } }
+                            }
+                            .disabled(agent.opening)
+                        }
+                    }
                     SettingsCard {
                         if path != nil {
                             ToolRow(title: "Наверх", symbol: "arrow.up") { Task { await go(parent) } }
@@ -525,6 +702,7 @@ struct AgentTrustSheet: View {
     let question: AgentQuestion
     @State private var instructions = true
     @State private var busy = false
+    @State private var whole = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -535,13 +713,18 @@ struct AgentTrustSheet: View {
                         SettingsCard {
                             ToggleRow(title: "Передавать AGENTS.md", isOn: instructions) { instructions = $0 }
                         }
-                        Text(text)
-                            .font(.system(size: TextSize.caption, design: .monospaced))
-                            .foregroundStyle(Theme.caption)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(12)
-                            .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                        ForEach(question.files) { AgentDiff(file: $0) }
+                        if !question.files.isEmpty { AgentFoldRow(symbol: "doc.text", title: "Весь текст", open: whole) { whole.toggle() } }
+                        if whole || question.files.isEmpty {
+                            Text(text)
+                                .font(.system(size: TextSize.caption, design: .monospaced))
+                                .foregroundStyle(Theme.caption)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                                .transition(.opacity)
+                        }
                     }
                     if let problem = model.agent.problem { SettingsNote(text: problem, symbol: "exclamationmark.triangle") }
                 }

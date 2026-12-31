@@ -320,7 +320,7 @@ struct StudioComparisonWindow: View {
 }
 
 /// Сначала уменьшенная картинка, затем оригинал; прежний арт стоит, пока не пришёл новый.
-private struct StudioComparisonImage: View {
+struct StudioComparisonImage: View {
     @Environment(AppModel.self) private var model
     let id: String
     @State private var loaded: (id: String, image: UIImage)?

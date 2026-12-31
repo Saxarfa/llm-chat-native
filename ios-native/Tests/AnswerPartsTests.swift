@@ -86,6 +86,41 @@ final class AnswerPartsTests: XCTestCase {
         XCTAssertEqual(LongText.compose("  вопрос \n", pastes: ["    код\n", "  "]), "вопрос\n\n    код\n")
     }
 
+    /// Вопрос о фрагменте (`selectedText.test.ts`).
+    func testFragmentQuestionIsReadBack() {
+        let quote = "Первая строка\n\n> вторая", asked = "Почему?\n\nИ ещё"
+        XCTAssertEqual(SelectedText.question(SelectedText.prompt(quote, question: asked)), .init(fragment: quote, question: asked, explains: false))
+        XCTAssertEqual(SelectedText.question(SelectedText.prompt("гарду меча"))?.explains, true)
+        for text in ["че это", "> цитата\n\nвопрос", "Фрагмент из ответа:\n\nбез цитаты", "Фрагмент из ответа:\n\n> цитата\n\n "] {
+            XCTAssertNil(SelectedText.question(text), text)
+            XCTAssertEqual(SelectedText.title(text), text)
+        }
+        XCTAssertEqual(SelectedText.title(SelectedText.prompt("гарду меча", question: "че это")), "че это")
+        XCTAssertEqual(SelectedText.title(SelectedText.prompt("гарду меча")), "Объяснить: гарду меча")
+        XCTAssertEqual(SelectedText.edited(SelectedText.prompt("а", question: "б"), "в"), SelectedText.prompt("а", question: "в"))
+        XCTAssertEqual(SelectedText.edited("б", "в"), "в")
+    }
+
+    /// У каждой ветки своё поле; набранное до загрузки сессии достаётся ветке, которая открылась.
+    @MainActor
+    func testEveryBranchHasItsDraft() {
+        let drafts = ComposerDrafts(), other = ComposerDrafts.key("a", branch: "b2")
+        XCTAssertEqual(ComposerDrafts.key("a", branch: "main"), "a")
+        drafts.setText("рано", for: "a")
+        drafts.unsettle("a")
+        drafts.settle(other)
+        XCTAssertEqual(drafts.text(other), "рано")
+        XCTAssertEqual(drafts.text("a"), "")
+        drafts.setText("основная", for: "a")
+        drafts.settle(other)
+        XCTAssertEqual(drafts.text("a"), "основная")
+        drafts.rename("a", to: "новая")
+        XCTAssertEqual(drafts.text(ComposerDrafts.key("новая", branch: "b2")), "рано")
+        XCTAssertEqual(drafts.text("новая"), "основная")
+        drafts.remove("новая")
+        XCTAssertTrue(drafts.items.isEmpty)
+    }
+
     @MainActor
     func testPastesLiveInDraft() {
         let drafts = ComposerDrafts()

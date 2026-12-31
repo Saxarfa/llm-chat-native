@@ -74,6 +74,7 @@ struct StudioComparison: Equatable {
             ("Промпт", { text($0.prompt) }),
             ("Негативный промпт", { text($0.negative) }),
         ]
+        if a.fast || b.fast { specs.append(("Режим", { $0.fast ? "Быстрый" : "Обычный" })) }
         if a.operation == "upscale" || b.operation == "upscale" {
             specs.append(("Апскейл", { job in
                 job.operation == "upscale" ? "\(whole(job.upscaleScale))× · \(text(job.upscaleModel))" : "Нет"

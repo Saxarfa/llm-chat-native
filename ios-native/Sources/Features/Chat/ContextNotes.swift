@@ -53,7 +53,7 @@ struct ContextNotes: View {
             if !info.pins.isEmpty {
                 SectionCaption(text: "Закреплённые сообщения")
                 ForEach(info.pins) { pin in
-                    card(pin.text, caption: pin.isUser ? "Ваше сообщение" : "Ответ модели", lines: 4, menu: {
+                    card(pin.isUser ? SelectedText.title(pin.text) : pin.text, caption: pin.isUser ? "Ваше сообщение" : "Ответ модели", lines: 4, menu: {
                         Button { change("unpin", ["id": pin.id]) } label: { Label("Снять закрепление", icon: "pin.slash") }
                     })
                 }

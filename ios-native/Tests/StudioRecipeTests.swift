@@ -20,7 +20,7 @@ final class StudioRecipeTests: XCTestCase {
         XCTAssertEqual(body["name"] as? String, "Кот")
         let values = body["values"] as? [String: Any] ?? [:]
         XCTAssertEqual(Set(values.keys), ["prompt", "negative", "model", "sampler", "scheduler", "denoise", "size", "width", "height",
-                                          "steps", "cfg", "seed", "loras"])
+                                          "steps", "cfg", "seed", "loras", "fast_mode"])
         XCTAssertEqual(values["width"] as? Int, 832, "стороны — из формата, а не из полей своего размера")
         XCTAssertEqual(values["height"] as? Int, 1216)
         XCTAssertEqual(values["seed"] as? String, "-1", "без галочки seed случайный")
@@ -50,6 +50,29 @@ final class StudioRecipeTests: XCTestCase {
         XCTAssertEqual(Set(rename.body.keys), ["version", "name"])
         XCTAssertTrue(rename.canSave)
         XCTAssertFalse(StudioRecipeEditor(mode: .update, draft: broken, recipe: saved).canSave)
+    }
+
+    /// Сервер заменяет настройки пресета целиком: без поля обновление с телефона стирало «Быстрый режим».
+    func testFastModeSurvivesUpdate() {
+        guard let saved = recipe(["prompt": "a", "seed": "-1", "fast_mode": true]) else { return XCTFail("пресет не разобран") }
+        XCTAssertTrue(saved.draft.fast)
+        var draft = saved.draft
+        draft.steps = 20
+        let update = StudioRecipeEditor(mode: .update, draft: draft, recipe: saved)
+        XCTAssertEqual((update.body["values"] as? [String: Any])?["fast_mode"] as? Bool, true)
+        XCTAssertEqual(draft.parameters["fast_mode"] as? Bool, true)
+        XCTAssertEqual(draft.values["fast_mode"] as? Bool, true)
+        // Другому движку поле не уходит и пресет не меняет.
+        draft.model = "anima-turbo-v1.2b.safetensors"
+        XCTAssertNil(draft.parameters["fast_mode"])
+        XCTAssertNil(draft.values["fast_mode"])
+        XCTAssertFalse(draft.recipe(seed: "-1").fast)
+        // «Повторить настройки» берёт режим у арта.
+        var reused = StudioDraft()
+        reused.reuse(StudioJob(json: ["id": "1", "model": "anima_baseV10.safetensors", "fast_mode": true])!, keepSeed: false)
+        XCTAssertTrue(reused.fast)
+        reused.reuse(StudioJob(json: ["id": "2", "model": "anima_baseV10.safetensors"])!, keepSeed: false)
+        XCTAssertFalse(reused.fast)
     }
 
     func testKleinRecipe() {
@@ -105,6 +128,23 @@ final class StudioRecipeTests: XCTestCase {
         var job = StudioJob(id: id)
         change(&job)
         return job
+    }
+
+    /// Пределы и поиск уже сделанного увеличения (`ArtUpscaler.tsx`).
+    func testUpscale() {
+        let limits = StudioUpscale(json: ["models": [["id": "x", "name": "X"]], "max_side": 4096, "max_pixels": 16_777_216,
+                                          "max_native_pixels": 20_000_000] as [String: Any])
+        XCTAssertEqual(limits.models.map(\.name), ["X"])
+        XCTAssertTrue(limits.fits(art("a"), 4))
+        XCTAssertFalse(limits.fits(art("a") { $0.width = 1216 }, 4))
+        XCTAssertTrue(limits.fits(art("a") { $0.width = 1216 }, 2))
+        XCTAssertFalse(limits.fits(art("a") { $0.width = 1500 }, 2), "модель увеличивает вчетверо при любом масштабе")
+        func made(_ id: String, _ status: String) -> StudioJob {
+            StudioJob(json: ["id": id, "source_id": "a", "operation": "upscale", "status": status])!
+        }
+        XCTAssertEqual(StudioUpscale.existing(of: "a", in: [made("1", "error"), made("2", "done"), made("3", "queued")])?.id, "3")
+        XCTAssertEqual(StudioUpscale.existing(of: "a", in: [made("1", "error"), made("2", "done")])?.id, "2")
+        XCTAssertNil(StudioUpscale.existing(of: "b", in: [made("2", "done")]))
     }
 
     func testComparisonPair() {

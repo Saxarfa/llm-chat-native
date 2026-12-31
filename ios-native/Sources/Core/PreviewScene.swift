@@ -40,11 +40,11 @@ enum PreviewScene: String, CaseIterable {
     /// «Агент» ПК: сессия с шагами, правками и вопросом; список сессий.
     case agent, agentSessions
     /// Идущий ход (команда, очередь, фон), начало, выбор модели, раскрытые шаги, вопрос о папке.
-    case agentLive, agentStart, agentModel, agentSteps, agentTrust
+    case agentLive, agentStart, agentModel, agentSteps, agentTrust, agentBrowser
     /// Окна этапа 3: корзина, актёры, порядок моделей, копия, инструменты модели.
     case trash, actors, modelOrder, dataPage, modelTools
     /// Окна студии: пресет, референсы и рамки Klein, сравнение, LoRA, переводчик.
-    case studioRecipe, studioReferences, studioBoxes, studioComparison, studioLoras, studioTranslator
+    case studioRecipe, studioReferences, studioBoxes, studioComparison, studioUpscale, studioLoras, studioTranslator
 
     /// Тема снимка: светлая — у сцен `light…`, у остальных тёмная.
     var appearance: Appearance {

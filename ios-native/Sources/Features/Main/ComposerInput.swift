@@ -1,5 +1,15 @@
+import Observation
 import SwiftUI
 import UIKit
+
+/// Место курсора поля, в UTF-16.
+@MainActor
+@Observable
+final class ComposerCaret {
+    var position = 0
+    /// Куда поставить курсор вместе с новым текстом.
+    @ObservationIgnored var wanted: Int?
+}
 
 /// Нативное многострочное поле с собственным сигналом начала/конца редактирования.
 /// В safeAreaBar курсор работал, но SwiftUI FocusState оставался false: капсула
@@ -12,6 +22,8 @@ struct ComposerInput: UIViewRepresentable {
     let maximumLines: Int
     /// Большая вставка: вместо текста в поле — карточка над ним.
     var onPaste: ((String) -> Void)?
+    /// Кому нужно место курсора.
+    var caret: ComposerCaret?
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -37,6 +49,10 @@ struct ComposerInput: UIViewRepresentable {
         (view as? PasteTextView)?.onPaste = onPaste
         // Не заменяем текст на каждом обновлении: сохраняем выделение, undo и ввод IME.
         if view.text != text { view.text = text }
+        if let caret, let wanted = caret.wanted {
+            caret.wanted = nil
+            view.selectedRange = NSRange(location: min(wanted, view.text.utf16.count), length: 0)
+        }
         view.textColor = UIColor(Theme.ink)
         view.tintColor = UIColor(Theme.ink)
         view.accessibilityLabel = placeholder
@@ -100,6 +116,15 @@ struct ComposerInput: UIViewRepresentable {
 
         func textViewDidEndEditing(_ textView: UITextView) {
             if parent.focused { parent.focused = false }
+        }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard let caret = parent.caret else { return }
+            let range = textView.selectedRange
+            let place = range.location + range.length
+            guard caret.position != place else { return }
+            // Курсор двигает и сама замена текста, посреди обновления вида.
+            DispatchQueue.main.async { if caret.position != place { caret.position = place } }
         }
 
         func textViewDidChange(_ textView: UITextView) {

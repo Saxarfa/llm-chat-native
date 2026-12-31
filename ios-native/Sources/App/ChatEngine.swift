@@ -562,7 +562,7 @@ extension AppModel {
                 // Вход истёк: вопрос ждёт нового входа в черновике своей сессии.
                 outgoing[id] = nil
                 if !id.hasPrefix(PhoneService.incognito) {
-                    let place = isNew ? ComposerDrafts.fresh : id
+                    let place = isNew ? ComposerDrafts.fresh : ComposerDrafts.key(id, branch: item.branch)
                     drafts.setText([text, drafts.text(place)].filter { !$0.isEmpty }.joined(separator: "\n\n"), for: place)
                     drafts.setAttachments(attachments + drafts.attachments(place), for: place)
                 }
@@ -811,7 +811,7 @@ extension AppModel {
     /// Текст, который не ушёл, — в черновик своей сессии, перед набранным. У закрытой «Инкогнито» черновика нет.
     private func keepText(_ text: String, in id: String) {
         guard let chat = chats.first(where: { $0.id == id }), !chat.temporary || activeChatID == id else { return }
-        let place = chat.temporary ? ComposerDrafts.temporary : id
+        let place = chat.temporary ? ComposerDrafts.temporary : ComposerDrafts.key(id, branch: chatMeta[id]?.branch ?? "main")
         drafts.setText([text, drafts.text(place)].filter { !$0.isEmpty }.joined(separator: "\n\n"), for: place)
     }
 

@@ -97,6 +97,13 @@ final class AgentTests: XCTestCase {
         feed.apply(["type": "thinking"], now: start)
         feed.apply(["type": "live", "text": "", "tokensPerSecond": 31.5], now: start)
         XCTAssertTrue(feed.thinking, "и размышлений не прерывает")
+        XCTAssertNil(feed.speedWords, "скорость показана только у модели на ПК")
+        feed.apply(["type": "status", "status": ["session": "s", "provider": "local", "tokensPerSecond": 40.04]])
+        XCTAssertEqual(feed.speedWords, "40 ток/с")
+        feed.apply(["type": "live", "text": "", "tokensPerSecond": 31.5])
+        XCTAssertEqual(feed.speedWords, "31,5 ток/с")
+        feed.apply(["type": "status", "status": ["session": "s", "provider": "local"]])
+        XCTAssertNil(feed.speedWords)
     }
 
     /// «Стоп» уходит сразу, картинки очереди скачиваются потом и встают по порядку; о потерянных сказано.
@@ -121,6 +128,103 @@ final class AgentTests: XCTestCase {
         XCTAssertEqual(agent.draft, "раз\n\nдва")
         XCTAssertEqual(agent.pictures.map { String(decoding: $0.data, as: UTF8.self).contains("b1") }, [true, false])
         XCTAssertEqual(agent.problem, "Вернулись не все картинки: 2 из 3.")
+    }
+
+    /// Удаление из любого проекта: открытая уступает место новой, отказ виден, удалённое возвращается.
+    @MainActor
+    func testSessionsAreRemovedAndRestored() async {
+        var sent: [[String: Any]] = []
+        let listed: [String: Any] = ["projects": [["folder": "D:\\a", "sessions": [["name": "s1", "title": "Раз"], ["name": "s2", "title": "Два"]]]]]
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        let server = StubServer { _, path, body in
+            if path.hasSuffix("_sessions") { sent = body["sessions"] as? [[String: Any]] ?? [] }
+            if path == "/api/agent/projects" { return listed }
+            return path == "/api/agent/delete_sessions"
+                ? ["done": ["s1"], "failed": [["session": "s7", "error": "Сессия ещё работает."]]] : ["done": ["s1"], "failed": [Any]()]
+        }
+        app.api = server.api
+        let agent = app.agent
+        agent.folder = "D:\\a"
+        agent.receive(["type": "snapshot", "items": [[String: Any]](), "status": ["session": "s1", "folder": "D:\\a"]])
+        await agent.remove([AgentSessionRef(folder: "D:\\a", session: "s1"), AgentSessionRef(folder: "D:\\b", session: "s7")])
+        let calls = server.log.filter { !$0.hasSuffix("/projects") }
+        XCTAssertEqual(calls, ["POST /api/agent/new", "POST /api/agent/delete_sessions"])
+        XCTAssertEqual(sent.compactMap { $0["folder"] as? String }, ["D:\\a", "D:\\b"])
+        XCTAssertEqual(agent.removed, [AgentSessionRef(folder: "D:\\a", session: "s1")])
+        XCTAssertEqual(agent.problem, "Сессия ещё работает.")
+        await agent.restoreRemoved()
+        XCTAssertEqual(sent.compactMap { $0["session"] as? String }, ["s1"])
+        XCTAssertTrue(agent.removed.isEmpty)
+        let project = AgentProject(["folder": "D:\\a", "sessions": [["name": "s1"], ["name": "s2"]]] as [String: Any])!
+        XCTAssertEqual(AgentProject.without([AgentSessionRef(folder: "d:/A", session: "s1")], [project]).first?.sessions.map(\.id), ["s2"])
+    }
+
+    /// Чужие инструменты названы по-русски (`agentToolNames.test.ts`).
+    func testToolNames() {
+        XCTAssertEqual(AgentToolNames.name("mcp__browse__execute", running: true), "Работает в браузере")
+        XCTAssertEqual(AgentToolNames.name("mcp__browse__execute"), "Браузер")
+        XCTAssertEqual(AgentToolNames.name("mcp__Claude_Browser__navigate", running: true), "Открывает страницу")
+        XCTAssertEqual(AgentToolNames.name("ToolSearch", running: true), "Подбирает инструменты")
+        XCTAssertEqual(AgentToolNames.name("mcp__notion__create_page"), "notion · create page")
+        XCTAssertEqual(AgentToolNames.name("mcp__0b840c8e-7a37-4910-b599-f9e3e7e8c28b__search_threads"), "search threads")
+        XCTAssertEqual(AgentToolNames.name("constructor"), "constructor")
+        XCTAssertNil(AgentToolNames.phase("mcp__notion__create_page"))
+        XCTAssertEqual(item(["id": "c1.0", "kind": "call", "name": "mcp__browse__execute", "state": "ok"]).symbol, "macwindow")
+        XCTAssertEqual(item(["id": "c1.0", "kind": "call", "name": "read_file", "target": "src/a.ts"]).title, "a.ts")
+    }
+
+    /// Лимиты названы так же, как на сайте (`agentLimits.test.ts`).
+    func testLimits() {
+        func date(_ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+            Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour, minute: minute))!
+        }
+        func stamp(_ day: Int, _ hour: Int) -> String { ISO8601DateFormatter().string(from: date(day, hour)).replacingOccurrences(of: "Z", with: ".123456Z") }
+        let now = date(27, 1, 30)
+        let rows = AgentLimits.claude([
+            ["kind": "session", "percent": 11, "resets_at": stamp(27, 4), "model": NSNull()],
+            ["kind": "weekly_all", "percent": 16.4, "resets_at": stamp(29, 1)],
+            ["kind": "weekly_scoped", "percent": 0, "resets_at": stamp(29, 1), "model": "Fable"],
+            ["kind": "weekly_scoped", "percent": 91, "model": "Opus"],
+            ["kind": "session", "percent": 70, "resets_at": stamp(26, 4)],
+            ["kind": "monthly", "percent": 120],
+        ] as [[String: Any]], now: now)
+        XCTAssertEqual(rows, [AgentLimitRow(name: "5 ч", percent: 11, resets: "сброс в 04:00"),
+                              AgentLimitRow(name: "Неделя", percent: 16, resets: "сброс 29 дек., 01:00"),
+                              AgentLimitRow(name: "Неделя · Opus", percent: 91), AgentLimitRow(name: "Лимит", percent: 100)])
+        XCTAssertEqual(AgentLimits.tight(rows)?.name, "Лимит")
+        XCTAssertNil(AgentLimits.tight([AgentLimitRow(name: "5 ч", percent: 79)]))
+        XCTAssertEqual(rows[2].words, "Недельный лимит Opus: 91%")
+        XCTAssertEqual(rows[0].words, "Лимит 5 ч: 11%, сброс в 04:00")
+        let status = AgentStatus(["model": "gpt", "providers": ["gpt": "chatgpt"], "chatgpt": ["limits": [
+            "primary": ["used_percent": 26, "minutes": 10_080], "secondary": ["used_percent": 3.2, "minutes": 300]]]])
+        XCTAssertEqual(AgentLimitRow.short(status.limits), "5 ч 3% · Неделя 26%")
+        XCTAssertNil(AgentLimits.subscription("local"))
+    }
+
+    /// Прежние лимиты сервер отдаёт сразу и просит спросить ещё раз; второй вид в ту же минуту не спрашивает.
+    @MainActor
+    func testLimitsAreAskedOnce() async {
+        let app = AppModel(preview: nil, store: PhoneStore(folder: nil))
+        let server = StubServer { _, path, _ in
+            let old = path.contains("now=1")
+            return ["limits": [["kind": "session", "percent": old ? 5 : 7]], "stale": old]
+        }
+        app.api = server.api
+        await app.agent.usage.ask("claude_code", from: app)
+        await app.agent.usage.ask("claude_code", from: app)
+        XCTAssertEqual(server.log, ["GET /api/agent/limits?of=claude_code&now=1", "GET /api/agent/limits?of=claude_code"])
+        XCTAssertEqual(app.agent.usage.rows["claude_code"]?.first?.percent, 7)
+    }
+
+    func testFindingsAndChangedInstructions() {
+        let record = item(["id": "f1", "kind": "findings", "findings": [
+            ["file": "src/a.ts", "line": 12, "severity": "important", "summary": "Пустой список", "scenario": "Нет заметок"], ["file": "b.ts", "severity": "nit", "summary": "Имя"]]])
+        XCTAssertEqual(record.findings.map(\.place), ["src/a.ts:12", "b.ts"])
+        XCTAssertEqual(record.findings.map(\.level), ["Важно", "Мелочь"])
+        XCTAssertEqual(record.findings[0].words, "src/a.ts:12\nПустой список\nНет заметок")
+        let asked = AgentQuestion(["folder": "D:\\a", "trusted": true, "instructions": "текст",
+                                   "diff": ["files": [["path": "AGENTS.md", "added": 1, "rows": [[1, "+", "а"]] as [[Any]]] as [String: Any]]]] as [String: Any])
+        XCTAssertEqual(asked?.files.first?.rows.count, 1)
     }
 
     /// Только что начатой сессии в списке проекта ещё нет — переименовать её всё равно можно.
@@ -158,6 +262,148 @@ final class AgentTests: XCTestCase {
         let items = [item(["id": "u1", "kind": "user", "text": "x"]), item(command("c2.0")), item(["id": "r3", "kind": "reasoning", "text": "думаю"]),
                      item(command("c4.0")), item(["id": "t5.0", "kind": "text", "text": "ответ"]), item(command("c6.0"))]
         XCTAssertEqual(AgentBlock.blocks(items).map(\.id), ["u1", "s:c2.0", "t5.0", "s:c6.0"])
+    }
+
+    /// Подробная лента: размышления видны, каждый шаг сам по себе, план скрыт.
+    func testDetailedFeed() {
+        let list: [[String: Any]] = [["id": "u1", "kind": "user", "text": "x"], ["id": "r2", "kind": "reasoning", "text": "думаю"], command("c3.0"),
+                                     ["id": "d4", "kind": "todos"], command("c5.0"), ["id": "r6", "kind": "reasoning", "text": ""]]
+        XCTAssertEqual(AgentBlock.blocks(list.map(item), detailed: true).map(\.id), ["u1", "r2", "s:c3.0", "s:c5.0"])
+        var feed = AgentFeed()
+        feed.detailed = true
+        feed.apply(["type": "snapshot", "status": ["session": "s", "busy": true], "items": Array(list.prefix(3)), "reasoning": ["request": 4, "text": "а"]])
+        let shown = feed.whole()
+        feed.apply(["type": "thinking", "request": 4, "text": "б"])
+        XCTAssertEqual(feed.reasoning, "аб")
+        feed.apply(["type": "thinking", "request": 5, "text": "в"])
+        XCTAssertEqual(feed.reasoning, "в")
+        feed.apply(["type": "items", "items": [command("c5.0")]])
+        XCTAssertEqual(feed.reasoning, "", "готовые размышления приходят своей частью")
+        guard let (keep, tail) = feed.tail(after: shown) else { return XCTFail("изменения не замечены") }
+        XCTAssertEqual((Array(shown.prefix(keep)) + tail).map(\.id), ["u1", "r2", "s:c3.0", "s:c5.0"])
+    }
+
+    /// Панель «Браузер» (`browser tabs` в `agentStream.test.ts`).
+    func testBrowserPage() {
+        let page = AgentBrowserPage(json: ["running": true, "seq": 4, "url": "file:///a.html", "device": "phone", "width": 390, "height": 844,
+                                           "tabs": [["id": "1", "title": " Проба ", "shown": "index.html", "active": true], ["id": "2", "title": "  ", "shown": "localhost:5173/"], ["id": "3"]] as [[String: Any]],
+                                           "pointer": ["x": 5, "y": 6.5, "n": 2] as [String: Any]] as [String: Any])
+        XCTAssertEqual(page.tabs.map(\.label), ["Проба", "localhost:5173/", "Новая вкладка"])
+        XCTAssertTrue(page.phone && !page.blank && page.tabs[0].active)
+        XCTAssertEqual(page.pointer?.number, 2)
+        XCTAssertTrue(AgentBrowserPage(json: ["running": true, "url": "about:blank"]).blank)
+        let element = AgentBrowserElement(["selector": "body > p", "text": "Привет", "html": "<p title=\"`\">"] as [String: Any])
+        XCTAssertEqual(element?.words(page: "a.html"), "Элемент страницы a.html: `body > p` · «Привет» · `<p title=\"'\">`")
+        XCTAssertNil(AgentBrowserElement(NSNull()))
+    }
+
+    func testBrowserInputIsJoined() {
+        var queue: [AgentBrowserInput] = []
+        let steps: [AgentBrowserInput] = [.click(x: 1, y: 2, count: 1), .wheel(x: 1, y: 1, dx: 0, dy: 10), .wheel(x: 2, y: 2, dx: 1, dy: 5), .text("д"), .text("а"), .enter]
+        for next in steps { AgentBrowserInput.add(next, to: &queue) }
+        XCTAssertEqual(queue, [.click(x: 1, y: 2, count: 1), .wheel(x: 2, y: 2, dx: 1, dy: 15), .text("да"), .enter])
+        XCTAssertEqual(queue[0].events.compactMap { $0["kind"] as? String }, ["move", "down", "up"])
+        XCTAssertEqual(queue[3].events.compactMap { $0["vk"] as? Int }, [13, 13])
+    }
+
+    // MARK: - Визуализации (`agentVisual.test.ts`)
+
+    private let example = "```visualize График\n<div id=\"graph\"></div>\n```"
+
+    private func reply(_ id: String, _ key: String, _ title: String = "График") -> AgentItem {
+        let text = example.replacingOccurrences(of: "График", with: (key.isEmpty ? "" : "id=\(key) ") + title).replacingOccurrences(of: "graph", with: id)
+        return item(["id": id, "kind": "text", "text": text])
+    }
+
+    func testVisualBlocks() {
+        let two = AgentVisual.blocks("Введение\r\n" + example.replacingOccurrences(of: "\n", with: "\r\n") + "\nИтог\n" + example)
+        XCTAssertEqual(two.keys.sorted(), [1, 3])
+        XCTAssertTrue(two.values.allSatisfy { $0.title == "График" && $0.ready && $0.html == "<div id=\"graph\"></div>" })
+        for text in [example.replacingOccurrences(of: "visualize", with: "html"), example.replacingOccurrences(of: "visualize", with: "visualize-me"),
+                     "> " + example.replacingOccurrences(of: "\n", with: "\n> "), "- " + example.replacingOccurrences(of: "\n", with: "\n  "),
+                     "````md\n" + example + "\n````"] {
+            XCTAssertTrue(AgentVisual.blocks(text).isEmpty, text)
+        }
+        for tail in ["", "``", "```ещё текст", "~~~", "    ```"] {
+            XCTAssertEqual(AgentVisual.blocks(String(example.dropLast(3)) + tail).values.map(\.closed), [false], tail)
+        }
+        XCTAssertNil(AgentVisual.size("42"))
+        XCTAssertNil(AgentVisual.size(-1))
+        XCTAssertEqual([1, 179.3, 999_999].map { AgentVisual.size($0) }, [64, 180, 800])
+        XCTAssertEqual(AgentVisual.identity("id=Plot График").key, "plot")
+        XCTAssertEqual(AgentVisual.identity("").title, "Визуализация")
+        for dark in [true, false] {
+            let page = AgentVisual.page("<b>пример</b>", dark: dark) ?? ""
+            XCTAssertTrue(page.contains("default-src 'none'") && page.hasSuffix("<b>пример</b>"))
+        }
+    }
+
+    func testVisualVersions() {
+        var history = AgentVisual.History()
+        let one = reply("a", "plot"), other = reply("b", "second"), newer = reply("c", "plot", "Гистограмма")
+        let entries = history.entries([one, other, newer])
+        XCTAssertEqual(entries["a"]?.versions.map(\.id), ["a", "c"])
+        XCTAssertEqual(entries["c"]?.at, 1)
+        XCTAssertEqual(entries["b"]?.versions.count, 1)
+        XCTAssertEqual(history.pending(" id=plot Гистограмма"), "Обновляю визуализацию")
+        XCTAssertEqual(history.pending(" id=another График"), "Создаю визуализацию")
+        XCTAssertEqual(history.entries([one, item(["id": "clear", "kind": "note", "cleared": true]), newer])["c"]?.at, 0)
+        // Прежние ответы без имени связывает только явная просьба о правке того же названия.
+        let edit = item(["id": "u2", "kind": "user", "text": "Улучши"]), plain = reply("a", ""), second = reply("b", "")
+        XCTAssertEqual(history.entries([plain, second])["b"]?.at, 0)
+        XCTAssertEqual(history.entries([plain, edit, second])["b"]?.at, 1)
+        XCTAssertEqual(history.entries([plain, edit, reply("c", "plot")])["c"]?.at, 1)
+        XCTAssertEqual(history.entries([plain, edit, reply("b", "", "Таблица")])["b"]?.at, 0)
+        // Оборванный, вложенный и неоднозначный ответы прежнего окна не заменяют.
+        for text in [String(one.text.dropLast(3)), "~~~~md\n" + one.text + "\n~~~~", one.text + "\n" + example] {
+            let found = history.entries([one, edit, item(["id": "b", "kind": "text", "text": text])])
+            XCTAssertEqual(found["a"]?.versions.count, 1)
+            XCTAssertNil(found["b"])
+        }
+    }
+
+    /// Код примера в живой ответ не попадает, чтение навыка в ленте не показано.
+    @MainActor
+    func testVisualIsNotWrittenOut() {
+        let live = "Вот пример:\n\n```visualize id=plot График\n<div>"
+        let start = AgentVisual.start(in: live)
+        XCTAssertEqual(start.map { String(live[..<$0.place]) }, "Вот пример:\n\n")
+        XCTAssertNil(AgentVisual.start(in: "Блок ```visualize в строке"))
+        XCTAssertNil(AgentVisual.start(in: "```visualize-me\n"))
+        let agent = AppModel(preview: nil, store: PhoneStore(folder: nil)).agent
+        agent.hide()
+        agent.receive(["type": "snapshot", "items": [["id": "u1", "kind": "user", "text": "Нарисуй"]], "status": ["session": "s", "folder": "D:\\a", "busy": true]])
+        agent.receive(["type": "live", "text": live])
+        XCTAssertEqual(agent.live.content.source, "Вот пример:\n\n")
+        let skill = item(["id": "c1.0", "kind": "call", "name": "read_file", "target": "C:\\x\\visualize\\SKILL.md", "state": "ok"])
+        XCTAssertTrue(AgentBlock.blocks([skill]).isEmpty)
+        XCTAssertEqual(AgentBlock.blocks([skill], detailed: true).count, 1)
+        XCTAssertEqual(skill.title, "Навык визуализации")
+    }
+
+    /// Файл через «@» (`agentStream.test.ts`).
+    func testMention() {
+        XCTAssertEqual(AgentMention.at("глянь @src/ap", 13), AgentMention.Spot(start: 6, query: "src/ap"))
+        XCTAssertNil(AgentMention.at("почта a@b", 9))
+        XCTAssertNil(AgentMention.at("@a b", 4))
+        let next = AgentMention.put("глянь @src/ap и всё", 13, "src/app.ts")
+        XCTAssertEqual(next.text, "глянь @src/app.ts и всё")
+        XCTAssertEqual(next.caret, 18)
+        XCTAssertEqual(AgentMention.put("@", 1, "my dir/a.ts").text, "@\"my dir/a.ts\" ")
+        XCTAssertEqual(AgentMention.put("👍 @a", 5, "b.ts").text, "👍 @b.ts ")
+        XCTAssertEqual(AgentMention.name("src/app.ts").name, "app.ts")
+        XCTAssertEqual(AgentMention.name("src/core/").name, "core/")
+        XCTAssertEqual(AgentMention.name("src/core/").place, "src")
+    }
+
+    func testSpending() {
+        let samples = [(100, 0), (150, 100), (120, 90), (400, 110)].enumerated().map { AgentSample(offset: $0.offset, total: $0.element.0, cached: $0.element.1) }
+        XCTAssertEqual(AgentSpending.bars(samples, .added, most: 10).map(\.value), [0, 50, 0, 280])
+        XCTAssertEqual(AgentSpending.bars(samples, .added, most: 2), [.init(from: 1, to: 2, value: 50), .init(from: 3, to: 4, value: 280)])
+        XCTAssertEqual(AgentSpending.bars(samples, .total, most: 2).map(\.value), [150, 400])
+        XCTAssertEqual(AgentSpending.bars(samples, .cached, most: 10).map(\.value), [0, 100, 90, 110])
+        XCTAssertTrue(AgentSpending.bars([], .total, most: 10).isEmpty)
+        XCTAssertEqual(AgentStatus(["contextUsage": ["input": 10, "cache_read": 80, "cache_write": 10, "output": 5]]).cacheRate, 0.8)
     }
 
     func testFailures() {

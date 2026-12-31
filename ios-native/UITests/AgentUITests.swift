@@ -214,6 +214,24 @@ final class AgentUITests: XCTestCase {
         snap("ui-agent-squeezed-open")
     }
 
+    /// Пример живёт в ленте своей страницей, прежняя версия открывается по ссылке.
+    func testVisual() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview=agent", "--sample-visual"]
+        app.launch()
+        XCTAssertTrue(app.webViews.sliders.firstMatch.waitForExistence(timeout: 20))
+        sleep(1)
+        snap("ui-agent-visual")
+        app.buttons["Развернуть пример"].tap()
+        XCTAssertTrue(app.buttons["Закрыть"].waitForExistence(timeout: 5))
+        sleep(1)
+        snap("ui-agent-visual-large")
+        app.buttons["Закрыть"].tap()
+        let old = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Версия 1")).firstMatch
+        XCTAssertTrue(old.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.webViews.sliders.firstMatch.waitForExistence(timeout: 5))
+    }
+
     /// Нажатая сессия открывается сразу: её название, затем лента, а возврат в прежнюю не ждёт.
     func testSwitchSession() {
         let app = launch("agent")

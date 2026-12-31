@@ -125,6 +125,8 @@ struct StudioDraft: Equatable {
     var upsample = false
     var references: [StudioReference] = []
     var boxes: [StudioBox] = []
+    /// «Быстрый режим» — только у Anima (`StudioModels.hasFastMode`).
+    var fast = false
 
     init() {}
 
@@ -150,6 +152,7 @@ struct StudioDraft: Equatable {
         if let on = values["upsample_prompt"] as? Bool { upsample = on }
         if values.keys.contains("references") { references = StudioReference.list(values["references"]) }
         if values.keys.contains("bboxes") { boxes = StudioBox.list(values["bboxes"]) }
+        if let on = values["fast_mode"] as? Bool { fast = on }
     }
 
     /// Ширина и высота, которые уйдут на сервер.
@@ -187,6 +190,7 @@ struct StudioDraft: Equatable {
             result["references"] = references.map(\.json)
             result["bboxes"] = boxes.map(\.json)
         }
+        if StudioModels.hasFastMode(model) { result["fast_mode"] = fast }
         return result
     }
 
@@ -248,6 +252,7 @@ struct StudioJob: Identifiable, Equatable {
     var upsample: Bool?
     var references: [StudioReference] = []
     var boxes: [StudioBox] = []
+    var fast = false
 
     init(id: String) { self.id = id }
 
@@ -284,6 +289,7 @@ struct StudioJob: Identifiable, Equatable {
         upsample = json["upsample_prompt"] as? Bool
         references = StudioReference.list(json["references"])
         boxes = StudioBox.list(json["bboxes"])
+        fast = json["fast_mode"] as? Bool ?? false
     }
 
     var isActive: Bool { ["queued", "preparing", "generating"].contains(status) }
@@ -350,8 +356,8 @@ extension LoraEntry {
     }
 }
 
-/// Карточка LoRA в библиотеке. Сервер заменяет её целиком, поэтому превью, выбранное на сайте, хранится
-/// и отправляется обратно вместе с правкой: иначе звезда с телефона стирала бы картинку.
+/// Карточка LoRA в библиотеке. Сервер заменяет её целиком, поэтому превью (`data:`-строка) отправляется вместе
+/// с любой правкой: иначе звезда с телефона стирала бы картинку.
 struct LoraNote: Equatable {
     let name: String
     var description = ""
@@ -488,6 +494,9 @@ enum StudioModels {
     static func engine(_ model: String) -> String {
         isNoctQ(model) ? "noct-q" : isSDXL(model) ? "sdxl" : isKleinBase(model) ? "flux3-klein-base" : isKlein(model) ? "flux3-klein" : isAnima38B(model) ? "anima-38b" : isAnima29B(model) ? "anima-29b" : isAnimaTurbo(model) ? "anima-turbo" : "anima"
     }
+
+    /// «Быстрый режим» пропускает шаги, которые мало меняют арт (`supportsFastMode`): у Turbo шагов и так мало.
+    static func hasFastMode(_ model: String) -> Bool { engine(model) == "anima" }
 
     static func alignment(_ model: String) -> Int { isNoctQ(model) ? 32 : isKlein(model) ? 16 : 8 }
 
@@ -654,6 +663,7 @@ extension StudioDraft {
             references = job.references
             boxes = job.boxes
         }
+        if StudioModels.hasFastMode(model) { fast = job.fast }
         seed = keepSeed ? String(job.seed ?? -1) : "-1"
     }
 }

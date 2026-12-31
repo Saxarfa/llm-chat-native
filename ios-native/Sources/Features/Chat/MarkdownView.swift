@@ -378,6 +378,7 @@ private struct CitationCard: ViewModifier {
 
 private struct MarkdownBlockView: View {
     @Environment(\.citationSources) private var sources
+    @Environment(\.agentVisual) private var visual
     let block: MarkdownBlock
     let style: AnswerStyle
     /// Блок живого ответа (`MarkdownView.live`).
@@ -400,7 +401,9 @@ private struct MarkdownBlockView: View {
         case .paragraph(let text):
             BodyText(text: text, style: style, live: live, tail: tail)
         case .code(let language, let text):
-            if let kind = DiagramKind(language: language, code: text) {
+            if let example = visual?.blocks[block.id], example.ready {
+                AgentVisualBlock(block: example, entry: visual?.entry)
+            } else if let kind = DiagramKind(language: language, code: text) {
                 DiagramBlockView(kind: kind, code: text, writing: growing && last) { back in
                     CodeBlockView(language: language, code: text, live: live, growing: growing, onPicture: back)
                 }
@@ -675,6 +678,7 @@ private struct CodeBlockView: View {
     /// Код схемы: вернуться к рисунку.
     var onPicture: (() -> Void)?
     @State private var open: Bool?
+    @State private var wraps = false
 
     var body: some View {
         let count = LongText.lines(code)
@@ -710,48 +714,87 @@ private struct CodeBlockView: View {
                     .accessibilityLabel(shown ? "Свернуть код" : "Показать код полностью")
                 }
                 CopyButton(text: code, label: "Скопировать код")
+                Menu {
+                    Toggle("Переносить строки", isOn: $wraps)
+                    Button(CodeLanguage.isText(language) ? "Скачать текст" : "Скачать код", icon: "square.and.arrow.down", action: save)
+                } label: {
+                    LineIcon("ellipsis", size: IconSize.inline)
+                        .foregroundStyle(Theme.muted)
+                        .frame(width: 44, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .modifier(DrawerLock())
+                .accessibilityLabel("Другие действия")
             }
             .padding(.leading, 14)
             .padding(.trailing, 2)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                CodeText(code: shown ? code : LongText.head(code))
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 14)
-                    .noScrollToTop()
+            if wraps {
+                text(shown)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) { text(shown).noScrollToTop() }
+                    // Короткий код не «гуляет» вбок: прокрутка — только когда строки шире блока.
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
-            // Короткий код не «гуляет» вбок: прокрутка — только когда строки шире блока.
-            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         }
         .background(Theme.rail, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Theme.line))
         .onChange(of: code, initial: true) { _, text in if growing { CodeFold.note(text) } }
+    }
+
+    private func text(_ shown: Bool) -> some View {
+        CodeText(code: shown ? code : LongText.head(code), language: CodeLanguage.name(language), growing: growing, wraps: wraps)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+    }
+
+    private func save() {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("code-" + UUID().uuidString, isDirectory: true)
+        let file = folder.appendingPathComponent(CodeLanguage.fileName(language))
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data((code + "\n").utf8).write(to: file)
+            ChatShare.present(items: [file])
+        } catch {
+            Haptics.error()
+        }
     }
 }
 
 /// Код кусками: пока он пишется, заново измеряется и рисуется только последний, а не весь блок на каждом шаге вывода.
 private struct CodeText: View {
     let code: String
+    let language: String
+    let growing: Bool
+    let wraps: Bool
+    @State private var paint = CodePaint()
 
     var body: some View {
         let pieces = TextPieces.split(code)
+        // Раскрашенное раньше видно с первого кадра.
+        let ready = paint.texts.isEmpty && !growing ? CodeColors.ready(pieces, language) : nil
         VStack(alignment: .leading, spacing: 4) {
             ForEach(pieces.indices, id: \.self) { index in
-                Text(Self.edged(pieces[index], first: index == 0, last: index == pieces.count - 1))
+                let text = pieces[index]
+                Text(Self.edged(ready?[index] ?? paint.piece(index, text) ?? AttributedString(text), text,
+                                first: index == 0, last: index == pieces.count - 1))
                     .font(.system(size: TextSize.caption, design: .monospaced))
                     .foregroundStyle(Theme.ink)
                     .lineSpacing(4)
-                    .fixedSize(horizontal: true, vertical: true)
+                    .fixedSize(horizontal: !wraps, vertical: true)
             }
         }
+        .frame(maxWidth: wraps ? .infinity : nil, alignment: .leading)
+        .onChange(of: code, initial: true) { _, _ in paint.paint(pieces, language, keep: !growing) }
+        .onChange(of: language) { _, _ in paint.paint(pieces, language, keep: !growing) }
     }
 
     /// Пустая строка на стыке кусков держит высоту неразрывным пробелом.
-    private static func edged(_ piece: String, first: Bool, last: Bool) -> String {
-        var text = piece
-        if !first, text.isEmpty || text.hasPrefix("\n") { text = "\u{00A0}" + text }
-        if !last, text.hasSuffix("\n") { text += "\u{00A0}" }
-        return text
+    private static func edged(_ piece: AttributedString, _ text: String, first: Bool, last: Bool) -> AttributedString {
+        var piece = piece
+        if !first, text.isEmpty || text.hasPrefix("\n") { piece = AttributedString("\u{00A0}") + piece }
+        if !last, text.hasSuffix("\n") { piece += AttributedString("\u{00A0}") }
+        return piece
     }
 }
 
@@ -808,9 +851,11 @@ private enum TableMeasure {
 /// Grid внутри горизонтальной прокрутки мерял высоту строки по одной строчке текста, и перенесённый
 /// текст налезал на соседние строки (снимок 16.11.2026, Qwen3.5 9B). Узкая таблица лежит в ширину
 /// ответа, широкая листается вбок.
-private struct TableBlockView: View {
+struct TableBlockView: View {
     let header: [String]
     let rows: [[String]]
+    /// Стоит внутри другого блока: его ширина другим таблицам не подходит.
+    var nested = false
 
     private static let padding: CGFloat = 12
     private static let minColumn: CGFloat = 76
@@ -872,7 +917,7 @@ private struct TableBlockView: View {
 
     private func remember(_ width: CGFloat) {
         guard width > 0 else { return }
-        TableWidth.last = width
+        if !nested { TableWidth.last = width }
         if abs(width - available) > 0.5 { available = width }
     }
 

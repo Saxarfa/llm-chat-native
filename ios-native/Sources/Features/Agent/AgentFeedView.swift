@@ -49,7 +49,7 @@ struct AgentFeedView: View {
                 var next = skip(blocks)
                 pace.count = count
                 // У конца ленты лишнее сверху убирается, у читающего выше — никогда.
-                if pace.following, count - next > Self.most { next = AgentBudget.openingSkip(blocks) }
+                if pace.following, count - next > Self.most { next = AgentBudget.openingSkip(blocks, detailed: agent.detailed) }
                 guard next != hidden else { return }
                 hidden = next
                 guard pace.following else { return }
@@ -93,6 +93,7 @@ struct AgentFeedView: View {
                     .id(block.id)
                     .transition(Self.transition(block))
             }
+            if agent.detailed { AgentLiveThought() }
             AgentLiveAnswer()
             if let card = agent.card {
                 AgentApproval(card: card)
@@ -127,7 +128,7 @@ struct AgentFeedView: View {
     /// сразу много: у конца ленты снова строится только её конец, а не всё пропущенное.
     private func skip(_ blocks: [AgentBlock]) -> Int {
         guard let hidden, hidden < blocks.count, !pace.following || blocks.count - pace.count <= 12 else {
-            return AgentBudget.openingSkip(blocks)
+            return AgentBudget.openingSkip(blocks, detailed: model.agent.detailed)
         }
         return hidden
     }
@@ -227,7 +228,8 @@ struct AgentFeedView: View {
             return
         }
         let end = view.contentSize.height - view.contentOffset.y
-        prepend(AgentBudget.count(blocks, before: skip, budget: AgentBudget.portion, least: 2, most: 30), to: blocks, skip)
+        prepend(AgentBudget.count(blocks, before: skip, budget: AgentBudget.portion, least: 2, most: 30, detailed: model.agent.detailed),
+                to: blocks, skip)
         Task { @MainActor in
             await settle()
             // Пока порция вставала, лента за концом не шла. Догонять надо только дописанное: чуть отлистанная лента стоит.
@@ -368,6 +370,40 @@ private struct AgentLiveAnswer: View {
     }
 }
 
+/// Размышления: в подробной ленте раскрыты.
+private struct AgentThought: View {
+    let text: String
+    @State private var open = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            AgentFoldRow(symbol: "lightbulb", title: "Размышления", open: open) { open.toggle() }
+            if open {
+                Text(text)
+                    .font(.system(size: TextSize.note))
+                    .foregroundStyle(Theme.muted)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 28)
+                    .transition(.opacity)
+            }
+        }
+    }
+}
+
+/// Идущие размышления: виден их конец, раскладывать каждый раз весь текст дорого.
+private struct AgentLiveThought: View {
+    @Environment(AppModel.self) private var model
+    private static let shown = 3000
+
+    var body: some View {
+        let text = model.agent.live.thought
+        if !text.isEmpty { AgentThought(text: AgentText.tail(text, limit: Self.shown)).transition(.identity) }
+    }
+}
+
 private struct AgentStatusLine: View {
     @Environment(AppModel.self) private var model
 
@@ -430,20 +466,19 @@ private struct AgentBlockView: View {
         // Одна часть — один вид: по нему меряется место части (`AgentPrependMark`).
         case "text":
             VStack(alignment: .leading, spacing: 18) {
-                MarkdownView(blocks: model.agent.markdown(item))
+                MarkdownView(blocks: model.agent.markdown(item)).environment(\.agentVisual, model.agent.visual(item))
                 if !item.pictures.isEmpty { AgentPictures(blobs: item.pictures) }
             }
         case "findings":
             VStack(alignment: .leading, spacing: 18) {
-                ForEach(Array(item.findings.enumerated()), id: \.offset) { _, finding in
-                    AgentNote(text: finding, bad: false)
-                }
+                ForEach(Array(item.findings.enumerated()), id: \.offset) { _, finding in AgentFindingView(finding: finding) }
             }
         case "summary":
             let agent = model.agent
             AgentSummary(item: item, live: agent.squeezed.flatMap { $0.item == item.id ? $0.from : nil })
         case "question":
             if item.state == "run" { AgentAskForm(item: item, saved: model.agent.replies[model.agent.replyKey(item)]) } else { answered(item) }
+        case "reasoning": AgentThought(text: item.text)
         case "end": AgentTurnEnd(item: item)
         case "note": AgentNote(text: item.text, bad: item.bad)
         default: EmptyView()
@@ -456,6 +491,60 @@ private struct AgentBlockView: View {
             asked.question + " — " + (answers.indices.contains(index) && !answers[index].isEmpty ? answers[index] : "без ответа")
         }
         return AgentNote(text: lines.joined(separator: "\n"))
+    }
+}
+
+/// Находка проверки: важность и место, суть, затем когда она проявится.
+private struct AgentFindingView: View {
+    let finding: AgentFinding
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                if let level = finding.level {
+                    Text(level).foregroundStyle(finding.severity == "important" ? Theme.danger : Theme.muted).fixedSize()
+                }
+                Text(finding.place).foregroundStyle(Theme.muted).truncationMode(.middle)
+            }
+            .font(.system(size: TextSize.caption))
+            .lineLimit(1)
+            Text(finding.summary)
+                .font(.system(size: TextSize.note))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            if !finding.scenario.isEmpty { AgentNote(text: finding.scenario) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Файл сообщения: нажатие скачивает его с ПК.
+private struct AgentAttachment: View {
+    @Environment(AppModel.self) private var model
+    let file: AgentGiven
+
+    var body: some View {
+        let busy = model.agent.fetching.contains(file.id)
+        Button {
+            guard !DrawerSwipe.blocksTaps else { return }
+            Haptics.tap()
+            Task { await model.agent.openFile(file) }
+        } label: {
+            HStack(spacing: 8) {
+                ZStack {
+                    LineIcon("doc.text", size: IconSize.inline).opacity(busy ? 0 : 1)
+                    if busy { MoonIndicator(size: 16) }
+                }
+                Text(file.name).font(.system(size: TextSize.note)).lineLimit(1).truncationMode(.middle)
+            }
+            .foregroundStyle(Theme.ink)
+            .padding(12)
+            .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.control))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressScaleStyle())
+        .disabled(file.id.isEmpty || busy)
+        .accessibilityIdentifier("agent.attachment")
     }
 }
 
@@ -472,12 +561,7 @@ private struct AgentUserMessage: View {
         let words = AgentText.userWords(item.text)
         VStack(alignment: .trailing, spacing: 8) {
             if !item.pictures.isEmpty { AgentPictures(blobs: item.pictures) }
-            ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, file in
-                Label(file.name, line: "doc.text", size: IconSize.inline)
-                    .font(.system(size: TextSize.note)).foregroundStyle(Theme.ink)
-                    .lineLimit(1).truncationMode(.middle).padding(12)
-                    .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.control))
-            }
+            ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, file in AgentAttachment(file: file) }
             if !words.isEmpty {
                 Text(words)
                     .font(.system(size: TextSize.reading))
@@ -551,7 +635,7 @@ private struct AgentUserMessage: View {
 
 /// Пересказ после сжатия контекста.
 /// Строка, которая раскрывает то, что под ней.
-private struct AgentFoldRow: View {
+struct AgentFoldRow: View {
     let symbol: String
     let title: String
     var detail = ""
@@ -678,14 +762,16 @@ private struct AgentSteps: View {
 private struct AgentStep: View {
     @Environment(AppModel.self) private var model
     let step: AgentItem
-    @State private var open = false
+    /// Что выбрали рукой; без этого шаг раскрывает подробная лента.
+    @State private var choice: Bool?
 
     var body: some View {
         let failure = step.failure
+        let open = choice ?? model.agent.detailed
         VStack(alignment: .leading, spacing: 6) {
             AgentFoldRow(symbol: failure == nil ? step.symbol : "exclamationmark.triangle", title: step.title, detail: failure ?? step.time,
                          bad: failure != nil, added: step.files.reduce(0) { $0 + $1.added }, removed: step.files.reduce(0) { $0 + $1.removed },
-                         mono: !step.command.isEmpty && step.title.lowercased() != step.note.lowercased(), active: step.running, open: open) { open.toggle() }
+                         mono: !step.command.isEmpty && step.title.lowercased() != step.note.lowercased(), active: step.running, open: open) { choice = !open }
             if step.running, !open { AgentTail(id: step.id, helper: step.isHelper, lines: 3, delay: 1).transition(.opacity) }
             if open { details(failure).transition(.opacity) }
             if !step.pictures.isEmpty { AgentPictures(blobs: step.pictures) }
@@ -693,16 +779,19 @@ private struct AgentStep: View {
         .animation(AgentMotion.appear, value: step.running)
     }
 
+    /// Раскрытое лентой показывает немного: шагов на экране много. Рукой — всё.
     private func details(_ failure: String?) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let whole = choice == true
+        return VStack(alignment: .leading, spacing: 6) {
                 if !step.command.isEmpty { AgentCode(text: step.command) }
                 else if !step.target.isEmpty { AgentNote(text: step.target) }
-                ForEach(step.files) { AgentDiff(file: $0) }
+                ForEach(step.files) { AgentDiff(file: $0, shown: whole ? AgentDiff.most : AgentBudget.glanceRows) }
                 if step.moved.count == 2 { AgentNote(text: step.moved[0] + " → " + step.moved[1]) }
                 if step.running {
-                    AgentTail(id: step.id, helper: step.isHelper, lines: 40)
+                    AgentTail(id: step.id, helper: step.isHelper, lines: whole ? 40 : 12)
                 } else if !step.printed.isEmpty, step.files.isEmpty || failure != nil || !step.command.isEmpty {
-                    AgentCode(text: AgentText.tail(step.isHelper ? AgentText.helperSteps(step.printed) : step.printed))
+                    AgentCode(text: AgentText.tail(step.isHelper ? AgentText.helperSteps(step.printed) : step.printed,
+                                                   limit: whole ? 6000 : AgentBudget.glanceText))
                 }
         }
         .padding(.bottom, 8)
@@ -753,12 +842,16 @@ private struct AgentCode: View {
     }
 }
 
-private struct AgentDiff: View {
+struct AgentDiff: View {
     let file: AgentFile
-    private static let shown = 120
+    static let most = 120
+    var shown = AgentDiff.most
+    @State private var paint = CodePaint()
+    @State private var width: CGFloat = 0
 
     var body: some View {
-        let rows = file.rows.prefix(Self.shown)
+        let rows = file.rows.prefix(shown)
+        let texts = rows.map { $0?.text ?? "" }
         let hidden = file.more + file.rows.count - rows.count
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -774,28 +867,41 @@ private struct AgentDiff: View {
             .font(.system(size: TextSize.caption))
             if !rows.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in line(row) }
-                        if hidden > 0 { Text("… ещё строк: \(hidden)").foregroundStyle(Theme.subtle) }
+                    // Сетка: подложка строк — во всю ширину самой длинной.
+                    Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                            GridRow { line(row, painted: paint.piece(index, texts[index])) }
+                        }
+                        if hidden > 0 {
+                            GridRow { Text("… ещё строк: \(hidden)").foregroundStyle(Theme.subtle).padding(.horizontal, 10) }
+                        }
                     }
                     .font(.system(size: TextSize.caption, design: .monospaced))
-                    .padding(10)
+                    .padding(.vertical, 8)
                     .noScrollToTop()
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                .background(Theme.fill)
+                .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                .onChange(of: texts, initial: true) { _, texts in paint.paint(texts, CodeLanguage.of(path: file.path)) }
             }
         }
     }
 
     @ViewBuilder
-    private func line(_ row: AgentFile.Row?) -> some View {
+    private func line(_ row: AgentFile.Row?, painted: AttributedString?) -> some View {
         if let row {
-            Text(verbatim: "\(row.number)".padding(toLength: 5, withPad: " ", startingAt: 0) + (row.mark.isEmpty ? " " : row.mark) + " " + row.text)
-                .foregroundStyle(row.mark == "+" ? Theme.ready : row.mark == "-" ? Theme.danger : Theme.caption)
+            let tint: Color? = row.mark == "+" ? Theme.ready : row.mark == "-" ? Theme.danger : nil
+            let place = "\(row.number)".padding(toLength: 5, withPad: " ", startingAt: 0) + (row.mark.isEmpty ? " " : row.mark) + " "
+            (Text(verbatim: place).foregroundStyle(tint ?? Theme.subtle) + Text(painted ?? AttributedString(row.text)))
+                .foregroundStyle(Theme.ink)
                 .fixedSize()
+                .padding(.horizontal, 10)
+                .frame(minWidth: width, maxWidth: .infinity, alignment: .leading)
+                .background((tint ?? .clear).opacity(0.13))
         } else {
-            Text("…").foregroundStyle(Theme.subtle)
+            Text("…").foregroundStyle(Theme.subtle).padding(.horizontal, 10)
         }
     }
 }

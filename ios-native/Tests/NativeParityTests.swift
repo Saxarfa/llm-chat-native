@@ -50,6 +50,23 @@ final class NativeParityTests: XCTestCase {
         XCTAssertEqual(actor?.imageSettings["steps"] as? Int, 30)
     }
 
+    /// «Картинки» актёра (`workspacePresets.test.ts`).
+    func testActorImages() {
+        let usual = ActorImages([:])
+        XCTAssertEqual([usual.width, usual.height, usual.steps, usual.seed], [1024, 1024, 30, -1])
+        XCTAssertEqual(usual.loras.map(\.name), ["silvana-style-AB10-01.safetensors"])
+        XCTAssertNil(usual.problem)
+        var images = ActorImages(["model": "flux3-image-klein-bf16.safetensors", "size": "832x1216", "loras": [] as [Any], "cfg": 1, "steps": 4])
+        XCTAssertEqual(images.size, "832x1216")
+        XCTAssertTrue(images.loras.isEmpty)
+        XCTAssertEqual(ActorImages(images.json), images)
+        images.width = 840
+        XCTAssertEqual(images.problem, "Ширина и высота — от 256 до 4 096 пикселей, кратные 16.")
+        var actor = ActorPreset()
+        actor.images = usual
+        XCTAssertEqual(actor.imageSettings["source"] as? String, "local")
+    }
+
     func testVectorDownloadIsRecognized() throws {
         let vector = try XCTUnwrap(FeedArt(json: ["id": "layer", "media_kind": "svg", "status": "done", "image_count": 1]))
         XCTAssertTrue(vector.isSVG && vector.ready && !vector.isVideo)

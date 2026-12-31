@@ -15,6 +15,7 @@ extension StudioDraft {
             result.references = []
             result.boxes = []
         }
+        if !StudioModels.hasFastMode(model) { result.fast = false }
         return result
     }
 }

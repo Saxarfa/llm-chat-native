@@ -31,6 +31,21 @@ final class ClaudeParityUITests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
+    /// Касание графика показывает значения, кнопка — числа таблицей.
+    func testChartValues() {
+        let app = launch("diagrams")
+        let chart = element(app, "diagram.chart")
+        XCTAssertTrue(chart.waitForExistence(timeout: 30))
+        for _ in 0..<4 where !chart.isHittable { app.swipeUp() }
+        chart.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.5)).tap()
+        sleep(1)
+        snap("ui-chart-value")
+        app.buttons["Показать числа"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Показать график"].waitForExistence(timeout: 5))
+        sleep(1)
+        snap("ui-chart-table")
+    }
+
     /// Призрак в шапке новой сессии включает «Инкогнито»: заголовок, пояснение вместо приветствия,
     /// светлый круг; повторное нажатие возвращает обычную сессию. Кнопки шапки — круги 44 pt.
     func testIncognitoToggle() {

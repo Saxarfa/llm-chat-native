@@ -1375,9 +1375,12 @@ private struct UserMessageView: View {
                 }
             }
             if !message.text.isEmpty {
-                let long = LongText.isLongQuestion(message.text)
+                let asked = SelectedText.question(message.text)
+                let words = asked?.question ?? message.text
+                let long = LongText.isLongQuestion(words)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(long && !expanded ? String(message.text.prefix(4000)) : message.text)
+                    if let asked { QuestionQuote(text: asked.fragment) }
+                    Text(long && !expanded ? String(words.prefix(4000)) : words)
                         .font(.system(size: TextSize.body))
                         .foregroundStyle(Theme.ink)
                         .lineSpacing(3)
@@ -1430,6 +1433,29 @@ private struct UserMessageView: View {
             }
             opened = url
         }
+    }
+}
+
+/// Фрагмент ответа, о котором вопрос: две строки, остальное — по нажатию (`QuestionQuote.tsx`).
+private struct QuestionQuote: View {
+    let text: String
+    @State private var open = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: TextSize.note))
+            .foregroundStyle(Theme.muted)
+            .lineSpacing(3)
+            .lineLimit(open ? nil : 2)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) { Capsule().fill(Theme.fillActive).frame(width: 2) }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard !DrawerSwipe.blocksTaps else { return }
+                open.toggle()
+            }
+            .accessibilityIdentifier("question.quote")
     }
 }
 

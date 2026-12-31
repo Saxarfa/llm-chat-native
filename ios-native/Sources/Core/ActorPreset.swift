@@ -91,7 +91,7 @@ struct ActorPreset: Identifiable, Equatable {
         if about.count > 2000 { return "Описание должно быть не длиннее 2 000 символов." }
         if greeting.count > 160 { return "Приветствие должно быть не длиннее 160 символов." }
         if prompt.count > 64_000 { return "Системный промпт должен быть не длиннее 64 000 символов." }
-        return nil
+        return images.problem
     }
 
     /// Параметры сессии с этим актёром (`presetOverrides`): по ним роль видят и сайт, и сервер.

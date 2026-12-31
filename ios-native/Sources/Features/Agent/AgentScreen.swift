@@ -17,10 +17,10 @@ struct AgentScreen: View {
     @State private var asked: AgentQuestion?
     @State private var renaming = false
     @State private var name = ""
-    @State private var deleting = false
     @State private var clearSession: String?
     @State private var requestedSkill: SlashCommand?
     @State private var skillSession = ""
+    @State private var browsing = false
 
     private var screen: some View {
         let agent = model.agent
@@ -30,7 +30,7 @@ struct AgentScreen: View {
                 DelayedSpinner().transition(.identity)
             } else if feed {
                 AgentFeedView()
-                    .id(agent.session)
+                    .id((agent.session ?? "") + (agent.detailed ? "|+" : ""))
                     .contentShape(Rectangle())
                     .onTapGesture { Keyboard.hide() }
                     .transition(.identity)
@@ -135,13 +135,9 @@ struct AgentScreen: View {
             Button("Сохранить") { rename() }
             Button("Отмена", role: .cancel) {}
         }
-        .confirmationDialog("Удалить сессию?", isPresented: $deleting, titleVisibility: .visible) {
-            Button("Удалить", role: .destructive) {
-                if let id = agent.session { Task { await agent.forget(id) } }
-            }
-            Button("Отмена", role: .cancel) {}
-        }
+        .fullScreenCover(isPresented: $browsing) { AgentBrowserScreen() }
         .onAppear {
+            if model.preview == .agentBrowser { browsing = true }
             if model.preview == .agentSessions { panel = .sessions }
             if model.preview == .agentModel { panel = .model }
             if model.preview == .agentTrust { asked = agent.question }
@@ -178,6 +174,7 @@ struct AgentScreen: View {
             }
             Spacer(minLength: 0)
             if agent.folder != nil, agent.started || agent.loading {
+                AgentSpeed()
                 capsule
             } else if !agent.denied {
                 Menu {
@@ -208,12 +205,24 @@ struct AgentScreen: View {
                 AgentPlace()
                 Button("Указания и память", icon: "doc.text") { open(.preferences) }
                 Button("Дерево сессии", icon: "arrow.triangle.branch") { open(.tree) }
+                Button("Браузер", icon: "globe") {
+                    Keyboard.hide()
+                    Haptics.tap()
+                    browsing = true
+                }
+                .disabled(!agent.ready)
+                .accessibilityIdentifier("agent.browser.open")
                 Button("Новая сессия", icon: "square.and.pencil") {
                     Haptics.tap()
                     Task { await agent.renew() }
                 }
                 .disabled(!agent.ready || !agent.started)
                 .accessibilityIdentifier("agent.new")
+                Button(agent.detailed ? "Краткая лента" : "Подробная лента", icon: agent.detailed ? "eye.slash" : "eye") {
+                    Haptics.tap()
+                    agent.toggleDetailed()
+                }
+                .accessibilityIdentifier("agent.detailed")
                 Divider()
                 Button("Скопировать последний ответ", icon: "doc.on.doc") {
                     UIPasteboard.general.string = agent.lastAnswer
@@ -228,7 +237,10 @@ struct AgentScreen: View {
                     renaming = true
                 }
                 .disabled(!agent.ready || !agent.started)
-                Button("Удалить сессию", icon: "trash", role: .destructive) { deleting = true }
+                Button("Удалить сессию", icon: "trash", role: .destructive) {
+                    guard let folder = agent.folder, let session = agent.session else { return }
+                    Task { await agent.remove([AgentSessionRef(folder: folder, session: session)]) }
+                }
                     .disabled(locked || !agent.started)
             } label: {
                 LineIcon("ellipsis", size: Theme.headerGlyph)
@@ -341,6 +353,26 @@ struct AgentScreen: View {
                     }
                     .buttonStyle(RowPressStyle())
                     .accessibilityIdentifier("agent.start.sessions")
+                    if let place = agent.noFolder, !AgentText.sameFolder(place, agent.folder) {
+                        Button {
+                            guard !DrawerSwipe.blocksTaps else { return }
+                            Haptics.tap()
+                            Task { await agent.renew(in: place) }
+                        } label: {
+                            HStack(spacing: 14) {
+                                LineIcon("text.bubble", size: IconSize.tab).foregroundStyle(Theme.muted)
+                                Text("Без папки").lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .font(.system(size: TextSize.body))
+                            .foregroundStyle(Theme.ink)
+                            .frame(minHeight: 56)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(RowPressStyle())
+                        .disabled(agent.opening)
+                        .accessibilityIdentifier("agent.start.none")
+                    }
                     let rows = recent
                     if !rows.isEmpty {
                         sectionHeading("Недавние сессии")
@@ -440,6 +472,20 @@ private struct AgentContextButton: View {
             }
         }
         .animation(Theme.spring, value: status?.share == nil)
+    }
+}
+
+/// Скорость модели на ПК. Отдельный вид: меняется несколько раз в секунду.
+private struct AgentSpeed: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let speed = model.agent.live.speed {
+            Text(speed)
+                .font(.system(size: TextSize.caption).monospacedDigit())
+                .foregroundStyle(Theme.muted)
+                .fixedSize()
+        }
     }
 }
 
@@ -576,6 +622,7 @@ private struct AgentComposer: View {
     @State private var choosing = false
     @State private var picked: [PhotosPickerItem] = []
     @State private var dictation = Dictation()
+    @State private var caret = ComposerCaret()
 
     private var expanded: Bool {
         focused || dictation.active || !model.agent.draft.isEmpty || !model.agent.pictures.isEmpty || !model.agent.documents.isEmpty
@@ -598,8 +645,11 @@ private struct AgentComposer: View {
                 .buttonStyle(PressScaleStyle())
             }
             if !agent.connected, agent.known, model.preview == nil { AgentLost() }
+            AgentLimitLine()
+            AgentUndoBar()
             AgentWaiting()
             if !choices.isEmpty { CommandMenu(commands: choices, choose: onCommand) }
+            if focused { AgentMentionMenu(caret: caret) }
             card(expanded: expanded)
         }
         .padding(.horizontal, expanded ? 7 : 16)
@@ -607,7 +657,9 @@ private struct AgentComposer: View {
         .padding(.bottom, focused ? 8 : 0)
         .animation(.easeOut(duration: 0.18), value: agent.problem)
         .animation(AgentMotion.appear, value: agent.pictures)
+        .animation(AgentMotion.appear, value: agent.removed)
         .animation(Theme.appear, value: choices.isEmpty)
+        .background { AgentLimitsWatch() }
     }
 
     var body: some View {
@@ -661,7 +713,7 @@ private struct AgentComposer: View {
             // Одно и то же поле в обоих видах (меняются только отступы) — фокус не теряется.
             ZStack(alignment: .bottom) {
                 ComposerInput(text: Binding(get: { agent.draft }, set: { agent.draft = $0 }), focused: $focused,
-                              placeholder: "Задача для агента", maximumLines: expanded ? 8 : 1)
+                              placeholder: "Задача для агента", maximumLines: expanded ? 8 : 1, caret: caret)
                     .overlay(alignment: .topLeading) {
                         if agent.draft.isEmpty {
                             Text("Задача для агента")
@@ -809,6 +861,73 @@ private struct AgentComposer: View {
                 agent.problem = (error as? APIError)?.message ?? "Не удалось загрузить фото из галереи."
             }
         }
+    }
+}
+
+/// Файлы проекта над полем, пока набирают слово с «@». Отдельный вид: он читает место курсора.
+private struct AgentMentionMenu: View {
+    @Environment(AppModel.self) private var model
+    let caret: ComposerCaret
+    @State private var files: [String] = []
+
+    var body: some View {
+        let agent = model.agent
+        if let spot = AgentMention.at(agent.draft, caret.position) {
+            VStack(spacing: 0) {
+                if !files.isEmpty { list }
+            }
+            .frame(maxWidth: .infinity)
+            // Пустой список не раздвигает строки над полем.
+            .padding(.bottom, files.isEmpty ? -8 : 0)
+            .animation(Theme.appear, value: files)
+            .task(id: spot.query) {
+                if !spot.query.isEmpty { try? await Task.sleep(for: .milliseconds(120)) }
+                guard !Task.isCancelled else { return }
+                let found = await agent.files(spot.query)
+                if !Task.isCancelled { files = found }
+            }
+        }
+    }
+
+    private var list: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(files, id: \.self) { path in
+                    let words = AgentMention.name(path)
+                    Button { put(path) } label: {
+                        HStack(spacing: 10) {
+                            LineIcon(path.hasSuffix("/") ? "folder" : "doc.text", size: IconSize.inline).foregroundStyle(Theme.muted)
+                            Text(words.name).font(.system(size: TextSize.note, weight: .medium)).foregroundStyle(Theme.ink).layoutPriority(1)
+                            Text(words.place).font(.system(size: TextSize.caption)).foregroundStyle(Theme.muted).truncationMode(.head)
+                            Spacer(minLength: 0)
+                        }
+                        .lineLimit(1)
+                        .padding(.horizontal, 16)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RowPressStyle())
+                    .accessibilityIdentifier("agent.mention")
+                }
+            }
+            .noScrollToTop()
+        }
+        .scrollDismissesKeyboard(.never)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: 44 * CGFloat(min(4, files.count)))
+        .padding(.vertical, 5)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.large).strokeBorder(Theme.line).allowsHitTesting(false))
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private func put(_ path: String) {
+        Haptics.tap()
+        let agent = model.agent
+        let next = AgentMention.put(agent.draft, caret.position, path)
+        files = []
+        caret.wanted = next.caret
+        agent.draft = next.text
     }
 }
 

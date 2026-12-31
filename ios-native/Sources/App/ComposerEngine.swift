@@ -127,7 +127,7 @@ extension AppModel {
                 let saved = draft?.overrides.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                 chatMeta[id] = ChatMeta(overrides: saved ?? [:], branch: first.branch)
             }
-            result.append(ChatSummary(id: id, title: draft?.title ?? (first.text.isEmpty ? "Новая сессия" : String(first.text.prefix(42))),
+            result.append(ChatSummary(id: id, title: draft?.title ?? (first.text.isEmpty ? "Новая сессия" : String(SelectedText.title(first.text).prefix(42))),
                                       updatedAt: (draft?.changed ?? Date()).timeIntervalSince1970 * 1000, modelID: first.model))
         }
         return result.sorted { $0.updatedAt > $1.updatedAt }

@@ -44,6 +44,15 @@ enum Theme {
     /// Точки сцены сжатия — `--gravity-1…4` сайта.
     static let gravity = [dynamic(dark: 0x519CED, light: 0x1F69C2), dynamic(dark: 0x4CB592, light: 0x157E63),
                           dynamic(dark: 0xE0795B, light: 0xB9522F), dynamic(dark: 0x9A93E6, light: 0x5B52C4)]
+    /// Цвета кода по номерам `nativeHighlight.ts`: тёмные — github-dark-dimmed, светлые — `theme.css` сайта.
+    static let code = [ink, dynamic(dark: 0xF47067, light: 0xCF222E), dynamic(dark: 0xDCBDFB, light: 0x8250DF),
+                       dynamic(dark: 0x6CB6FF, light: 0x0550AE), dynamic(dark: 0x96D0FF, light: 0x0A3069),
+                       dynamic(dark: 0xF69D50, light: 0x953800), dynamic(dark: 0x7D8A97, light: 0x626A73),
+                       dynamic(dark: 0x8DDB8C, light: 0x116329), dynamic(dark: 0xF47067, light: 0x0550AE),
+                       dynamic(dark: 0xF47067, light: 0x0A3069), dynamic(dark: 0x6CB6FF, light: 0x116329),
+                       dynamic(dark: 0x6CB6FF, light: 0x953800), dynamic(dark: 0xEAC55F, light: 0x953800),
+                       dynamic(dark: 0xEDEDED, light: 0x116329), dynamic(dark: 0xB4F1B4, light: 0x116329),
+                       dynamic(dark: 0xFFD8D3, light: 0xCF222E)]
     /// Метка «API» у модели по ключу — `--theme-text-amber` сайта.
     static let amber = dynamic(dark: 0xD9A94F, light: 0x8A5A0B)
     /// Синий акцент, как в настройках iOS: переключатели, галочки выбора, выбранная плитка.

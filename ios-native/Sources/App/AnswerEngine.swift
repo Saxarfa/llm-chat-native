@@ -16,7 +16,7 @@ extension AppModel {
         }
         let start = draftKey
         if await send(text) { return }
-        let home = actualID(start)
+        let home = actualDraft(start)
         drafts.setText([text, drafts.text(home)].filter { !$0.isEmpty }.joined(separator: "\n\n"), for: home)
     }
 

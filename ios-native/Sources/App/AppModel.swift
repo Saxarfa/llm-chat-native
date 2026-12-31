@@ -175,11 +175,13 @@ final class AppModel {
     @ObservationIgnored let drafts = ComposerDrafts()
     /// Вложения этого черновика ещё готовятся: другим сессиям отправку это не запирает.
     var attachmentsBusy: Bool { AttachmentLoads.shared.busy(draftKey) }
+    /// Модель, соединение с которой уже открыто заранее (`warmModel`).
+    @ObservationIgnored var warmed = (model: "", at: Date.distantPast)
     /// Картинка, открытая на весь экран.
     var viewer: ViewerItem?
     /// Своё сообщение, которое сейчас правится в поле ввода.
     var editing: FeedMessage? {
-        didSet { if editing?.id != oldValue?.id { editingText = editing?.text ?? "" } }
+        didSet { if editing?.id != oldValue?.id { editingText = editing.map { SelectedText.words($0.text) } ?? "" } }
     }
     /// Текст правки: черновик сессии на это время остаётся нетронутым.
     var editingText = ""
@@ -696,9 +698,9 @@ final class AppModel {
              .branches, .memory, .knowledge, .studio, .studioSettings, .studioHistory, .studioArt,
              .phoneModels, .phoneChat, .phoneSettings, .phoneParameters, .phoneMemory, .phoneLoading, .context, .tools, .queue,
              .recents, .light, .settingsLight, .computer, .modelProfile, .incognito, .sources, .cost, .longThread, .math, .diagrams, .diagramsLight,
-             .agent, .agentSessions, .agentLive, .agentStart, .agentModel, .agentSteps, .agentTrust,
+             .agent, .agentSessions, .agentLive, .agentStart, .agentModel, .agentSteps, .agentTrust, .agentBrowser,
              .trash, .actors, .modelOrder, .dataPage, .modelTools,
-             .studioRecipe, .studioReferences, .studioBoxes, .studioComparison, .studioLoras, .studioTranslator:
+             .studioRecipe, .studioReferences, .studioBoxes, .studioComparison, .studioUpscale, .studioLoras, .studioTranslator:
             user = PreviewScene.user
             chats = PreviewScene.chats
             models = PreviewScene.modelOptions

@@ -14,6 +14,7 @@ struct ActorsSheet: View {
     @State private var loading = true
     @State private var problem: String?
     @State private var editing: Draft?
+    @State private var creating = false
     @State private var deleting: ActorPreset?
 
     private struct Draft: Identifiable {
@@ -96,8 +97,12 @@ struct ActorsSheet: View {
     private var cannotCreate: Bool { model.offline || PhoneModelID.isPhone(model.activeModelID) }
 
     private func create() {
-        guard !DrawerSwipe.blocksTaps else { return }
-        editing = Draft(actor: ActorPreset(model: model.activeModelID, settings: model.settings))
+        guard !DrawerSwipe.blocksTaps, !creating else { return }
+        creating = true
+        Task {
+            editing = Draft(actor: await model.newActor())
+            creating = false
+        }
     }
 
     private var newPreset: some View {
@@ -249,7 +254,7 @@ private struct ActorRow<Items: View>: View {
     }
 }
 
-/// Правка пресета. Настройки картинок сохраняются как есть: их меняет сайт.
+/// Правка пресета.
 struct ActorEditor: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -304,6 +309,7 @@ struct ActorEditor: View {
                     ActorText(text: $actor.prompt, height: 180)
                     ActorParameters(actor: $actor)
                     ActorKnowledge(selection: $actor.knowledge)
+                    ActorImagesSection(images: $actor.images)
                 }
                 .animation(Theme.appear, value: actor.knowledge.enabled)
                 .padding(.horizontal, RowMetrics.cardInset)
@@ -406,7 +412,7 @@ struct ActorEditor: View {
     }
 }
 
-private struct ActorText: View {
+struct ActorText: View {
     @Binding var text: String
     let height: CGFloat
 

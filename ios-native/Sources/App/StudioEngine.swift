@@ -23,7 +23,7 @@ final class StudioModel {
     var ready = false
     var switching = false
     var syncError: String?
-    private var configCheckFailed = false
+    private(set) var configCheckFailed = false
     var config: StudioConfig?
     var jobs: [StudioJob] = [] {
         didSet {
@@ -1275,6 +1275,7 @@ extension StudioDraft {
             result["references"] = references.map(\.json)
             result["bboxes"] = boxes.map(\.json)
         }
+        if StudioModels.hasFastMode(model) { result["fast_mode"] = fast }
         return result
     }
 }

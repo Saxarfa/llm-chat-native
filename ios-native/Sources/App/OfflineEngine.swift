@@ -485,7 +485,7 @@ extension AppModel {
         rawChats[new] = rawChats.removeValue(forKey: old)
         rawChats[new]?.updatedAt = 0
         rawChats[new]?.title = copy.title
-        drafts.move(old, to: new)
+        drafts.rename(old, to: new)
         let branch = chatMeta[old]?.branch ?? "main"
         chatMeta[old] = nil
         chatMeta[new] = ChatMeta(overrides: copy.overrides, branch: copy.branch)

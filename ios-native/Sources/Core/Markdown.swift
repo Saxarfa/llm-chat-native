@@ -34,12 +34,12 @@ enum MarkdownParser {
     }
 
     /// Переводы строк Windows — как обычные.
-    fileprivate static func unix(_ source: String) -> String {
+    static func unix(_ source: String) -> String {
         guard source.utf8.contains(13) else { return source }
         return source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
     }
 
-    fileprivate static func lines(_ text: Substring) -> [String] {
+    static func lines(_ text: Substring) -> [String] {
         text.utf8.split(separator: 10, omittingEmptySubsequences: false).map { String(Substring($0)) }
     }
 

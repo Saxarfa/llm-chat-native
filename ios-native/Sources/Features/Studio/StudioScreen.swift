@@ -7,9 +7,17 @@ enum StudioPanel: String, Identifiable {
 }
 
 /// Окна на весь экран: в шторке движение пальца вниз по рамкам и артам тянуло бы саму шторку.
-enum StudioWindow: String, Identifiable {
+enum StudioWindow: Identifiable {
     case boxes, comparison
-    var id: String { rawValue }
+    case upscale(StudioJob)
+
+    var id: String {
+        switch self {
+        case .boxes: "boxes"
+        case .comparison: "comparison"
+        case .upscale(let job): "upscale:" + job.id
+        }
+    }
 }
 
 private struct StudioWindowView: View {
@@ -19,6 +27,7 @@ private struct StudioWindowView: View {
         switch kind {
         case .boxes: StudioBoxesWindow()
         case .comparison: StudioComparisonWindow()
+        case .upscale(let job): StudioUpscaleWindow(source: job)
         }
     }
 }
@@ -237,6 +246,7 @@ struct StudioScreen: View {
         case .studioTranslator: panel = .translation
         case .studioBoxes: window = .boxes
         case .studioComparison: window = .comparison
+        case .studioUpscale: window = studio.selected.map(StudioWindow.upscale)
         default: break
         }
     }

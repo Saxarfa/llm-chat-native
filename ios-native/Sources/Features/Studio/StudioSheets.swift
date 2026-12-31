@@ -26,7 +26,8 @@ struct StudioPanelSheet: View {
             case .translation: StudioTranslationPanel()
             case .loras: StudioLoraPanel()
             case .history: StudioHistoryPanel(onOpenArt: onOpenArt, done: { dismiss() })
-            case .details: StudioDetailsPanel(onOpenArt: onOpenArt, onCompare: { onOpenWindow(.comparison) }, done: { dismiss() })
+            case .details: StudioDetailsPanel(onOpenArt: onOpenArt, onCompare: { onOpenWindow(.comparison) },
+                                                   onUpscale: { onOpenWindow(.upscale($0)) }, done: { dismiss() })
             case .references: StudioReferencesPanel(done: { dismiss() })
             case .recipeCreate: recipe(.create)
             case .recipeUpdate: recipe(.update)
@@ -256,6 +257,12 @@ private struct StudioSettingsPanel: View {
                     }
                     SectionCaption(text: "Качество")
                     PresetPicker(custom: $custom)
+                    if StudioModels.hasFastMode(studio.draft.model) {
+                        SettingsCard {
+                            ToggleRow(title: "Быстрый режим", isOn: studio.draft.fast) { on in studio.edit { $0.fast = on } }
+                                .accessibilityIdentifier("studio.fast")
+                        }
+                    }
                     if showsCustom {
                         SettingsCard {
                             ParameterRow(spec: Self.steps, value: Double(studio.draft.steps)) { value in
@@ -321,6 +328,7 @@ private struct StudioSettingsPanel: View {
     private var rows: [String] {
         let studio = model.studio
         return [studio.draft.size == "custom" ? "size" : "", studio.klein ? "klein" : "", studio.upsamplerBlock ?? "",
+                StudioModels.hasFastMode(studio.draft.model) ? "fast" : "",
                 studio.problem ?? "", studio.importNotice?.text ?? "", studio.undo == nil ? "" : "undo", studio.seedLocked ? "seed" : ""]
     }
 
@@ -540,7 +548,12 @@ private struct StudioLoraPanel: View {
                         SettingsCard {
                             ForEach(Array(studio.draft.loras.enumerated()), id: \.element.name) { index, lora in
                                 if index > 0 { CardDivider() }
-                                LoraStrengthRow(lora: lora)
+                                LoraStrengthRow(lora: lora, remove: { studio.toggleLora(lora.name) }) { changed in
+                                    studio.edit { draft in
+                                        guard let place = draft.loras.firstIndex(where: { $0.name == lora.name }) else { return }
+                                        draft.loras[place] = changed
+                                    }
+                                }
                             }
                         }
                     }
@@ -725,12 +738,15 @@ private struct StudioLoraSets: View {
     }
 }
 
-/// Карточка LoRA: описание, слова активации и избранное. Превью выбирают на сайте.
+/// Карточка LoRA: превью, описание, слова активации и избранное.
 private struct StudioLoraCard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var note: LoraNote
     @State private var failure: String?
+    @State private var picked: PhotosPickerItem?
+    @State private var choosing = false
+    @State private var preparing = false
     private let original: LoraNote
 
     init(note: LoraNote) {
@@ -739,11 +755,12 @@ private struct StudioLoraCard: View {
     }
 
     var body: some View {
-        let busy = model.studio.libraryBusy
+        let busy = model.studio.libraryBusy || preparing
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 SheetHeader(title: "Карточка LoRA", subtitle: StudioModels.loraName(note.name), busy: busy)
                 Group {
+                    preview
                     SectionCaption(text: "Описание")
                     TextEditorCard(text: Binding(get: { note.description },
                                                  set: { note.description = StudioText.clip($0, StudioModel.loraTextLimit) }),
@@ -769,6 +786,54 @@ private struct StudioLoraCard: View {
         .presentationDragIndicator(.visible)
         .presentationBackground(Theme.canvas)
         .interactiveDismissDisabled(note != original)
+        .photosPicker(isPresented: $choosing, selection: $picked, matching: .images)
+        .onChange(of: picked) { _, item in
+            guard let item else { return }
+            picked = nil
+            Task { await setPreview(item) }
+        }
+    }
+
+    private var preview: some View {
+        VStack(spacing: 12) {
+            if let image = AvatarCache.image(note.preview) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
+                    .transition(.opacity)
+            }
+            HStack(spacing: 10) {
+                Button(note.preview.isEmpty ? "Выбрать превью" : "Изменить превью") { choosing = true }
+                    .buttonStyle(PillButtonStyle())
+                    .accessibilityIdentifier("studio.lora.preview")
+                if !note.preview.isEmpty {
+                    Button("Удалить") { note.preview = "" }
+                        .buttonStyle(PillButtonStyle())
+                }
+            }
+            .disabled(preparing)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+        .animation(Theme.appear, value: note.preview.isEmpty)
+    }
+
+    /// До 512 px, JPEG, как `LoraLibrary.tsx`: сервер принимает строку до миллиона знаков.
+    private func setPreview(_ item: PhotosPickerItem) async {
+        failure = nil
+        preparing = true
+        defer { preparing = false }
+        guard let data = try? await item.loadTransferable(type: Data.self) else {
+            failure = "Не удалось загрузить фото."
+            return
+        }
+        let encoded = await Task.detached(priority: .userInitiated) { () -> String? in
+            guard let image = ImageStore.downsample(data, maxPixel: 512), let jpeg = image.jpegData(compressionQuality: 0.86) else { return nil }
+            return "data:image/jpeg;base64," + jpeg.base64EncodedString()
+        }.value
+        if let encoded { note.preview = encoded } else { failure = "Не удалось подготовить превью. Выберите другое изображение." }
     }
 
     private func save() {
@@ -787,6 +852,25 @@ private struct StudioLoraCard: View {
     }
 }
 
+/// Миниатюра карточки: строка с картинкой разбирается вне главного потока.
+private struct LoraPreview: View {
+    private static let side: CGFloat = 44
+    let source: String
+    @State private var image: UIImage?
+
+    var body: some View {
+        let key = AvatarCache.key(source, side: Self.side)
+        Theme.fill
+            .overlay { if let image = image ?? AvatarCache.ready(key) { Image(uiImage: image).resizable().scaledToFill() } }
+            .frame(width: Self.side, height: Self.side)
+            .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+            .task(id: key) {
+                guard let key else { return image = nil }
+                image = await AvatarCache.load(source, key: key, side: Self.side)
+            }
+    }
+}
+
 private struct LoraCatalogRow: View {
     @Environment(AppModel.self) private var model
     let entry: LoraEntry
@@ -802,6 +886,7 @@ private struct LoraCatalogRow: View {
                 HStack(spacing: 12) {
                     IconSwap(selected ? "checkmark.circle.fill" : "plus.circle", size: IconSize.row)
                         .foregroundStyle(selected ? Theme.ink : Theme.muted)
+                    if let source = studio.loraNotes[entry.name]?.preview, !source.isEmpty { LoraPreview(source: source) }
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
                             Text(entry.title).font(.system(size: TextSize.body)).foregroundStyle(Theme.ink).lineLimit(1)
@@ -856,9 +941,10 @@ private struct LoraCatalogRow: View {
 }
 
 /// Сила выбранной LoRA для модели и для CLIP.
-private struct LoraStrengthRow: View {
-    @Environment(AppModel.self) private var model
+struct LoraStrengthRow: View {
     let lora: StudioLora
+    let remove: () -> Void
+    let change: (StudioLora) -> Void
     @State private var strength: Double = 1
     @State private var clip: Double = 1
 
@@ -870,9 +956,7 @@ private struct LoraStrengthRow: View {
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    model.studio.toggleLora(lora.name)
-                } label: {
+                Button(action: remove) {
                     LineIcon("xmark", size: IconSize.inline, weight: .semibold)
                         .foregroundStyle(Theme.muted)
                         .frame(width: 36, height: 36)
@@ -881,17 +965,10 @@ private struct LoraStrengthRow: View {
                 .accessibilityLabel("Убрать LoRA \(StudioModels.loraName(lora.name))")
             }
             slider("Модель", value: $strength) { value in
-                model.studio.edit { draft in
-                    guard let index = draft.loras.firstIndex(where: { $0.name == lora.name }) else { return }
-                    draft.loras[index].strengthClip = draft.loras[index].clip
-                    draft.loras[index].strength = value
-                }
+                change(StudioLora(name: lora.name, strength: value, strengthClip: lora.clip))
             }
             slider("CLIP", value: $clip) { value in
-                model.studio.edit { draft in
-                    guard let index = draft.loras.firstIndex(where: { $0.name == lora.name }) else { return }
-                    draft.loras[index].strengthClip = value
-                }
+                change(StudioLora(name: lora.name, strength: lora.strength, strengthClip: value))
             }
         }
         .padding(.horizontal, RowMetrics.plainLeading)
@@ -929,6 +1006,7 @@ private struct StudioDetailsPanel: View {
     @Environment(AppModel.self) private var model
     let onOpenArt: (String) -> Void
     let onCompare: () -> Void
+    let onUpscale: (StudioJob) -> Void
     let done: () -> Void
     @State private var copied = false
     /// Арт, о котором окно: готовый новый встаёт на сцену, но не сюда — «Удалить арт» относится к тому, что открыли.
@@ -946,6 +1024,10 @@ private struct StudioDetailsPanel: View {
                             if let steps = job.steps {
                                 CardDivider()
                                 ValueRow(title: "Шаги", value: String(steps))
+                            }
+                            if job.fast {
+                                CardDivider()
+                                ValueRow(title: "Режим", value: "Быстрый")
                             }
                             if let cfg = job.cfg {
                                 CardDivider()
@@ -996,6 +1078,9 @@ private struct StudioDetailsPanel: View {
                             .background(Theme.fill, in: RoundedRectangle(cornerRadius: Radius.large, style: .continuous))
                         WideButton(title: "На весь экран", symbol: "arrow.up.left.and.arrow.down.right") {
                             onOpenArt(job.id)
+                        }
+                        if job.isDone {
+                            WideButton(title: "Увеличить арт", symbol: "plus.circle") { onUpscale(job) }
                         }
                         if studio.sceneJobs.count > 1 {
                             WideButton(title: "Сравнить арты", symbol: "rectangle.split.2x1", action: onCompare)

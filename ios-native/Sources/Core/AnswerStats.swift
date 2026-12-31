@@ -157,12 +157,44 @@ struct WebPicture: Equatable {
 /// Действия с выделенным фрагментом ответа (`selectedText.ts`).
 enum SelectedText {
     static let limit = 12_000
+    private static let head = "Фрагмент из ответа:\n\n"
+    private static let explain = "Объясни этот фрагмент понятными словами. Учитывай контекст нашего разговора."
 
     static func prompt(_ text: String, question: String = "") -> String {
         let asked = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let quote = text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n")
-        return "Фрагмент из ответа:\n\n" + quote + "\n\n"
-            + (asked.isEmpty ? "Объясни этот фрагмент понятными словами. Учитывай контекст нашего разговора." : asked)
+        return head + quote + "\n\n" + (asked.isEmpty ? explain : asked)
+    }
+
+    struct Question: Equatable {
+        let fragment: String
+        let question: String
+        let explains: Bool
+    }
+
+    /// Обратное к `prompt` (`fragmentQuestion`): модель читает всё, а в ленте цитата и вопрос стоят отдельно.
+    static func question(_ content: String) -> Question? {
+        guard content.starts(withBytesOf: head) else { return nil }
+        let lines = content.dropFirst(head.count).components(separatedBy: "\n")
+        guard let end = lines.firstIndex(where: { !$0.hasPrefix(">") }), end > 0, lines[end].isEmpty else { return nil }
+        let asked = lines[(end + 1)...].joined(separator: "\n")
+        guard !asked.allSatisfy(\.isWhitespace) else { return nil }
+        let fragment = lines[..<end].map { $0.hasPrefix("> ") ? $0.dropFirst(2) : $0.dropFirst() }.joined(separator: "\n")
+        return Question(fragment: fragment, question: asked, explains: asked == explain)
+    }
+
+    /// Вопрос без цитаты: его и правят.
+    static func words(_ content: String) -> String { question(content)?.question ?? content }
+
+    /// Исправленный вопрос — с той же цитатой.
+    static func edited(_ content: String, _ words: String) -> String {
+        question(content).map { prompt($0.fragment, question: words) } ?? words
+    }
+
+    /// Вопрос одной строкой: очередь, закреплённое (`questionTitle`).
+    static func title(_ content: String) -> String {
+        guard let asked = question(content) else { return content }
+        return asked.explains ? "Объяснить: " + asked.fragment : asked.question
     }
 
     /// Русских букв больше — перевод с русского, иначе с английского.

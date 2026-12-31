@@ -66,7 +66,14 @@ final class ComposerDrafts {
     /// Черновик без правок забывается через 30 дней, как на сайте.
     nonisolated static let lifetime: TimeInterval = 30 * 24 * 3600
 
+    /// Поле ветки: у основной — имя самой сессии, у остальных — с именем ветки (`draftKey` в `ChatComposer.tsx`).
+    nonisolated static func key(_ session: String, branch: String) -> String { branch == "main" ? session : session + "#" + branch }
+    nonisolated static func session(_ key: String) -> String { key.firstIndex(of: "#").map { String(key[..<$0]) } ?? key }
+
     private(set) var items: [String: Draft] = [:]
+    /// Сессии, чьё набранное ещё не привязано к ветке: писали до загрузки сессии или до появления черновиков у веток.
+    /// Достаётся ветке, которая откроется.
+    @ObservationIgnored private var unplaced: Set<String> = []
     /// Ошибка неушедшего сообщения, которое вернулось в поле целиком: пока плашка показывает её, в ней есть «Повторить».
     /// Не в капсуле: первый вопрос новой сессии создаёт её заново.
     var unsent: String?
@@ -84,6 +91,22 @@ final class ComposerDrafts {
     func attachments(_ key: String) -> [DraftAttachment] { items[key]?.attachments ?? [] }
 
     func pastes(_ key: String) -> [String] { items[key]?.pastes ?? [] }
+
+    /// Открыта ветка `key`: ничьё набранное этой сессии — её. Вопросы очереди остаются за сессией.
+    func settle(_ key: String) {
+        let session = Self.session(key)
+        guard unplaced.remove(session) != nil, var old = items[session] else { return }
+        scheduleSave()
+        guard key != session, items[key] == nil else { return }
+        let draft = Draft(text: old.text, attachments: old.attachments, pastes: old.pastes, changed: old.changed)
+        guard !draft.isEmpty else { return }
+        (old.text, old.attachments, old.pastes) = ("", [], [])
+        items[session] = old.isEmpty ? nil : old
+        items[key] = draft
+    }
+
+    /// Ветка сессии ещё не известна: написанное достанется той, что откроется.
+    func unsettle(_ session: String) { unplaced.insert(session) }
 
     func setPastes(_ list: [String], for key: String) {
         guard list != pastes(key) else { return }
@@ -135,8 +158,18 @@ final class ComposerDrafts {
         scheduleSave()
     }
 
-    func remove(_ key: String) {
-        guard items.removeValue(forKey: key) != nil else { return }
+    /// Сессия под другим именем — вместе с черновиками её веток.
+    func rename(_ old: String, to new: String) {
+        if unplaced.remove(old) != nil { unplaced.insert(new) }
+        for key in items.keys where Self.session(key) == old { move(key, to: new + key.dropFirst(old.count)) }
+    }
+
+    /// Сессии больше нет, а с ней и черновиков её веток.
+    func remove(_ session: String) {
+        unplaced.remove(session)
+        let gone = items.keys.filter { Self.session($0) == session }
+        guard !gone.isEmpty else { return }
+        for key in gone { items[key] = nil }
         scheduleSave()
     }
 
@@ -154,6 +187,7 @@ final class ComposerDrafts {
     func open(_ account: String?, root: URL = ComposerDrafts.defaultRoot, now: Date = Date()) {
         flush()
         items = [:]
+        unplaced = []
         folder = account.map { root.appendingPathComponent(Self.safe($0), isDirectory: true) }
         guard let folder, let data = try? Data(contentsOf: folder.appendingPathComponent("index.json")),
               let index = try? JSONDecoder().decode([String: Saved].self, from: data) else { return }
@@ -165,6 +199,7 @@ final class ComposerDrafts {
             let draft = Draft(text: saved.text, attachments: read(saved.files, in: folder), pastes: saved.pastes ?? [],
                               queue: queue, title: saved.title, overrides: saved.overrides, changed: saved.changed)
             if !draft.isEmpty { items[key] = draft }
+            if saved.placed != true { unplaced.insert(key) }
         }
     }
 
@@ -218,7 +253,8 @@ final class ComposerDrafts {
             }
             index[key] = Saved(text: draft.text, changed: draft.changed, files: names(draft.attachments),
                                pastes: draft.pastes.isEmpty ? nil : draft.pastes,
-                               queue: queue.isEmpty ? nil : queue, title: draft.title, overrides: draft.overrides)
+                               queue: queue.isEmpty ? nil : queue, title: draft.title, overrides: draft.overrides,
+                               placed: unplaced.contains(key) ? nil : true)
         }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(index) else { return }
@@ -273,6 +309,8 @@ final class ComposerDrafts {
         var queue: [Question]?
         var title: String?
         var overrides: Data?
+        /// Набранное привязано к ветке (`unplaced`).
+        var placed: Bool?
     }
 
     private static let kinds: [(FeedAttachment.Kind, String)] = [
@@ -286,13 +324,41 @@ extension AppModel {
     /// Чей черновик сейчас в поле ввода.
     var draftKey: String {
         if incognitoMode { return ComposerDrafts.temporary }
-        return activeChatID ?? ComposerDrafts.fresh
+        guard let id = activeChatID else { return ComposerDrafts.fresh }
+        return ComposerDrafts.key(id, branch: activeBranchID)
+    }
+
+    /// Черновик сессии `key` — под её нынешним именем: пока вопрос уходил, она могла разойтись с ПК.
+    func actualDraft(_ key: String) -> String {
+        let session = ComposerDrafts.session(key)
+        return actualID(session) + key.dropFirst(session.count)
+    }
+
+    /// Ветка открытой сессии известна — набранное раньше встаёт в её поле.
+    var draftPlace: String {
+        guard let id = activeChatID, !incognitoMode, chatMeta[id] == nil else { return draftKey }
+        return draftKey + "?"
+    }
+
+    func settleDraft() {
+        guard let id = activeChatID, !incognitoMode else { return }
+        if chatMeta[id] == nil { drafts.unsettle(id) } else { drafts.settle(draftKey) }
+    }
+
+    /// Соединение с облаком открывается, пока пишут вопрос (`warmModel` в `store.ts`): не чаще раза в 45 с.
+    private func warmModel() {
+        let id = activeModelID
+        guard preview == nil, !offline, let api, !id.isEmpty, !PhoneModelID.isPhone(id),
+              warmed.model != id || Date().timeIntervalSince(warmed.at) > 45 else { return }
+        warmed = (id, Date())
+        Task { _ = try? await api.json("/api/chat/warm", method: "POST", body: ["model": id]) }
     }
 
     /// Текст поля ввода: черновик открытой сессии, а во время правки — правленое сообщение. Черновик правку пережидает.
     var composerText: String {
         get { editing == nil ? drafts.text(draftKey) : editingText }
         set {
+            if !newValue.isEmpty { warmModel() }
             if editing == nil { drafts.setText(newValue, for: draftKey) } else { editingText = newValue }
         }
     }

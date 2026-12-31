@@ -28,18 +28,26 @@ final class DiagramRenderer: NSObject, WKNavigationDelegate {
     /// Уже нарисованное: возврат к сессии не рисует заново и не дёргает ленту.
     static func ready(_ key: String) -> UIImage? { ImageStore.image(key + ":feed") }
 
+    /// Значения нарисованных графиков: касание и таблица.
+    private static var charts: [String: ChartValues] = [:]
+    static func values(_ key: String) -> ChartValues? { charts[key] }
+
     /// Рисует по одной: страница общая.
     func draw(_ kind: DiagramKind, _ code: String, dark: Bool) async throws -> UIImage {
         let previous = last
         let task = Task { () throws -> UIImage in
             _ = await previous?.result
             let key = Self.key(kind, code, dark: dark)
-            if let ready = Self.ready(key) { return ready }
+            if let ready = Self.ready(key), kind != .chart || Self.charts[key] != nil { return ready }
             self.closing?.cancel()
             defer { self.closeLater() }
             let answer = try await self.ask(kind, code, dark: dark)
             let image = await Task.detached(priority: .userInitiated) { Self.decode(answer.png, width: answer.width, key: key) }.value
             guard let image else { throw Failure() }
+            if let values = answer.values.flatMap({ try? JSONDecoder().decode(ChartValues.self, from: Data($0.utf8)) }) {
+                if Self.charts.count > 100 { Self.charts.removeAll() }
+                Self.charts[key] = values
+            }
             return image
         }
         last = task
@@ -59,7 +67,7 @@ final class DiagramRenderer: NSObject, WKNavigationDelegate {
         return image
     }
 
-    private struct Answer { let png: String; let width: Double }
+    private struct Answer { let png: String; let width: Double; let values: String? }
 
     /// Ответ страницы или конец терпения — что раньше.
     @MainActor
@@ -92,7 +100,7 @@ final class DiagramRenderer: NSObject, WKNavigationDelegate {
                 reply.finish(result.flatMap { value in
                     guard let made = value as? [String: Any], let png = made["png"] as? String,
                           let width = (made["width"] as? NSNumber)?.doubleValue, width > 0 else { return .failure(Failure()) }
-                    return .success(Answer(png: png, width: width))
+                    return .success(Answer(png: png, width: width, values: made["values"] as? String))
                 })
             }
         }

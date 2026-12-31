@@ -19,6 +19,22 @@ extension AppModel {
         return ((json["presets"] as? [[String: Any]]) ?? []).compactMap(ActorPreset.init(json:))
     }
 
+    /// Новый пресет: модель открытой сессии, картинки — как в студии, но с чекпоинтом этой модели (`presetImagesForModel`).
+    func newActor() async -> ActorPreset {
+        var actor = ActorPreset(model: activeModelID, settings: settings)
+        let generator = ImageGenerator(ChatConfig.dict(settings.modelConfigs[activeModelID])[ImageGenerator.key])
+        let local = generator.source == "local"
+        var values: [String: Any] = [:]
+        if preview == nil, let api {
+            let query = local ? "?model=\(APIClient.pathSafe(generator.checkpoint))" : ""
+            values = ChatConfig.dict((try? await api.json("/api/images/settings" + query, timeout: 8))?["values"])
+        }
+        var images = ActorImages(values)
+        if local, !generator.checkpoint.isEmpty { images.model = generator.checkpoint }
+        actor.images = images
+        return actor
+    }
+
     /// Новая сессия с актёром.
     func start(_ actor: ActorPreset) {
         if incognito { incognito = false }

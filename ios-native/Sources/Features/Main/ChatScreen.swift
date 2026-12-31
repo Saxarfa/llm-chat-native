@@ -672,6 +672,7 @@ struct ComposerBar: View {
             if model.preview == .phoneLoading { focused = true }
         }
         .onChange(of: model.draftKey) { _, _ in dictation.stop() }
+        .onChange(of: model.draftPlace, initial: true) { _, _ in model.settleDraft() }
         // Ушли в другой раздел: капсулы больше нет, и остановить запись было бы нечем.
         .onDisappear { dictation.cancel() }
         .onChange(of: model.editing) { _, message in
@@ -992,7 +993,7 @@ struct ComposerBar: View {
 
     /// Вопрос в очереди над полем ввода: отменить или (если не ушёл) повторить.
     private func queuedRow(_ item: QueuedMessage) -> some View {
-        let title = item.text.isEmpty ? item.attachments.first?.name ?? "Вложение" : item.text
+        let title = item.text.isEmpty ? item.attachments.first?.name ?? "Вложение" : SelectedText.title(item.text)
         let sameBranch = model.activeBranchID == item.branch
         let label = !sameBranch ? "В другой ветке" : item.failed ? "Не ушло" : "В очереди"
         return HStack(spacing: 8) {
@@ -1274,7 +1275,7 @@ struct ComposerBar: View {
             model.editing = nil
             Task {
                 let ready = model.activeChatID == session && model.activeBranchID == branch && model.activeModelID == selectedModel
-                let sent = ready ? await model.edit(editing, text: message) : false
+                let sent = ready ? await model.edit(editing, text: SelectedText.edited(editing.text, message)) : false
                 if !sent { model.returnEdit(editing, text: message, to: session) }
             }
             return
@@ -1294,7 +1295,7 @@ struct ComposerBar: View {
             let sent = await model.send(message, attachments: files)
             if !sent {
                 // Пока вопрос уходил, сессия могла разойтись с ПК и сменить имя.
-                let home = model.actualID(start)
+                let home = model.actualDraft(start)
                 let rest = model.orphans
                 model.orphans = []
                 // Сессию «Инкогнито» уже закрыли — вопрос уходит вместе с ней.

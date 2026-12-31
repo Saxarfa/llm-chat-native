@@ -12,6 +12,10 @@ final class AgentLive {
     @ObservationIgnored let content = LiveText()
     var outputs: [String: String] = [:]
     var phase: String?
+    /// Размышления идущего запроса — для подробной ленты.
+    var thought = ""
+    /// Скорость модели на ПК.
+    var speed: String?
 }
 
 extension AppModel {
@@ -32,6 +36,16 @@ final class AgentModel {
     var folders: [String] = []
     var projects: [AgentProject] = []
     var showFolders = false
+    /// Место сессий без проекта.
+    private(set) var noFolder: String?
+    /// Удалённые сессии, пока их можно вернуть.
+    private(set) var removed: [AgentSessionRef] = []
+    @ObservationIgnored private var removedTimer: Task<Void, Never>?
+    /// Сессии, которые сервер ещё удаляет: в списке их уже нет.
+    @ObservationIgnored private var parting: [AgentSessionRef] = []
+    /// Файлы сообщений, которые скачиваются.
+    private(set) var fetching: Set<String> = []
+    let usage = AgentUsage()
     @ObservationIgnored private var catalogRequest = 0
     var blocks: [AgentBlock] = []
     var status: AgentStatus? { didSet { mark() } }
@@ -71,7 +85,41 @@ final class AgentModel {
         let data: Data
     }
 
+    /// Подробная лента: размышления, каждый шаг и его вывод.
+    private(set) var detailed = UserDefaults.standard.bool(forKey: AgentModel.detailedKey)
+    /// Примеры ответов: по номеру ответа — его версия среди всех.
+    private(set) var visuals: [String: AgentVisual.Entry] = [:]
+    @ObservationIgnored private var visualHistory = AgentVisual.History()
+    /// Подпись, пока в ответе пишется пример, и место, где он начался: его код в ленту не выводится.
+    @ObservationIgnored private var drawing: (words: String, bytes: Int)?
+
+    /// Примеры этого ответа; `nil` — их нет.
+    func visual(_ item: AgentItem) -> AgentVisualContext? {
+        let entry = visuals[item.id], blocks = visualHistory.blocks(item)
+        return blocks.isEmpty ? nil : AgentVisualContext(blocks: blocks, entry: entry)
+    }
+
+    /// Идущий ответ до начала примера.
+    private var spoken: String {
+        if feed.live.isEmpty { drawing = nil } else if drawing == nil, let (place, label) = AgentVisual.start(in: feed.live) {
+            drawing = (visualHistory.pending(label), feed.live.utf8.distance(from: feed.live.startIndex, to: place))
+        }
+        guard let drawing, drawing.bytes <= feed.live.utf8.count else { return feed.live }
+        return String(feed.live[..<feed.live.utf8.index(feed.live.startIndex, offsetBy: drawing.bytes)])
+    }
+
+    /// Замеры контекста по шагам.
+    private(set) var samples: [AgentSample] = []
+
+    func toggleDetailed() {
+        detailed.toggle()
+        UserDefaults.standard.set(detailed, forKey: Self.detailedKey)
+        showBlocks(whole: true)
+        flush()
+    }
+
     static let pictureLimit = 10
+    private static let detailedKey = "agent_detailed"
     private static let draftsKey = "agent_drafts"
     /// Последняя модель и усилие, выбранные здесь.
     private static let choiceKey = "agent_choice"
@@ -284,6 +332,12 @@ final class AgentModel {
         folder = nil
         folders = []
         projects = []
+        noFolder = nil
+        removedTimer?.cancel()
+        removed = []
+        parting = []
+        fetching = []
+        usage.reset()
         showFolders = false
         running = []
         known = false
@@ -402,6 +456,8 @@ final class AgentModel {
         let place = ChatConfig.text(json["open"]), list = json["folders"] as? [String] ?? []
         if place != folder { folder = place }
         if list != folders { folders = list }
+        let none = ChatConfig.text(json["noFolder"])
+        if none != noFolder { noFolder = none }
         if !known { known = true }
         if let text = lost {
             lost = nil
@@ -466,7 +522,9 @@ final class AgentModel {
         if kind == "live" || kind == "items" { speak() }
         if ["snapshot", "items", "status"].contains(kind) { followSqueeze() }
         if kind == "snapshot" { showBlocks(whole: true) } else if kind == "items", !closing { showBlocks() }
+        if let told = feed.status?.limits, !told.isEmpty, told != status?.limits { usage.keep(told, of: "chatgpt") }
         if status != feed.status { status = feed.status }
+        if kind == "snapshot" || kind == "items", samples != feed.samples { samples = feed.samples }
         if card != feed.card { card = feed.card }
         if running != feed.running { running = feed.running }
         if failure != feed.error { failure = feed.error }
@@ -510,6 +568,9 @@ final class AgentModel {
 
     /// `whole` — лента могла смениться целиком; новые части меняют только её конец.
     private func showBlocks(whole: Bool = false) {
+        if feed.detailed != detailed { feed.detailed = detailed }
+        let entries = visualHistory.entries(feed.items)
+        if entries != visuals { visuals = entries }
         if whole {
             let next = feed.whole()
             if next != blocks { blocks = next }
@@ -523,8 +584,9 @@ final class AgentModel {
     /// Новые слова получены или ответ пришёл целиком.
     private func speak() {
         let content = live.content
+        let words = spoken
         guard !hidden else {
-            if content.source != feed.live { settle() }
+            if content.source != words { settle() }
             return
         }
         guard !closing else { return }
@@ -534,8 +596,8 @@ final class AgentModel {
                 closing = true
                 startPacing()
             }
-        } else if !LiveText.same(feed.live, content.source) {
-            content.receive(feed.live)
+        } else if !LiveText.same(words, content.source) {
+            content.receive(words)
             startPacing()
         }
     }
@@ -546,7 +608,7 @@ final class AgentModel {
         pacing = nil
         closing = false
         let content = live.content
-        content.receive(feed.live)
+        content.receive(spoken)
         content.pace = 0
         content.credit = 0
         content.lastStep = nil
@@ -606,6 +668,10 @@ final class AgentModel {
 
     private func flush() {
         if live.outputs != feed.outputs { live.outputs = feed.outputs }
+        let thought = detailed ? feed.reasoning : ""
+        if live.thought != thought { live.thought = thought }
+        let speed = feed.speedWords
+        if live.speed != speed { live.speed = speed }
         refreshPhase()
     }
 
@@ -613,6 +679,8 @@ final class AgentModel {
         var phase = feed.phase()
         // Идущие слова сами показывают, что агент пишет, как в чате.
         if closing || live.content.flowing || phase == "Пишет ответ" { phase = nil }
+        // Код примера на экран не идёт, поэтому о нём говорит строка хода.
+        if let drawing, !closing, !live.content.flowing, !feed.live.isEmpty { phase = drawing.words }
         guard live.phase != phase else { return }
         let left = Self.phaseDwell - Date().timeIntervalSince(phaseAt)
         phaseTask?.cancel()
@@ -649,7 +717,7 @@ final class AgentModel {
         let request = catalogRequest
         guard let json = try? await api.json("/api/agent/projects", timeout: 30), owner == self.owner,
               request == catalogRequest, !Task.isCancelled else { return }
-        let next = ((json["projects"] as? [Any]) ?? []).compactMap(AgentProject.init)
+        let next = AgentProject.without(parting, ((json["projects"] as? [Any]) ?? []).compactMap(AgentProject.init))
         guard next != projects else { return }
         projects = next
         app?.cache.put(json, as: "agent-projects")
@@ -806,12 +874,81 @@ final class AgentModel {
         await change("mark", ["session": session.id, "mark": "pin", "on": !session.pinned, "folder": folder])
     }
 
-    /// Удаляет сессию открытой папки. Открытую сервер держит, поэтому сначала её место занимает новая.
-    func forget(_ id: String) async {
-        if id == session {
+    // MARK: - Удаление
+
+    /// Сколько удалённое можно вернуть, как на сайте.
+    private static let undoTime: Duration = .seconds(8)
+
+    /// Удаляет сессии любых проектов; их можно вернуть. Открытую сервер держит, поэтому сначала её место занимает новая.
+    func remove(_ sessions: [AgentSessionRef]) async {
+        guard !sessions.isEmpty else { return }
+        if sessions.contains(where: { $0.session == session && AgentText.sameFolder($0.folder, folder) }) {
             guard !busy, await run({ _ = try await $0.json("/api/agent/new", method: "POST", body: [:]) }) else { return }
         }
-        await change("forget", ["session": id])
+        // Строки уходят сразу; последнее слово — за списком, прочитанным после.
+        parting += sessions
+        projects = AgentProject.without(sessions, projects)
+        let answer = await sendSessions("delete_sessions", sessions)
+        parting.removeAll { sessions.contains($0) }
+        let gone = sessions.filter { answer.done.contains($0.session) }
+        if !gone.isEmpty {
+            rooms.removeAll { room in gone.contains { $0.session == room.session } }
+            // Удалённое одно за другим возвращается вместе, пока плашка на экране.
+            removed += gone
+            Haptics.success()
+            removedTimer?.cancel()
+            removedTimer = Task { [weak self] in
+                try? await Task.sleep(for: Self.undoTime)
+                if !Task.isCancelled { self?.removed = [] }
+            }
+        }
+        if let reason = answer.failed.first {
+            problem = answer.failed.count > 1 ? "Не удалось удалить: \(AgentText.sessions(answer.failed.count)). \(reason)" : reason
+            Haptics.error()
+        }
+        await loadProjects()
+    }
+
+    func restoreRemoved() async {
+        let sessions = removed
+        guard !sessions.isEmpty else { return }
+        removedTimer?.cancel()
+        removed = []
+        if let reason = await sendSessions("restore_sessions", sessions).failed.first {
+            problem = reason
+            Haptics.error()
+        } else { Haptics.success() }
+        await loadProjects()
+    }
+
+    /// Каждая сессия идёт сама по себе: какие прошли и почему не прошли остальные.
+    private func sendSessions(_ path: String, _ sessions: [AgentSessionRef]) async -> (done: [String], failed: [String]) {
+        var done: [String] = [], failed: [String] = []
+        await run { api in
+            let json = try await api.json("/api/agent/" + path, method: "POST", body: ["sessions": sessions.map(\.json)], timeout: 60)
+            done = json["done"] as? [String] ?? []
+            failed = (json["failed"] as? [[String: Any]] ?? []).compactMap { ChatConfig.text($0["error"]) }
+        }
+        return (done, failed)
+    }
+
+    /// Убирает проект из списков: его файлы и история остаются.
+    func removeProject(_ place: String) async {
+        var closed = false
+        guard await run({ api in
+            let json = try await api.json("/api/agent/remove_project", method: "POST",
+                                          body: ["folder": place, "closeOpen": AgentText.sameFolder(place, folder)])
+            closed = json["closed"] as? Bool ?? false
+        }) else { return }
+        projects.removeAll { AgentText.sameFolder($0.folder, place) }
+        folders.removeAll { AgentText.sameFolder($0, place) }
+        if closed, AgentText.sameFolder(folder, place) {
+            folder = nil
+            clear()
+            // Состояние читается заново новым потоком.
+            epoch += 1
+        }
+        await loadProjects()
     }
 
     private func change(_ path: String, _ body: [String: Any]) async {
@@ -826,6 +963,13 @@ final class AgentModel {
     }
 
     // MARK: - Работа
+
+    /// Файлы проекта для «@».
+    func files(_ word: String) async -> [String] {
+        guard ready, app?.preview == nil, let api = app?.api else { return [] }
+        let json = try? await api.json("/api/agent/files?q=" + APIClient.pathSafe(word))
+        return Array((json?["files"] as? [String] ?? []).prefix(8))
+    }
 
     func loadSkills() async {
         guard ready, let session, app?.preview == nil, let api = app?.api else { return }
@@ -867,6 +1011,24 @@ final class AgentModel {
         await bringPictures(item.pictures)
     }
 
+    /// Файл сообщения: скачивается с ПК и уходит в системное «Поделиться».
+    func openFile(_ file: AgentGiven) async {
+        guard !file.id.isEmpty, !fetching.contains(file.id) else { return }
+        let files = FileManager.default, root = files.temporaryDirectory.appendingPathComponent("agent-files", isDirectory: true)
+        if fetching.isEmpty { try? files.removeItem(at: root) }
+        fetching.insert(file.id)
+        defer { fetching.remove(file.id) }
+        let place = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let target = place.appendingPathComponent(AgentText.fileName(file.name))
+        let path = file.id.split(separator: "/").map { APIClient.pathSafe(String($0)) }.joined(separator: "/")
+        let done = await run { api in
+            try files.createDirectory(at: place, withIntermediateDirectories: true)
+            try await api.download("/api/agent/attached/" + path, to: target, missing: "\(file.name): файла больше нет.",
+                                   failed: "\(file.name): файл не загружен.")
+        }
+        if done { ChatShare.present(items: [target]) }
+    }
+
     private func recover(_ item: AgentItem) {
         draft = [draft, AgentText.userWords(item.text)].filter { !$0.isEmpty }.joined(separator: "\n\n")
         for file in item.attachments where !file.id.isEmpty && !documents.contains(where: { $0.remote == file.id }) {
@@ -884,7 +1046,7 @@ final class AgentModel {
         for item in feed.items where item.kind != "reasoning" {
             let role = item.kind == "user" ? "Вы" : item.isCall ? "Шаг" : "Агент"
             let words = item.isCall ? item.title : item.kind == "user" ? AgentText.userWords(item.text) : item.text
-            let content = ([words] + item.attachments.map(\.name) + item.findings).joined(separator: "\n")
+            let content = ([words] + item.attachments.map(\.name) + item.findings.map(\.words)).joined(separator: "\n")
             if !content.isEmpty { html += "<p><b>\(role)</b><br>\(escape(content))</p>" }
         }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Selene-\(UUID().uuidString).html")
@@ -1127,6 +1289,23 @@ final class AgentModel {
                 ["id": "u1", "kind": "user", "text": "Иллюстрация обложки"],
                 ["id": "c2.0", "kind": "call", "name": "make_image", "state": "ok", "pictures": [["blob": "preview.beacon"]]],
                 ["id": "e3", "kind": "end", "text": "Готово.", "turn": 1],
+            ] as [[String: Any]]])
+            flush()
+            return
+        }
+        if ProcessInfo.processInfo.arguments.contains("--sample-visual") {
+            var drawn = status
+            drawn["busy"] = false
+            let page = "<div class=\"visual-stage\"><svg viewBox=\"0 0 300 120\"><path id=\"wave\" fill=\"none\" stroke=\"var(--accent)\" stroke-width=\"3\"/></svg></div>"
+                + "<div class=\"visual-controls\"><label>Частота</label><input type=\"range\" min=\"1\" max=\"8\" value=\"3\" id=\"rate\"></div>"
+                + "<script>const draw=()=>{let d='';for(let x=0;x<=300;x+=2)d+=(x?'L':'M')+x+' '+(60-45*Math.sin(x/300*6.28*rate.value));wave.setAttribute('d',d)};rate.oninput=draw;draw()</script>"
+            receive(["type": "snapshot", "status": drawn, "items": [
+                ["id": "u1", "kind": "user", "text": "Покажи синусоиду"],
+                ["id": "t2.0", "kind": "text", "text": "Первый вариант.\n\n```visualize id=wave Синусоида\n" + page + "\n```"],
+                ["id": "e3", "kind": "end", "text": "Готово.", "turn": 1],
+                ["id": "u4", "kind": "user", "text": "Добавь частоту"],
+                ["id": "t5.0", "kind": "text", "text": "Ползунок меняет частоту.\n\n```visualize id=wave Синусоида\n" + page + "\n<!-- 2 -->\n```"],
+                ["id": "e6", "kind": "end", "text": "Готово.", "turn": 2],
             ] as [[String: Any]]])
             flush()
             return
